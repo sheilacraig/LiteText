@@ -1,0 +1,140 @@
+#pragma once
+
+#include "core/document/EolStyle.h"
+#include "core/document/FileMetadata.h"
+#include "core/document/IDocument.h"
+#include "core/document/ISearchableDocument.h"
+#include "core/storage/DraftStore.h"
+
+#include <QByteArray>
+#include <QObject>
+#include <QPointer>
+#include <QString>
+#include <cstdint>
+#include <memory>
+
+class ScintillaEditBase;
+namespace Scintilla { class ILoader; }
+
+namespace litetext {
+
+// Document model backed by a Scintilla Document buffer (STYLES_NONE | TEXT_LARGE).
+// Separated from ScintillaEditorView so multiple views (Phase 2 Split View) can bind
+// to the same std::shared_ptr<ScintillaDocument>, and consumers depend on IDocument / ISearchableDocument.
+class ScintillaDocument : public QObject, public IDocument, public ISearchableDocument {
+    Q_OBJECT
+public:
+    explicit ScintillaDocument(QObject* parent = nullptr);
+    ~ScintillaDocument() override = default;
+
+    void attachPrimaryView(ScintillaEditBase* view);
+    void detachView(ScintillaEditBase* view);
+    intptr_t nativeDocPointer() const;
+    static std::shared_ptr<Scintilla::ILoader> createLoader(int64_t reserve);
+
+    // IDocument
+    uint64_t docId() const override { return m_docId; }
+    uint64_t contentVersion() const override { return m_contentVersion; }
+
+    QString filePath() const override { return m_filePath; }
+    QString displayName() const override;
+    EncodingInfo encoding() const override { return m_encoding; }
+    bool isModified() const override;
+    bool isReadOnly() const override;
+    bool isApplyingReplacement() const override { return m_replacing; }
+
+    int64_t byteLength() const override;
+    int64_t lineCount() const override;
+
+    QByteArray readRange(int64_t startByte, int64_t lengthBytes) const override;
+    QByteArray lineBytes(int64_t lineIndex) const override;
+    bool streamAllBytes(const std::function<bool(const char* data, int len)>& writeChunk) const override;
+    SelectionRange selection() const override;
+
+    bool replaceRange(int64_t startByte,
+                      int64_t endByte,
+                      const QByteArray& utf8Text,
+                      uint64_t expectedVersion) override;
+
+    void beginUndoAction() override;
+    void endUndoAction() override;
+    bool canUndo() const override;
+    bool canRedo() const override;
+    void undo() override;
+    void redo() override;
+
+    // ISearchableDocument
+    FindResult countMatches(const QString& query, const SearchOptions& options) const override;
+    FindResult findNext(const QString& query, bool forward, const SearchOptions& options) override;
+    ReplaceOneResult replaceCurrentSelection(const QString& query,
+                                             const QString& replacement,
+                                             const SearchOptions& options) override;
+    bool beginReplacement(uint64_t expectedVersion) override;
+    bool applyReplacementBlock(int64_t start, int64_t end, const QByteArray& text) override;
+    bool rollbackReplacementSlice() override;
+    void finishReplacement(bool commit, const SearchScope& scope) override;
+    ReplaceAllResult replaceAll(const QString& query, const QString& replacement, const SearchOptions& options) override;
+
+    // Document lifecycle & persistence
+    void resetBackingDocument(int64_t preallocateBytes);
+    void setUntitledName(const QString& name);
+    void setDefaultEolStyle(EolStyle eol);
+    void setReadOnlyMode(bool readOnly);
+
+    PreflightResult loadFromFile(const QString& path, const FileLimits& limits = FileLimits{});
+    PreflightResult attachLoadedFile(const QString& path, const PreflightResult& pre, intptr_t docPointer);
+    SaveResult saveToFile(const QString& targetPath, bool checkExternalModification);
+    void loadDraftContent(const QByteArray& utf8, const DraftEntry& entry);
+    void setInitialContent(const QByteArray& utf8, bool markClean);
+
+    const FileDiskMeta& diskMeta() const { return m_diskMeta; }
+    void refreshDiskMeta();
+    bool hasExternalModification() const;
+
+    // Draft identity tracking
+    const QString& draftId() const { return m_draftId; }
+    void setDraftId(const QString& id) { m_draftId = id; }
+    uint64_t lastSavedDraftVersion() const { return m_lastSavedDraftVersion; }
+    void markDraftPersisted(uint64_t version) { m_lastSavedDraftVersion = version; }
+    bool isDraftSynced() const {
+        return isUntitled() && !m_draftId.isEmpty() && m_lastSavedDraftVersion == m_contentVersion;
+    }
+    void clearDraftIdentity() {
+        m_draftId.clear();
+        m_lastSavedDraftVersion = 0;
+    }
+
+    // Editing helpers coordinated with view
+    void setByteSelection(int64_t startByte, int64_t endByte);
+    void insertUtf8AtCaret(const QByteArray& utf8Text);
+    bool isBatchEditing() const { return m_batchEditing; }
+    void notifyExternalTextModified();
+
+signals:
+    void backingDocumentReset();
+    void beforeContentMutated();
+    void stateChanged();
+    void selectionChanged();
+
+private:
+    void applyEolModeToView(EolStyle eol);
+    bool resolveSearchRange(const SearchScope& scope, int64_t& outStart, int64_t& outEnd) const;
+
+    QPointer<ScintillaEditBase> m_view;
+
+    uint64_t m_docId = 0;
+    uint64_t m_contentVersion = 1;
+    QString m_filePath;
+    QString m_untitledName;
+    QString m_draftId;
+    uint64_t m_lastSavedDraftVersion = 0;
+    EncodingInfo m_encoding;
+    FileDiskMeta m_diskMeta;
+    bool m_batchEditing = false;
+    bool m_replacing = false;
+    bool m_hasReplacement = false;
+    int64_t m_previousAnchor = 0;
+    int64_t m_previousCaret = 0;
+};
+
+} // namespace litetext

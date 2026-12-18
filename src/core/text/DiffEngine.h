@@ -1,0 +1,21 @@
+#pragma once
+
+#include <QString>
+#include <QVector>
+
+namespace litetext {
+
+struct DiffSegment {
+    enum class Kind { Equal, Delete, Insert };
+    Kind kind = Kind::Equal;
+    QString text;
+};
+
+// Pure data diff engine (grapheme-level LCS for short/medium CJK text, line-level fallback for large blocks).
+// Rendering (HTML/CSS/colors) intentionally lives in the UI layer (DiffHtmlRenderer).
+class DiffEngine {
+public:
+    static QVector<DiffSegment> compute(const QString& original, const QString& suggested);
+};
+
+} // namespace litetext

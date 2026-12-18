@@ -1,0 +1,264 @@
+#include "AiRequestBuilder.h"
+#include "AiTemplates.h"
+#include "core/text/GraphemeUtils.h"
+
+#include <QFileInfo>
+#include <algorithm>
+#include <atomic>
+
+namespace litetext {
+
+namespace {
+
+std::atomic<uint64_t> g_nextSnapshotId{1};
+
+QString safeFileNameOnly(const QString& fullPath) {
+    if (fullPath.isEmpty()) return QStringLiteral("无标题");
+    return QFileInfo(fullPath).fileName(); // Strictly filename + extension, NO directory
+}
+
+QString applyTemplateText(const QString& tplText,
+                          const QString& selection,
+                          ExtraFieldFlags authorized,
+                          const QString& currentLine,
+                          const QString& filenameOnly,
+                          const QString& cursorContext) {
+    QString out = tplText;
+    out.replace(QStringLiteral("{{selection}}"), selection);
+    out.replace(QStringLiteral("{{current_line}}"),
+                authorized.testFlag(ExtraField::CurrentLine) ? currentLine : QString());
+    out.replace(QStringLiteral("{{filename}}"),
+                authorized.testFlag(ExtraField::Filename) ? filenameOnly : QString());
+    out.replace(QStringLiteral("{{cursor_context}}"),
+                authorized.testFlag(ExtraField::CursorContext) ? cursorContext : QString());
+    return out;
+}
+
+} // namespace
+
+QString AiRequestSnapshot::buildHumanPreview() const {
+    QString out;
+    out += QStringLiteral("目标服务：%1\n").arg(endpointUrl);
+    out += QStringLiteral("模型名称：%1\n").arg(model);
+    out += QStringLiteral("凭据状态：已隐藏（不展示 API Key）\n");
+
+    if (kind == AiRequestKind::SelectionTemplate) {
+        QStringList extras;
+        if (authorizedExtras.testFlag(ExtraField::CurrentLine)) extras << QStringLiteral("当前行");
+        if (authorizedExtras.testFlag(ExtraField::Filename)) extras << QStringLiteral("文件名(%1)").arg(filenamePreview);
+        if (authorizedExtras.testFlag(ExtraField::CursorContext)) {
+            extras << QStringLiteral("光标上下文(前%1/后%2字)").arg(cursorContextBeforeChars).arg(cursorContextAfterChars);
+        }
+        out += QStringLiteral("附加字段：%1\n")
+            .arg(extras.isEmpty() ? QStringLiteral("无（仅选区）") : extras.join(QStringLiteral("、")));
+    } else if (kind == AiRequestKind::InlineCompletion) {
+        out += QStringLiteral("上下文范围：光标前 %1 字 / 后 %2 字\n")
+            .arg(cursorContextBeforeChars)
+            .arg(cursorContextAfterChars);
+    }
+
+    out += QStringLiteral("\n--- 实际发送消息快照 ---\n");
+    for (const auto& m : messages) {
+        out += QStringLiteral("[%1]\n%2\n\n").arg(m.role, m.content);
+    }
+    return out.trimmed();
+}
+
+QString AiRequestBuilder::extractCursorContext(const IDocument& doc,
+                                               int64_t caretByte,
+                                               int beforeChars,
+                                               int afterChars,
+                                               QString* beforeOut,
+                                               QString* afterOut) {
+    const int64_t totalBytes = doc.byteLength();
+    const int64_t clampedCaret = std::clamp<int64_t>(caretByte, 0, totalBytes);
+
+    // Read generous byte window (up to 8 bytes per grapheme for CJK Ext-B / Emoji ZWJ), then slice safely on grapheme boundaries
+    const int64_t rawBeforeStart = std::max<int64_t>(0, clampedCaret - static_cast<int64_t>(beforeChars) * 8 - 8);
+    const QByteArray rawBefore = doc.readRange(rawBeforeStart, clampedCaret - rawBeforeStart);
+    int leadSkip = 0;
+    while (leadSkip < rawBefore.size() && (static_cast<uint8_t>(rawBefore[leadSkip]) & 0xC0) == 0x80) {
+        ++leadSkip;
+    }
+    QString beforeStr = QString::fromUtf8(rawBefore.constData() + leadSkip, rawBefore.size() - leadSkip);
+    beforeStr = GraphemeUtils::sliceLastGraphemes(beforeStr, beforeChars);
+
+    const int64_t rawAfterLen = std::min<int64_t>(totalBytes - clampedCaret, static_cast<int64_t>(afterChars) * 8 + 8);
+    const QByteArray rawAfter = doc.readRange(clampedCaret, rawAfterLen);
+    int validEnd = rawAfter.size();
+    while (validEnd > 0 && (static_cast<uint8_t>(rawAfter[validEnd - 1]) & 0xC0) == 0x80) {
+        --validEnd;
+    }
+    if (validEnd > 0 && validEnd < rawAfter.size()) {
+        const uint8_t b = static_cast<uint8_t>(rawAfter[validEnd - 1]);
+        if (b >= 0xC0) --validEnd;
+    }
+    QString afterStr = QString::fromUtf8(rawAfter.constData(), validEnd);
+    afterStr = GraphemeUtils::sliceFirstGraphemes(afterStr, afterChars);
+
+    if (beforeOut) *beforeOut = beforeStr;
+    if (afterOut) *afterOut = afterStr;
+    return beforeStr + QStringLiteral("<CURSOR>") + afterStr;
+}
+
+AiRequestSnapshot AiRequestBuilder::buildSelectionSnapshot(
+    const AiSettings& settings,
+    const AiTemplate& tpl,
+    const IDocument& doc,
+    ExtraFieldFlags authorizedExtras) {
+
+    AiRequestSnapshot snap;
+    snap.snapshotId = g_nextSnapshotId.fetch_add(1);
+    snap.kind = AiRequestKind::SelectionTemplate;
+    snap.endpointUrl = settings.endpointUrl.trimmed();
+    snap.model = settings.model.trimmed();
+
+    const SelectionRange sel = doc.selection();
+    snap.targetDocId = doc.docId();
+    snap.targetDocVersion = doc.contentVersion();
+    snap.selectionStart = sel.startByte;
+    snap.selectionEnd = sel.endByte;
+    snap.originalSelectionText = QString::fromUtf8(doc.readRange(sel.startByte, sel.selectedBytes()));
+
+    snap.templateId = tpl.id;
+    snap.templateName = tpl.name;
+    snap.requestedExtras = AiTemplateStore::detectExtraFields(tpl);
+    snap.authorizedExtras = snap.requestedExtras & authorizedExtras;
+
+    if (snap.requestedExtras.testFlag(ExtraField::CurrentLine)) {
+        snap.currentLinePreview = QString::fromUtf8(doc.lineBytes(sel.line));
+    }
+    if (snap.requestedExtras.testFlag(ExtraField::Filename)) {
+        snap.filenamePreview = safeFileNameOnly(doc.filePath());
+    }
+    if (snap.requestedExtras.testFlag(ExtraField::CursorContext)) {
+        snap.cursorContextBeforeChars = settings.inlineContextBeforeChars;
+        snap.cursorContextAfterChars = settings.inlineContextAfterChars;
+        snap.cursorContextPreview = extractCursorContext(
+            doc, sel.caretByte, settings.inlineContextBeforeChars, settings.inlineContextAfterChars);
+    }
+
+    const QString sysText = applyTemplateText(
+        tpl.systemPrompt,
+        snap.originalSelectionText,
+        snap.authorizedExtras,
+        snap.currentLinePreview,
+        snap.filenamePreview,
+        snap.cursorContextPreview).trimmed();
+
+    const QString userText = applyTemplateText(
+        tpl.userPromptTemplate,
+        snap.originalSelectionText,
+        snap.authorizedExtras,
+        snap.currentLinePreview,
+        snap.filenamePreview,
+        snap.cursorContextPreview).trimmed();
+
+    if (!sysText.isEmpty()) {
+        snap.messages.push_back({QStringLiteral("system"), sysText});
+    }
+    snap.messages.push_back({QStringLiteral("user"), userText});
+    return snap;
+}
+
+AiRequestSnapshot AiRequestBuilder::buildChatSnapshot(
+    const AiSettings& settings,
+    const QVector<ChatMessage>& history,
+    const QString& userQuestion,
+    const IDocument* doc,
+    bool attachSelection) {
+
+    AiRequestSnapshot snap;
+    snap.snapshotId = g_nextSnapshotId.fetch_add(1);
+    snap.kind = AiRequestKind::Chat;
+    snap.endpointUrl = settings.endpointUrl.trimmed();
+    snap.model = settings.model.trimmed();
+
+    QString finalUserMsg = userQuestion;
+    if (doc != nullptr) {
+        const SelectionRange sel = doc->selection();
+        snap.targetDocId = doc->docId();
+        snap.targetDocVersion = doc->contentVersion();
+        snap.selectionStart = sel.startByte;
+        snap.selectionEnd = sel.endByte;
+        if (attachSelection && !sel.isEmpty()) {
+            snap.originalSelectionText = QString::fromUtf8(doc->readRange(sel.startByte, sel.selectedBytes()));
+            finalUserMsg += QStringLiteral("\n\n[附带选区]\n%1").arg(snap.originalSelectionText);
+        }
+    }
+
+    snap.messages = history;
+    snap.messages.push_back({QStringLiteral("user"), finalUserMsg});
+    return snap;
+}
+
+AiRequestSnapshot AiRequestBuilder::buildInlineCompletionSnapshot(
+    const AiSettings& settings,
+    const IDocument& doc) {
+
+    AiRequestSnapshot snap;
+    snap.snapshotId = g_nextSnapshotId.fetch_add(1);
+    snap.kind = AiRequestKind::InlineCompletion;
+    snap.endpointUrl = settings.endpointUrl.trimmed();
+    snap.model = settings.model.trimmed();
+
+    const SelectionRange sel = doc.selection();
+    snap.targetDocId = doc.docId();
+    snap.targetDocVersion = doc.contentVersion();
+    snap.selectionStart = sel.caretByte;
+    snap.selectionEnd = sel.caretByte;
+    snap.requestedExtras = ExtraField::CursorContext;
+    snap.authorizedExtras = settings.isInlineContextAuthorizationValid()
+        ? ExtraFieldFlags(ExtraField::CursorContext)
+        : ExtraFieldFlags(ExtraField::None);
+
+    snap.cursorContextBeforeChars = settings.inlineContextBeforeChars;
+    snap.cursorContextAfterChars = settings.inlineContextAfterChars;
+
+    QString beforeStr, afterStr;
+    snap.cursorContextPreview = extractCursorContext(
+        doc, sel.caretByte, settings.inlineContextBeforeChars, settings.inlineContextAfterChars,
+        &beforeStr, &afterStr);
+
+    snap.messages.push_back({
+        QStringLiteral("system"),
+        QStringLiteral("你是文本编辑器的行内补全助手。请只输出紧接在光标位置后的续写文本，不要重复已有前缀，不要添加引号、Markdown 代码块或任何解释。")
+    });
+    snap.messages.push_back({
+        QStringLiteral("user"),
+        QStringLiteral("光标前内容：\n%1\n\n光标后内容：\n%2\n\n请给出光标处的简短续写：").arg(beforeStr, afterStr)
+    });
+    return snap;
+}
+
+bool AiRequestBuilder::isSnapshotValidForSend(const AiRequestSnapshot& snapshot,
+                                              const AiSettings& currentSettings,
+                                              const IDocument* currentDoc) {
+    if (AiSettings::normalizeEndpointKey(snapshot.endpointUrl) !=
+        AiSettings::normalizeEndpointKey(currentSettings.endpointUrl)) {
+        return false;
+    }
+    if (snapshot.model.trimmed() != currentSettings.model.trimmed()) {
+        return false;
+    }
+    const bool referencesSelection = snapshot.kind == AiRequestKind::SelectionTemplate ||
+        (snapshot.kind == AiRequestKind::Chat && !snapshot.originalSelectionText.isEmpty());
+    if (referencesSelection || snapshot.kind == AiRequestKind::InlineCompletion) {
+        if (!currentDoc) return false;
+        if (currentDoc->docId() != snapshot.targetDocId) return false;
+        if (currentDoc->contentVersion() != snapshot.targetDocVersion) return false;
+        const SelectionRange sel = currentDoc->selection();
+        if (referencesSelection) {
+            if (sel.startByte != snapshot.selectionStart || sel.endByte != snapshot.selectionEnd) {
+                return false;
+            }
+        } else {
+            if (sel.caretByte != snapshot.selectionStart) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace litetext

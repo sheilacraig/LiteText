@@ -1,0 +1,370 @@
+#include "FileIO.h"
+#include "AtomicFileWriter.h"
+#include "Utf8Validator.h"
+
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+#include <algorithm>
+#include <vector>
+
+namespace litetext {
+
+namespace {
+
+struct EolLineScanner {
+    int64_t currentLineBytes = 0;
+    int64_t maxLineBytes = 0;
+    int64_t crlfCount = 0;
+    int64_t lfCount = 0;
+    int64_t crCount = 0;
+    bool prevWasCR = false;
+
+    bool feed(const uint8_t* data, int len, int64_t maxSingleLineBytes) {
+        for (int i = 0; i < len; ++i) {
+            const uint8_t b = data[i];
+            if (prevWasCR) {
+                if (b == '\n') {
+                    ++crlfCount;
+                    prevWasCR = false;
+                    maxLineBytes = std::max(maxLineBytes, currentLineBytes);
+                    currentLineBytes = 0;
+                    continue;
+                }
+                ++crCount;
+                prevWasCR = false;
+                maxLineBytes = std::max(maxLineBytes, currentLineBytes);
+                currentLineBytes = 0;
+            }
+
+            if (b == '\r') {
+                prevWasCR = true;
+            } else if (b == '\n') {
+                ++lfCount;
+                maxLineBytes = std::max(maxLineBytes, currentLineBytes);
+                currentLineBytes = 0;
+            } else {
+                ++currentLineBytes;
+                if (maxSingleLineBytes > 0 && currentLineBytes > maxSingleLineBytes) {
+                    maxLineBytes = currentLineBytes;
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    void finish() {
+        if (prevWasCR) {
+            ++crCount;
+            prevWasCR = false;
+            maxLineBytes = std::max(maxLineBytes, currentLineBytes);
+            currentLineBytes = 0;
+        } else {
+            maxLineBytes = std::max(maxLineBytes, currentLineBytes);
+        }
+    }
+
+    int64_t totalEols() const { return crlfCount + lfCount + crCount; }
+
+    EolStyle detectedStyle() const {
+        if (totalEols() == 0) return EolStyle::None;
+        if (crlfCount > 0 && lfCount == 0 && crCount == 0) return EolStyle::CRLF;
+        if (lfCount > 0 && crlfCount == 0 && crCount == 0) return EolStyle::LF;
+        if (crCount > 0 && crlfCount == 0 && lfCount == 0) return EolStyle::CR;
+        return EolStyle::Mixed;
+    }
+};
+
+bool hasUtf8Bom(const char* buf, qint64 len) {
+    return len >= 3 &&
+           static_cast<uint8_t>(buf[0]) == 0xEF &&
+           static_cast<uint8_t>(buf[1]) == 0xBB &&
+           static_cast<uint8_t>(buf[2]) == 0xBF;
+}
+
+} // namespace
+
+FileDiskMeta FileIO::queryDiskMeta(const QString& path) {
+    FileDiskMeta meta;
+    if (path.isEmpty()) return meta;
+#ifdef _WIN32
+    const std::wstring pathW = QDir::toNativeSeparators(path).toStdWString();
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(pathW.c_str(), GetFileExInfoStandard, &fad)) {
+        return meta;
+    }
+    if ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return meta;
+    }
+    meta.exists = true;
+    meta.fileSize = (static_cast<int64_t>(fad.nFileSizeHigh) << 32) | static_cast<int64_t>(fad.nFileSizeLow);
+    meta.mtime100ns = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                      static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
+    constexpr uint64_t kEpochDiff100ns = 116444736000000000ULL;
+    meta.mtimeMsUtc = (meta.mtime100ns >= kEpochDiff100ns)
+        ? static_cast<qint64>((meta.mtime100ns - kEpochDiff100ns) / 10000ULL)
+        : 0;
+    return meta;
+#else
+    QFileInfo fi(path);
+    fi.refresh();
+    if (!fi.exists() || !fi.isFile()) return meta;
+    meta.exists = true;
+    meta.fileSize = fi.size();
+    meta.mtimeMsUtc = fi.lastModified().toUTC().toMSecsSinceEpoch();
+    meta.mtime100ns = static_cast<uint64_t>(meta.mtimeMsUtc) * 10000ULL;
+    return meta;
+#endif
+}
+
+QString FileIO::canonicalPathKey(const QString& path) {
+    if (path.isEmpty()) return {};
+    const QFileInfo fi(path);
+    QString canonical = fi.canonicalFilePath();
+    if (canonical.isEmpty()) {
+        canonical = QDir::cleanPath(fi.absoluteFilePath());
+    }
+#ifdef _WIN32
+    return canonical.toLower();
+#else
+    return canonical;
+#endif
+}
+
+PreflightResult FileIO::preflightCheck(const QString& path,
+                                       const FileLimits& limits,
+                                       const std::atomic<bool>* cancelFlag) {
+    PreflightResult res;
+    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+        res.error = OpenError::Cancelled;
+        res.errorMessage = QStringLiteral("操作已取消。");
+        return res;
+    }
+    res.diskMeta = queryDiskMeta(path);
+
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        res.error = OpenError::CannotOpen;
+        res.errorMessage = QStringLiteral("无法打开文件：%1（%2）").arg(path, file.errorString());
+        return res;
+    }
+
+    const int64_t totalSize = file.size();
+    res.diskMeta.exists = true;
+    res.diskMeta.fileSize = totalSize;
+
+    if (limits.maxFileBytes > 0 && totalSize > limits.maxFileBytes) {
+        res.error = OpenError::ExceedsFileSizeLimit;
+        res.errorMessage = QStringLiteral(
+            "文件体积（%1 MB）超过当前常规编辑上限（%2 MB）。为避免整文件载入卡死或内存溢出，已阻止直接打开。")
+            .arg(static_cast<double>(totalSize) / 1e6, 0, 'f', 2)
+            .arg(static_cast<double>(limits.maxFileBytes) / 1e6, 0, 'f', 0);
+        return res;
+    }
+
+    std::vector<char> buffer(static_cast<size_t>(
+        std::min<int64_t>(std::max<int64_t>(totalSize, 4096), kStreamChunkSize)));
+
+    int64_t offset = 0;
+    bool bomChecked = false;
+    uint8_t lastByte = 0;
+    bool hasAnyPayloadByte = false;
+
+    int64_t controlCount = 0;
+    int64_t scannedForBinary = 0;
+    Utf8StreamValidator utf8;
+    EolLineScanner eolScanner;
+
+    while (!file.atEnd()) {
+        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+            res.error = OpenError::Cancelled;
+            res.errorMessage = QStringLiteral("读取文件已取消。");
+            return res;
+        }
+        const qint64 n = file.read(buffer.data(), static_cast<qint64>(buffer.size()));
+        if (n < 0) {
+            res.error = OpenError::CannotOpen;
+            res.errorMessage = QStringLiteral("读取文件失败：%1").arg(file.errorString());
+            return res;
+        }
+        if (n == 0) break;
+
+        int startIdx = 0;
+        if (!bomChecked) {
+            bomChecked = true;
+            if (hasUtf8Bom(buffer.data(), n)) {
+                res.encoding.hasBom = true;
+                startIdx = 3;
+            }
+        }
+
+        const auto* udata = reinterpret_cast<const uint8_t*>(buffer.data() + startIdx);
+        const int ulen = static_cast<int>(n) - startIdx;
+        const int64_t chunkBase = offset + startIdx;
+
+        if (ulen > 0) {
+            hasAnyPayloadByte = true;
+            lastByte = udata[ulen - 1];
+
+            for (int i = 0; i < ulen; ++i) {
+                const uint8_t b = udata[i];
+                if (b == 0x00) {
+                    res.error = OpenError::SuspectedBinary;
+                    res.firstInvalidOffset = chunkBase + i;
+                    res.errorMessage = QStringLiteral(
+                        "检测到空字节（0x00），疑似二进制文件（偏移 %1）。为防止静默破坏原件，已禁止以 UTF-8 文本打开。")
+                        .arg(res.firstInvalidOffset);
+                    return res;
+                }
+                if (scannedForBinary < 65536) {
+                    ++scannedForBinary;
+                    if (Utf8StreamValidator::isSuspiciousControlByte(b)) {
+                        ++controlCount;
+                    }
+                }
+            }
+
+            if (!utf8.feed(udata, ulen, chunkBase)) {
+                res.error = OpenError::InvalidUtf8;
+                res.firstInvalidOffset = utf8.errorOffset();
+                res.errorMessage = QStringLiteral(
+                    "文件包含无法按 UTF-8 解码的字节（偏移 %1）。当前版本不以替换字符静默覆盖原件，已阻止打开。")
+                    .arg(res.firstInvalidOffset);
+                return res;
+            }
+
+            if (!eolScanner.feed(udata, ulen, limits.maxSingleLineBytes)) {
+                res.error = OpenError::ExceedsLineLengthLimit;
+                res.maxLineBytes = eolScanner.maxLineBytes;
+                res.errorMessage = QStringLiteral(
+                    "检测到单行长度超过 %1 MB，超出当前常规编辑上限。为避免控件重排卡死，已阻止直接打开。")
+                    .arg(static_cast<double>(limits.maxSingleLineBytes) / 1e6, 0, 'f', 1);
+                return res;
+            }
+        }
+
+        offset += n;
+    }
+
+    if (!utf8.finish(offset)) {
+        res.error = OpenError::InvalidUtf8;
+        res.firstInvalidOffset = utf8.errorOffset();
+        res.errorMessage = QStringLiteral(
+            "文件末尾存在不完整的 UTF-8 字节序列（偏移 %1）。已阻止打开，避免静默损字。")
+            .arg(res.firstInvalidOffset);
+        return res;
+    }
+
+    if (scannedForBinary > 0 && controlCount > 4 && (controlCount * 200 > scannedForBinary)) {
+        res.error = OpenError::SuspectedBinary;
+        res.errorMessage = QStringLiteral(
+            "文件包含较多不可见控制字节，疑似二进制数据。为防止静默破坏原件，已阻止直接打开。");
+        return res;
+    }
+
+    eolScanner.finish();
+
+    res.payloadBytes = totalSize - (res.encoding.hasBom ? 3 : 0);
+    res.maxLineBytes = eolScanner.maxLineBytes;
+    const int64_t eolTotal = eolScanner.totalEols();
+    res.lineCount = hasAnyPayloadByte ? (eolTotal + (lastByte == '\n' || lastByte == '\r' ? 0 : 1)) : 1;
+    res.encoding.trailingNewline = hasAnyPayloadByte && (lastByte == '\n' || lastByte == '\r');
+    res.encoding.eol = eolScanner.detectedStyle();
+    return res;
+}
+
+bool FileIO::streamReadPayload(const QString& path,
+                               bool skipBom,
+                               const std::function<bool(const char* data, int len)>& onChunk,
+                               QString* errorOut,
+                               const std::atomic<bool>* cancelFlag) {
+    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+        if (errorOut) *errorOut = QStringLiteral("操作已取消");
+        return false;
+    }
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (errorOut) *errorOut = file.errorString();
+        return false;
+    }
+    if (skipBom && file.size() >= 3) {
+        if (!file.seek(3)) {
+            if (errorOut) *errorOut = file.errorString();
+            return false;
+        }
+    }
+
+    std::vector<char> buffer(static_cast<size_t>(
+        std::min<int64_t>(std::max<int64_t>(file.size(), 4096), kStreamChunkSize)));
+    while (!file.atEnd()) {
+        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+            if (errorOut) *errorOut = QStringLiteral("操作已取消");
+            return false;
+        }
+        const qint64 n = file.read(buffer.data(), static_cast<qint64>(buffer.size()));
+        if (n < 0) {
+            if (errorOut) *errorOut = file.errorString();
+            return false;
+        }
+        if (n == 0) break;
+        if (!onChunk(buffer.data(), static_cast<int>(n))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+SaveResult FileIO::atomicSave(
+    const QString& targetPath,
+    bool writeBom,
+    const FileDiskMeta* expectedDiskMeta,
+    const std::function<bool(const std::function<bool(const char*, int)>& writeChunk)>& provideChunks) {
+
+    auto verifyDiskUnchanged = [&](SaveResult& outErr) -> bool {
+        if (expectedDiskMeta == nullptr || !expectedDiskMeta->exists) {
+            return true;
+        }
+        const FileDiskMeta currentDisk = queryDiskMeta(targetPath);
+        if (!currentDisk.exists || currentDisk != *expectedDiskMeta) {
+            outErr.error = SaveError::ExternallyModified;
+            outErr.errorMessage = QStringLiteral("磁盘上的原文件已被外部程序修改或删除，已中止静默覆盖。");
+            return false;
+        }
+        return true;
+    };
+
+    // Check #1 (fast fail before streaming temp file)
+    {
+        SaveResult preCheck;
+        if (!verifyDiskUnchanged(preCheck)) {
+            return preCheck;
+        }
+    }
+
+    // Check #2 (re-verified right before ReplaceFileW/MoveFileExW to close the streaming write window)
+    SaveResult res = AtomicFileWriter::writeStream(
+        targetPath,
+        /*createParentDirs=*/false,
+        [writeBom, &provideChunks](const AtomicFileWriter::ChunkWriter& writeChunk) -> bool {
+            if (writeBom) {
+                static constexpr char kBom[3] = { '\xEF', '\xBB', '\xBF' };
+                if (!writeChunk(kBom, 3)) return false;
+            }
+            return provideChunks(writeChunk);
+        },
+        verifyDiskUnchanged);
+
+    if (res.error == SaveError::None) {
+        res.newDiskMeta = queryDiskMeta(targetPath);
+    }
+    return res;
+}
+
+} // namespace litetext

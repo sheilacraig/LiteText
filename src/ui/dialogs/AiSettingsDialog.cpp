@@ -1,0 +1,208 @@
+#include "AiSettingsDialog.h"
+#include "ui/icons/AppIcons.h"
+#include "ui/theme/ThemeManager.h"
+
+#include <QCheckBox>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QKeySequenceEdit>
+#include <QLabel>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QSpinBox>
+#include <QVBoxLayout>
+
+namespace litetext {
+
+AiSettingsDialog::AiSettingsDialog(const AiSettings& current, QWidget* parent)
+    : QDialog(parent),
+      m_initial(current),
+      m_endpointKeys(current.endpointApiKeys),
+      m_activeEndpointKey(AiSettings::normalizeEndpointKey(current.endpointUrl)) {
+    const QString activeKey = current.apiKeyForEndpoint(current.endpointUrl);
+    if (!m_activeEndpointKey.isEmpty() && !activeKey.isEmpty()) {
+        m_endpointKeys.insert(m_activeEndpointKey, activeKey);
+    }
+
+    setWindowTitle(QStringLiteral("AI 模型与安全设置"));
+    setWindowIcon(AppIcons::get(IconId::AiSettings));
+    resize(520, 440);
+
+    auto* root = new QVBoxLayout(this);
+
+    m_enabledCheck = new QCheckBox(QStringLiteral("启用 AI 模块（关闭时不发起任何网络请求）"), this);
+    m_enabledCheck->setChecked(current.enabled);
+    root->addWidget(m_enabledCheck);
+
+    auto* srvBox = new QGroupBox(QStringLiteral("OpenAI 兼容服务配置"), this);
+    auto* form = new QFormLayout(srvBox);
+
+    m_endpointEdit = new QLineEdit(current.endpointUrl, srvBox);
+    m_endpointEdit->setPlaceholderText(QStringLiteral("例如：http://127.0.0.1:1234/v1/chat/completions"));
+
+    m_apiKeyEdit = new QLineEdit(activeKey, srvBox);
+    m_apiKeyEdit->setEchoMode(QLineEdit::Password);
+    m_apiKeyEdit->setPlaceholderText(QStringLiteral("按服务地址独立管理；切换新服务时会自动清空避免错发密钥"));
+
+    m_rememberKeyCheck = new QCheckBox(
+        QStringLiteral("使用 Windows 加密记住各服务 API Key 到本机用户目录（不勾选则仅内存保留）"), srvBox);
+    // Preserve prior user opt-in so reopening settings never silently wipes their stored DPAPI key (Bug #2 fix!)
+    m_rememberKeyCheck->setChecked(current.persistApiKeyEncrypted);
+
+    m_modelEdit = new QLineEdit(current.model, srvBox);
+    m_modelEdit->setPlaceholderText(QStringLiteral("例如：gpt-4o-mini / qwen2.5-7b-instruct"));
+
+    m_timeoutSpin = new QSpinBox(srvBox);
+    m_timeoutSpin->setRange(1000, 300000);
+    m_timeoutSpin->setSingleStep(1000);
+    m_timeoutSpin->setSuffix(QStringLiteral(" ms"));
+    m_timeoutSpin->setValue(current.timeoutMs);
+
+    m_alwaysPreviewCheck = new QCheckBox(QStringLiteral("选区命令发送前总是弹出请求预览与确认窗口"), srvBox);
+    m_alwaysPreviewCheck->setChecked(current.alwaysPreviewBeforeSend);
+
+    form->addRow(QStringLiteral("服务地址："), m_endpointEdit);
+    form->addRow(QStringLiteral("API Key："), m_apiKeyEdit);
+    form->addRow(QString(), m_rememberKeyCheck);
+    form->addRow(QStringLiteral("模型名称："), m_modelEdit);
+    form->addRow(QStringLiteral("超时时间："), m_timeoutSpin);
+    form->addRow(QString(), m_alwaysPreviewCheck);
+    root->addWidget(srvBox);
+
+    auto* inlineBox = new QGroupBox(QStringLiteral("手动行内补全（独立权限）"), this);
+    auto* inlineForm = new QFormLayout(inlineBox);
+
+    m_shortcutEdit = new QKeySequenceEdit(QKeySequence(current.inlineShortcut), inlineBox);
+    m_inlineAuthCheck = new QCheckBox(QStringLiteral("授权手动补全发送光标前后上下文（不继承选区命令权限）"), inlineBox);
+    m_inlineAuthCheck->setChecked(current.isInlineContextAuthorizationValid());
+
+    auto* rangeRow = new QHBoxLayout();
+    m_beforeCharsSpin = new QSpinBox(inlineBox);
+    m_beforeCharsSpin->setRange(0, 4000);
+    m_beforeCharsSpin->setValue(current.inlineContextBeforeChars);
+    m_beforeCharsSpin->setSuffix(QStringLiteral(" 字"));
+
+    m_afterCharsSpin = new QSpinBox(inlineBox);
+    m_afterCharsSpin->setRange(0, 2000);
+    m_afterCharsSpin->setValue(current.inlineContextAfterChars);
+    m_afterCharsSpin->setSuffix(QStringLiteral(" 字"));
+
+    rangeRow->addWidget(new QLabel(QStringLiteral("光标前："), inlineBox));
+    rangeRow->addWidget(m_beforeCharsSpin);
+    rangeRow->addSpacing(12);
+    rangeRow->addWidget(new QLabel(QStringLiteral("光标后："), inlineBox));
+    rangeRow->addWidget(m_afterCharsSpin);
+    rangeRow->addStretch();
+
+    m_inlineAuthHint = new QLabel(inlineBox);
+    m_inlineAuthHint->setWordWrap(true);
+    m_inlineAuthHint->setStyleSheet(ThemeManager::instance().mutedHintStyle());
+
+    inlineForm->addRow(QStringLiteral("触发快捷键："), m_shortcutEdit);
+    inlineForm->addRow(QStringLiteral("截取范围："), rangeRow);
+    inlineForm->addRow(QString(), m_inlineAuthCheck);
+    inlineForm->addRow(QString(), m_inlineAuthHint);
+    root->addWidget(inlineBox);
+
+    connect(m_endpointEdit, &QLineEdit::textChanged, this, &AiSettingsDialog::onEndpointTextChanged);
+    connect(m_apiKeyEdit, &QLineEdit::textChanged, this, &AiSettingsDialog::onApiKeyTextChanged);
+    connect(m_beforeCharsSpin, qOverload<int>(&QSpinBox::valueChanged), this, &AiSettingsDialog::updateInlineAuthHint);
+    connect(m_afterCharsSpin, qOverload<int>(&QSpinBox::valueChanged), this, &AiSettingsDialog::updateInlineAuthHint);
+    updateInlineAuthHint();
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("确定"));
+    buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
+    connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    root->addWidget(buttons);
+}
+
+void AiSettingsDialog::setEndpointUrl(const QString& url) { m_endpointEdit->setText(url); }
+void AiSettingsDialog::setApiKey(const QString& key) { m_apiKeyEdit->setText(key); }
+QString AiSettingsDialog::apiKeyText() const { return m_apiKeyEdit->text(); }
+bool AiSettingsDialog::isInlineAuthChecked() const { return m_inlineAuthCheck->isChecked(); }
+void AiSettingsDialog::setInlineAuthChecked(bool checked) { m_inlineAuthCheck->setChecked(checked); }
+
+void AiSettingsDialog::onApiKeyTextChanged(const QString& text) {
+    if (m_updatingKeyField || m_activeEndpointKey.isEmpty()) return;
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty()) {
+        m_endpointKeys.remove(m_activeEndpointKey);
+    } else {
+        m_endpointKeys.insert(m_activeEndpointKey, trimmed);
+    }
+}
+
+void AiSettingsDialog::onEndpointTextChanged() {
+    const QString newKey = AiSettings::normalizeEndpointKey(m_endpointEdit->text());
+    if (newKey != m_activeEndpointKey) {
+        // Isolate API key per service endpoint: NEVER carry old endpoint's key into a new endpoint!
+        m_activeEndpointKey = newKey;
+        m_updatingKeyField = true;
+        m_apiKeyEdit->setText(m_endpointKeys.value(m_activeEndpointKey));
+        m_updatingKeyField = false;
+
+        // Revoke cursor-context authorization automatically whenever endpoint changes;
+        // user must explicitly re-check to authorize sending context to the new service.
+        const QString initAuthEp = AiSettings::normalizeEndpointKey(m_initial.inlineAuthorizedEndpoint);
+        if (m_inlineAuthCheck->isChecked() && newKey != initAuthEp) {
+            m_inlineAuthCheck->setChecked(false);
+        }
+    }
+    updateInlineAuthHint();
+}
+
+void AiSettingsDialog::updateInlineAuthHint() {
+    const QString curNorm = AiSettings::normalizeEndpointKey(m_endpointEdit->text());
+    const QString authNorm = AiSettings::normalizeEndpointKey(m_initial.inlineAuthorizedEndpoint);
+    const bool endpointChanged = (curNorm != authNorm);
+    const bool rangeExpanded = m_beforeCharsSpin->value() > m_initial.inlineAuthorizedBeforeChars ||
+                               m_afterCharsSpin->value() > m_initial.inlineAuthorizedAfterChars;
+    if (m_initial.inlineContextAuthorized && (endpointChanged || rangeExpanded)) {
+        if (rangeExpanded && !endpointChanged && m_inlineAuthCheck->isChecked()) {
+            m_inlineAuthCheck->setChecked(false);
+        }
+        m_inlineAuthHint->setText(QStringLiteral(
+            "安全提示：服务地址已变更或上下文范围扩大，已自动取消原光标上下文授权；如需授权新服务，请手动重新勾选。"));
+    } else {
+        m_inlineAuthHint->setText(QStringLiteral("提示：可改键避开中文输入法冲突。建议仅在按下快捷键时发送光标附近的有限文本。"));
+    }
+}
+
+AiSettings AiSettingsDialog::resultSettings() const {
+    AiSettings s = m_initial;
+    s.enabled = m_enabledCheck->isChecked();
+    s.endpointUrl = m_endpointEdit->text().trimmed();
+    s.endpointApiKeys = m_endpointKeys;
+    const QString normEp = AiSettings::normalizeEndpointKey(s.endpointUrl);
+    const QString curKey = m_apiKeyEdit->text().trimmed();
+    if (!normEp.isEmpty()) {
+        if (curKey.isEmpty()) {
+            s.endpointApiKeys.remove(normEp);
+        } else {
+            s.endpointApiKeys.insert(normEp, curKey);
+        }
+    }
+    s.apiKey = curKey;
+    s.apiKeyBoundEndpoint = normEp;
+    s.persistApiKeyEncrypted = m_rememberKeyCheck->isChecked();
+    s.model = m_modelEdit->text().trimmed();
+    s.timeoutMs = m_timeoutSpin->value();
+    const QString seq = m_shortcutEdit->keySequence().toString(QKeySequence::PortableText);
+    s.inlineShortcut = seq.isEmpty() ? QStringLiteral("Ctrl+Space") : seq;
+    s.inlineContextBeforeChars = m_beforeCharsSpin->value();
+    s.inlineContextAfterChars = m_afterCharsSpin->value();
+    s.alwaysPreviewBeforeSend = m_alwaysPreviewCheck->isChecked();
+
+    if (m_inlineAuthCheck->isChecked()) {
+        s.grantInlineContextAuthorization();
+    } else {
+        s.revokeInlineContextAuthorization();
+    }
+    return s;
+}
+
+} // namespace litetext

@@ -1,0 +1,101 @@
+#include "PreferencesDialog.h"
+#include "AiShortcutsPrefsPage.h"
+#include "EditorPrefsPage.h"
+#include "FilesPrefsPage.h"
+#include "ui/icons/AppIcons.h"
+#include "ui/theme/ThemeManager.h"
+
+#include <QDialogButtonBox>
+#include <QHBoxLayout>
+#include <QListWidget>
+#include <QPushButton>
+#include <QStackedWidget>
+#include <QVBoxLayout>
+
+namespace litetext {
+
+PreferencesDialog::PreferencesDialog(const AppSettings& current, QWidget* parent)
+    : QDialog(parent), m_baseSettings(current) {
+    setWindowTitle(QStringLiteral("LiteText 配置"));
+    setWindowIcon(AppIcons::get(IconId::Preferences));
+    resize(720, 480);
+
+    auto* root = new QVBoxLayout(this);
+    root->setSpacing(10);
+
+    auto* body = new QHBoxLayout();
+    body->setSpacing(12);
+
+    m_navList = new QListWidget(this);
+    m_navList->setFixedWidth(160);
+    m_navList->setIconSize(QSize(18, 18));
+    m_navList->setStyleSheet(ThemeManager::instance().navListStyle());
+    body->addWidget(m_navList);
+
+    m_pagesStack = new QStackedWidget(this);
+    body->addWidget(m_pagesStack, 1);
+    root->addLayout(body, 1);
+
+    auto* bottomRow = new QHBoxLayout();
+    auto* resetBtn = new QPushButton(QStringLiteral("恢复默认"), this);
+    auto* buttons = new QDialogButtonBox(
+        QDialogButtonBox::Ok | QDialogButtonBox::Apply | QDialogButtonBox::Cancel, this);
+    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("确定"));
+    buttons->button(QDialogButtonBox::Apply)->setText(QStringLiteral("应用"));
+    buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
+    bottomRow->addWidget(resetBtn);
+    bottomRow->addStretch();
+    bottomRow->addWidget(buttons);
+    root->addLayout(bottomRow);
+
+    connect(m_navList, &QListWidget::currentRowChanged, m_pagesStack, &QStackedWidget::setCurrentIndex);
+    connect(resetBtn, &QPushButton::clicked, this, [this]() {
+        m_baseSettings = AppSettings{};
+        populateAll(m_baseSettings);
+    });
+    connect(buttons->button(QDialogButtonBox::Apply), &QPushButton::clicked, this, [this]() {
+        emit applied(resultSettings());
+    });
+    connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
+        emit applied(resultSettings());
+        accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+
+    // Register built-in Phase 1 preference pages
+    addPage(new FilesPrefsPage(this));
+    addPage(new EditorPrefsPage(this));
+    auto* aiPage = new AiShortcutsPrefsPage(this);
+    connect(aiPage, &AiShortcutsPrefsPage::openAiSettingsRequested, this, &PreferencesDialog::openAiSettingsRequested);
+    connect(aiPage, &AiShortcutsPrefsPage::openTemplateManagerRequested, this, &PreferencesDialog::openTemplateManagerRequested);
+    addPage(aiPage);
+
+    populateAll(current);
+    if (m_navList->count() > 0) {
+        m_navList->setCurrentRow(0);
+    }
+}
+
+void PreferencesDialog::addPage(IPreferencesPage* page) {
+    if (!page) return;
+    page->setParent(m_pagesStack);
+    m_pages.push_back(page);
+    m_pagesStack->addWidget(page);
+    m_navList->addItem(new QListWidgetItem(page->icon(), page->title()));
+}
+
+void PreferencesDialog::populateAll(const AppSettings& settings) {
+    for (auto* page : m_pages) {
+        page->loadFromSettings(settings);
+    }
+}
+
+AppSettings PreferencesDialog::resultSettings() const {
+    AppSettings result = m_baseSettings;
+    for (auto* page : m_pages) {
+        page->applyToSettings(result);
+    }
+    return result;
+}
+
+} // namespace litetext

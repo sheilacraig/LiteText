@@ -1,0 +1,85 @@
+#include "AppSettings.h"
+#include "AppPaths.h"
+#include "JsonConfigStore.h"
+
+#include <QDir>
+#include <QJsonObject>
+#include <algorithm>
+
+namespace litetext {
+
+QString AppSettings::effectiveDefaultSaveDir() const {
+    const QString trimmed = defaultSaveDir.trimmed();
+    if (!trimmed.isEmpty()) {
+        return QDir::cleanPath(trimmed);
+    }
+    return AppPaths::defaultDocumentsDir();
+}
+
+QString AppSettings::effectiveDraftDir() const {
+    const QString trimmed = customDraftDir.trimmed();
+    if (!trimmed.isEmpty()) {
+        return QDir::cleanPath(trimmed);
+    }
+    return AppPaths::defaultDraftDir();
+}
+
+QString AppSettingsStore::configFilePath() {
+    return AppPaths::appSettingsFile();
+}
+
+AppSettings AppSettingsStore::load(const QString& overridePath) {
+    AppSettings s;
+    const QString path = overridePath.isEmpty() ? configFilePath() : overridePath;
+    const auto maybeObj = JsonConfigStore::readObject(path);
+    if (!maybeObj) return s;
+
+    const QJsonObject& obj = *maybeObj;
+    s.defaultSaveDir = obj.value(QStringLiteral("defaultSaveDir")).toString();
+    s.defaultNewFileEol = eolFromKey(
+        obj.value(QStringLiteral("defaultNewFileEol")).toString(QStringLiteral("CRLF")),
+        EolStyle::CRLF);
+    if (s.defaultNewFileEol != EolStyle::LF && s.defaultNewFileEol != EolStyle::CR) {
+        s.defaultNewFileEol = EolStyle::CRLF;
+    }
+    s.draftAutoSaveEnabled = obj.value(QStringLiteral("draftAutoSaveEnabled")).toBool(true);
+    s.customDraftDir = obj.value(QStringLiteral("customDraftDir")).toString();
+
+    const QString fontFam = obj.value(QStringLiteral("fontFamily")).toString();
+    if (!fontFam.isEmpty()) s.fontFamily = fontFam;
+    s.fontSizePt = std::clamp(obj.value(QStringLiteral("fontSizePt")).toInt(11), 7, 48);
+    s.tabWidth = std::clamp(obj.value(QStringLiteral("tabWidth")).toInt(4), 1, 16);
+    s.useSpacesForTab = obj.value(QStringLiteral("useSpacesForTab")).toBool(true);
+    s.defaultWordWrap = obj.value(QStringLiteral("defaultWordWrap")).toBool(false);
+    s.showLineNumbers = obj.value(QStringLiteral("showLineNumbers")).toBool(true);
+    s.highlightCurrentLine = obj.value(QStringLiteral("highlightCurrentLine")).toBool(true);
+    s.showToolbarLabels = obj.value(QStringLiteral("showToolbarLabels")).toBool(false);
+
+    const QString theme = obj.value(QStringLiteral("themeId")).toString();
+    if (!theme.isEmpty()) s.themeId = theme;
+    return s;
+}
+
+bool AppSettingsStore::save(const AppSettings& s, const QString& overridePath) {
+    const QString path = overridePath.isEmpty() ? configFilePath() : overridePath;
+
+    QJsonObject obj;
+    obj.insert(QStringLiteral("defaultSaveDir"), s.defaultSaveDir.trimmed());
+    obj.insert(QStringLiteral("defaultNewFileEol"), eolToKey(s.defaultNewFileEol));
+    obj.insert(QStringLiteral("draftAutoSaveEnabled"), s.draftAutoSaveEnabled);
+    obj.insert(QStringLiteral("customDraftDir"), s.customDraftDir.trimmed());
+
+    obj.insert(QStringLiteral("fontFamily"), s.fontFamily);
+    obj.insert(QStringLiteral("fontSizePt"), s.fontSizePt);
+    obj.insert(QStringLiteral("tabWidth"), s.tabWidth);
+    obj.insert(QStringLiteral("useSpacesForTab"), s.useSpacesForTab);
+    obj.insert(QStringLiteral("defaultWordWrap"), s.defaultWordWrap);
+    obj.insert(QStringLiteral("showLineNumbers"), s.showLineNumbers);
+    obj.insert(QStringLiteral("highlightCurrentLine"), s.highlightCurrentLine);
+    obj.insert(QStringLiteral("showToolbarLabels"), s.showToolbarLabels);
+    obj.insert(QStringLiteral("themeId"), s.themeId.isEmpty() ? QStringLiteral("light") : s.themeId);
+
+    return JsonConfigStore::writeObject(path, obj);
+}
+
+} // namespace litetext
