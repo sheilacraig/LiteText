@@ -22,11 +22,14 @@ if(MSVC)
 endif()
 
 include(cmake/scintilla.cmake)
+include(cmake/lexilla.cmake)
 
 # ============================================================================
 # Layer 1: litetext_core (Pure core: Qt6::Core + Win32 only — ZERO Gui/Network)
 # ============================================================================
 add_library(litetext_core STATIC
+    src/core/async/SerialTaskQueue.h
+    src/core/async/SerialTaskQueue.cpp
     include/litetext/PluginApi.h
     src/core/document/EolStyle.h
     src/core/document/EolStyle.cpp
@@ -50,10 +53,18 @@ add_library(litetext_core STATIC
     src/core/storage/DraftStore.cpp
     src/core/text/GraphemeUtils.h
     src/core/text/GraphemeUtils.cpp
+    src/core/text/TextLanguage.h
+    src/core/text/TextLanguage.cpp
+    src/core/text/LanguageDetector.h
+    src/core/text/LanguageDetector.cpp
     src/core/text/DiffEngine.h
     src/core/text/DiffEngine.cpp
     src/core/text/AsyncMatchCounter.h
     src/core/text/AsyncMatchCounter.cpp
+    src/core/text/LiteralMatcher.h
+    src/core/text/LiteralMatcher.cpp
+    src/core/text/ReplaceOrchestrator.h
+    src/core/text/ReplaceOrchestrator.cpp
     src/core/platform/ProcessMetrics.h
     src/core/platform/ProcessMetrics.cpp
     src/core/platform/CredentialProtector.h
@@ -65,7 +76,7 @@ target_include_directories(litetext_core PUBLIC
     "${CMAKE_SOURCE_DIR}/src"
 )
 
-target_link_libraries(litetext_core PUBLIC Qt6::Core)
+target_link_libraries(litetext_core PUBLIC Qt6::Core PRIVATE scintilla_unicode)
 
 if(WIN32)
     target_link_libraries(litetext_core PUBLIC psapi crypt32 iphlpapi ws2_32)
@@ -112,6 +123,8 @@ add_library(litetext_app STATIC
     src/app/IEditorHost.h
     src/app/DocumentManager.h
     src/app/DocumentManager.cpp
+    src/app/SaveController.h
+    src/app/SaveController.cpp
     src/app/DraftSessionController.h
     src/app/DraftSessionController.cpp
     src/app/AiController.h
@@ -143,6 +156,8 @@ add_library(litetext_ui STATIC
     src/ui/editor/GhostOverlayRenderer.cpp
     src/ui/editor/ScintillaDocument.h
     src/ui/editor/ScintillaDocument.cpp
+    src/ui/editor/SyntaxHighlighter.h
+    src/ui/editor/SyntaxHighlighter.cpp
     src/ui/editor/FileOpenQueue.h
     src/ui/editor/FileOpenQueue.cpp
     src/ui/editor/ScintillaEditorView.h
@@ -185,6 +200,7 @@ add_library(litetext_ui STATIC
 target_link_libraries(litetext_ui PUBLIC
     litetext_app
     scintilla_qt
+    lexilla
     Qt6::Widgets
 )
 
@@ -220,6 +236,8 @@ add_executable(LiteText_tests
     tests/CoreUnitTests.h
     tests/AiUnitTests.h
     tests/IntegrationTests.h
+    tests/PriorityRegressionTests.h
+    tests/LanguageTests.h
     tests/TestMain.cpp
 )
 
@@ -227,7 +245,11 @@ target_link_libraries(LiteText_tests PRIVATE
     litetext_ui
     Qt6::Test
 )
-add_test(NAME AllTests COMMAND LiteText_tests)
+add_test(NAME AllTests COMMAND LiteText_tests -o -,txt)
+set_tests_properties(AllTests PROPERTIES
+    TIMEOUT 120
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORM_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::Core>/../plugins/platforms"
+)
 
 # ============================================================================
 # Standalone Performance Benchmark Suite (P01-P07)

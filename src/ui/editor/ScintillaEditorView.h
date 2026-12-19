@@ -8,6 +8,7 @@
 
 #include "ScintillaEditBase.h"
 
+#include <QStringList>
 #include <memory>
 
 namespace litetext {
@@ -31,6 +32,9 @@ public:
     void setUntitledName(const QString& name) override { m_doc->setUntitledName(name); }
     PreflightResult loadFromFile(const QString& path, const FileLimits& limits = FileLimits{}) override;
     SaveResult saveToFile(const QString& targetPath, bool checkExternalModification) override;
+    void acceptSavedSnapshot(const QString& path, const FileDiskMeta& meta, uint64_t savedVersion) override {
+        m_doc->acceptSavedSnapshot(path, meta, savedVersion);
+    }
     void loadDraftContent(const QByteArray& utf8, const DraftEntry& entry) override;
     void setInitialContent(const QByteArray& utf8, bool markClean) override;
     void setDefaultEolStyle(EolStyle eol) override { m_doc->setDefaultEolStyle(eol); }
@@ -68,21 +72,27 @@ public:
 
 signals:
     void documentStateChanged();
+    void languageChanged();
     void textSpliced(int64_t position, int64_t removed, int64_t inserted);
     void selectionOrCaretChanged();
     void ghostSuggestionDismissed();
     void ghostSuggestionAccepted(const QString& acceptedText);
     void contextMenuRequested(const QPoint& globalPos);
+    void localFilesDropped(const QStringList& paths);
 
 protected:
     void paintEvent(QPaintEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void inputMethodEvent(QInputMethodEvent* event) override;
     void contextMenuEvent(QContextMenuEvent* event) override;
+    void dragEnterEvent(QDragEnterEvent* event) override;
+    void dragMoveEvent(QDragMoveEvent* event) override;
+    void dropEvent(QDropEvent* event) override;
 
 private:
     void initializeView(bool attachNewDocument);
     void applyVisualStyling();
+    void applyLanguage(bool force = false);
     void applyIndentationAndCaretPrefs();
     void updateLineNumberMargin();
 
@@ -102,6 +112,7 @@ private:
 
     bool m_wordWrap = false;
     int64_t m_lastMarginLineDigits = 0;
+    TextLanguage m_appliedLanguage = TextLanguage::Automatic;
 
     GhostOverlayRenderer m_ghost;
     bool m_imeComposing = false;

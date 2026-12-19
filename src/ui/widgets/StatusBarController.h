@@ -7,6 +7,8 @@
 
 class QLabel;
 class QStatusBar;
+class QToolButton;
+class QMenu;
 
 namespace litetext {
 
@@ -23,6 +25,9 @@ public:
     void updateAiStatus(const QString& text);
     void showTransientMessage(const QString& text, int timeoutMs = 3000);
 
+signals:
+    void languageSelected(litetext::TextLanguage language);
+
 private:
     void applyTheme();
 
@@ -33,6 +38,8 @@ private:
     QLabel* m_eolStatus = nullptr;
     QLabel* m_roStatus = nullptr;
     QLabel* m_aiStatus = nullptr;
+    QToolButton* m_languageButton = nullptr;
+    QMenu* m_languageMenu = nullptr;
 };
 
 } // namespace litetext

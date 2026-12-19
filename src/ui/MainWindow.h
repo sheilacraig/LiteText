@@ -2,6 +2,7 @@
 
 #include "ai/AiTypes.h"
 #include "app/IEditorHost.h"
+#include "app/DraftSessionController.h"
 #include "core/document/FileMetadata.h"
 #include "core/storage/AppSettings.h"
 
@@ -12,6 +13,7 @@
 class QSplitter;
 class QTabWidget;
 class QToolBar;
+class QPushButton;
 
 namespace litetext {
 
@@ -35,7 +37,8 @@ class StatusBarController;
 class MainWindow : public QMainWindow, public IEditorHost {
     Q_OBJECT
 public:
-    explicit MainWindow(bool loadPersistedSettings = true, QWidget* parent = nullptr);
+    explicit MainWindow(bool loadPersistedSettings = true, QWidget* parent = nullptr,
+                        DraftSessionController::DraftWriter draftWriter = {});
     ~MainWindow() override;
 
     // IEditorHost
@@ -70,6 +73,7 @@ public:
     bool isOpeningFile() const;
     void cancelFileOpen();
     bool closeTab(int index, bool interactive = true);
+    // 异步保存入口，返回是否接受请求；完成状态见 DocumentManager::saveFinished。
     bool saveCurrentDocument(bool interactive = true);
     bool saveDocumentAs(IEditorView* view, const QString& explicitPath = {}, bool interactive = true);
     QString resolveInitialSavePath(const IEditorView* view) const;
@@ -92,7 +96,7 @@ public:
     void enableDraftAutoSave(const QString& customDraftDir = {});
     void disableDraftAutoSave();
     int restoreDraftSession();
-    bool flushAllDrafts();
+    quint64 flushAllDrafts(int timeoutMs = 10000);
     QString draftDirectory() const;
 
     // Optional override for injecting mock/headless user prompts in tests (nullptr restores default Qt dialogs)
@@ -102,11 +106,13 @@ public:
 
 signals:
     void firstPaintReady();
+    void closeFinished(bool accepted);
 
 protected:
     void closeEvent(QCloseEvent* event) override;
     void changeEvent(QEvent* event) override;
     void dragEnterEvent(QDragEnterEvent* event) override;
+    void dragMoveEvent(QDragMoveEvent* event) override;
     void dropEvent(QDropEvent* event) override;
 
 private:
@@ -122,6 +128,17 @@ private:
     void showAboutDialog();
     void toggleAiSidebar();
     void openAiChat(bool attachSelection);
+    void handleCloseFlush(quint64 requestId, bool ok);
+    void confirmClose(bool draftsFlushedOk);
+    void beginCloseFlush();
+    void resetClose(const QString& message = {});
+    void setClosePending(bool pending);
+
+    enum class ClosePhase { Idle, WaitingForSave, Flushing, Confirming, Saving, Draining, Ready };
+    ClosePhase m_closePhase = ClosePhase::Idle;
+    quint64 m_closeRequest = 0;
+    bool m_closeDraftsFlushedOk = true;
+    QPushButton* m_cancelClose = nullptr;
 
     AppSettings m_appSettings;
 

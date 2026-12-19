@@ -36,6 +36,19 @@ int64_t GraphemeUtils::countGraphemes(const QByteArray& utf8) {
     return countGraphemes(QString::fromUtf8(utf8));
 }
 
+int64_t GraphemeUtils::countGraphemes(const QByteArray& utf8, const std::atomic<bool>& cancelled) {
+    if (cancelled.load(std::memory_order_relaxed)) return -1;
+    const QString text = QString::fromUtf8(utf8);
+    if (cancelled.load(std::memory_order_relaxed)) return -1;
+    QTextBoundaryFinder finder(QTextBoundaryFinder::Grapheme, text);
+    int64_t count = 0;
+    while (finder.toNextBoundary() != -1) {
+        if ((count & 4095) == 0 && cancelled.load(std::memory_order_relaxed)) return -1;
+        ++count;
+    }
+    return cancelled.load(std::memory_order_relaxed) ? -1 : count;
+}
+
 int64_t GraphemeUtils::countGraphemes(const QString& text) {
     if (text.isEmpty()) return 0;
     QTextBoundaryFinder finder(QTextBoundaryFinder::Grapheme, text);

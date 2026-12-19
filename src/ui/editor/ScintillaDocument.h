@@ -5,11 +5,14 @@
 #include "core/document/IDocument.h"
 #include "core/document/ISearchableDocument.h"
 #include "core/storage/DraftStore.h"
+#include "core/async/SerialTaskQueue.h"
 
 #include <QByteArray>
 #include <QObject>
 #include <QPointer>
 #include <QString>
+#include <QTimer>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 
@@ -18,14 +21,14 @@ namespace Scintilla { class ILoader; }
 
 namespace litetext {
 
-// Document model backed by a Scintilla Document buffer (STYLES_NONE | TEXT_LARGE).
+// 文档缓冲区保留样式存储，语言切换无需重建正文或撤销历史。
 // Separated from ScintillaEditorView so multiple views (Phase 2 Split View) can bind
 // to the same std::shared_ptr<ScintillaDocument>, and consumers depend on IDocument / ISearchableDocument.
 class ScintillaDocument : public QObject, public IDocument, public ISearchableDocument {
     Q_OBJECT
 public:
     explicit ScintillaDocument(QObject* parent = nullptr);
-    ~ScintillaDocument() override = default;
+    ~ScintillaDocument() override;
 
     void attachPrimaryView(ScintillaEditBase* view);
     void detachView(ScintillaEditBase* view);
@@ -35,6 +38,11 @@ public:
     // IDocument
     uint64_t docId() const override { return m_docId; }
     uint64_t contentVersion() const override { return m_contentVersion; }
+    TextLanguage languageSelection() const override { return m_languageSelection; }
+    TextLanguage effectiveLanguage() const override {
+        return m_languageSelection == TextLanguage::Automatic ? m_detectedLanguage : m_languageSelection;
+    }
+    void setLanguage(TextLanguage language) override;
 
     QString filePath() const override { return m_filePath; }
     QString displayName() const override;
@@ -84,6 +92,7 @@ public:
     PreflightResult loadFromFile(const QString& path, const FileLimits& limits = FileLimits{});
     PreflightResult attachLoadedFile(const QString& path, const PreflightResult& pre, intptr_t docPointer);
     SaveResult saveToFile(const QString& targetPath, bool checkExternalModification);
+    void acceptSavedSnapshot(const QString& path, const FileDiskMeta& meta, uint64_t savedVersion);
     void loadDraftContent(const QByteArray& utf8, const DraftEntry& entry);
     void setInitialContent(const QByteArray& utf8, bool markClean);
 
@@ -115,12 +124,37 @@ signals:
     void beforeContentMutated();
     void stateChanged();
     void selectionChanged();
+    void languageChanged();
 
 private:
+    struct MetricsRequest {
+        uint64_t version = 0;
+        SelectionRange selection;
+        int64_t lineStart = 0;
+        QByteArray selectedBytes;
+        QByteArray columnBytes;
+    };
+    SelectionRange selectionGeometry() const;
+    void advanceMetricsSnapshot();
+    bool metricsAreCurrent(const MetricsRequest& request) const;
     void applyEolModeToView(EolStyle eol);
     bool resolveSearchRange(const SearchScope& scope, int64_t& outStart, int64_t& outEnd) const;
+    void detectLanguage();
+    void scheduleLanguageDetection();
 
     QPointer<ScintillaEditBase> m_view;
+    QTimer m_metricsTimer;
+    SerialTaskQueue m_metricsTasks;
+    std::shared_ptr<MetricsRequest> m_metricsWanted;
+    std::shared_ptr<std::atomic<bool>> m_metricsCancel;
+    bool m_metricsRunning = false;
+    mutable uint64_t m_metricsCacheVersion = 0;
+    mutable SelectionRange m_metricsCache;
+    QTimer m_languageTimer;
+    TextLanguage m_languageSelection = TextLanguage::Automatic;
+    TextLanguage m_detectedLanguage = TextLanguage::PlainText;
+    uint64_t m_detectionVersion = 0;
+    QString m_detectionFileName;
 
     uint64_t m_docId = 0;
     uint64_t m_contentVersion = 1;

@@ -3,10 +3,17 @@
 set(SCINTILLA_DIR "${CMAKE_SOURCE_DIR}/third_party/scintilla")
 set(SCINTILLA_QT_DIR "${SCINTILLA_DIR}/qt/ScintillaEditBase")
 
+# 搜索后台与编辑器共用同一份 Unicode 折叠表，避免大小文件使用不同规则。
+add_library(scintilla_unicode STATIC
+    "${SCINTILLA_DIR}/src/CaseConvert.cxx"
+    "${SCINTILLA_DIR}/src/UniConversion.cxx"
+)
+set_target_properties(scintilla_unicode PROPERTIES AUTOMOC OFF)
+target_include_directories(scintilla_unicode PUBLIC "${SCINTILLA_DIR}/src")
+
 set(SCINTILLA_CORE_SOURCES
     "${SCINTILLA_DIR}/src/AutoComplete.cxx"
     "${SCINTILLA_DIR}/src/CallTip.cxx"
-    "${SCINTILLA_DIR}/src/CaseConvert.cxx"
     "${SCINTILLA_DIR}/src/CaseFolder.cxx"
     "${SCINTILLA_DIR}/src/CellBuffer.cxx"
     "${SCINTILLA_DIR}/src/ChangeHistory.cxx"
@@ -33,7 +40,6 @@ set(SCINTILLA_CORE_SOURCES
     "${SCINTILLA_DIR}/src/Selection.cxx"
     "${SCINTILLA_DIR}/src/Style.cxx"
     "${SCINTILLA_DIR}/src/UndoHistory.cxx"
-    "${SCINTILLA_DIR}/src/UniConversion.cxx"
     "${SCINTILLA_DIR}/src/UniqueString.cxx"
     "${SCINTILLA_DIR}/src/ViewStyle.cxx"
     "${SCINTILLA_DIR}/src/XPM.cxx"
@@ -79,6 +85,7 @@ if(MSVC)
 endif()
 
 target_link_libraries(scintilla_qt PUBLIC
+    scintilla_unicode
     Qt6::Core
     Qt6::Gui
     Qt6::Widgets

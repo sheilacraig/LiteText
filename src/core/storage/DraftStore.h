@@ -22,6 +22,7 @@ struct DraftEntry {
     bool wordWrap = false;
     bool hasBom = false;
     EolStyle eol = EolStyle::CRLF;
+    QString language = QStringLiteral("auto");
 };
 
 struct DraftSession {

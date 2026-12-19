@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/async/SerialTaskQueue.h"
+
 #include <QByteArray>
 #include <QMetaType>
 #include <QObject>
@@ -7,11 +9,9 @@
 #include <QVector>
 
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
-#include <mutex>
+#include <memory>
 #include <optional>
-#include <thread>
 
 namespace litetext {
 
@@ -46,8 +46,7 @@ struct MatchCountResult {
     bool cancelled = false;
 };
 
-// Dedicated single-worker cooperative-cancellable match counter.
-// Sleeps on condition_variable with zero CPU usage when idle; cancels in-flight scans in < 1 ms.
+// 串行后台计数器：新请求取消旧请求，完成结果通过信号返回。
 class AsyncMatchCounter : public QObject {
     Q_OBJECT
 public:
@@ -62,17 +61,13 @@ signals:
     void countFinished(const litetext::MatchCountResult& result);
 
 private:
-    void ensureWorkerStarted();
-    void workerLoop();
     static MatchCountResult executeCount(const MatchCountRequest& req, const std::atomic<bool>& cancelFlag);
+    void launchPending();
 
-    std::mutex m_mutex;
-    std::condition_variable m_cv;
+    SerialTaskQueue m_tasks;
     std::optional<MatchCountRequest> m_pending;
-    std::atomic<bool> m_cancelCurrent{false};
-    bool m_stopWorker = false;
-    bool m_workerStarted = false;
-    std::thread m_worker;
+    bool m_running = false;
+    std::shared_ptr<std::atomic<bool>> m_cancelCurrent;
     uint64_t m_nextJobId = 1;
 };
 

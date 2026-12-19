@@ -1,6 +1,8 @@
 #include "AiUnitTests.h"
 #include "CoreUnitTests.h"
 #include "IntegrationTests.h"
+#include "PriorityRegressionTests.h"
+#include "LanguageTests.h"
 
 #include <QApplication>
 #include <QStringList>
@@ -33,6 +35,14 @@ int main(int argc, char* argv[]) {
     if (onlySuite.isEmpty() || onlySuite == QStringLiteral("integration")) {
         litetext::IntegrationTests integrationSuite;
         status |= QTest::qExec(&integrationSuite, qtArgs);
+    }
+    if (onlySuite.isEmpty() || onlySuite == QStringLiteral("priority")) {
+        litetext::PriorityRegressionTests prioritySuite;
+        status |= QTest::qExec(&prioritySuite, qtArgs);
+    }
+    if (onlySuite.isEmpty() || onlySuite == QStringLiteral("language")) {
+        litetext::LanguageTests languageSuite;
+        status |= QTest::qExec(&languageSuite, qtArgs);
     }
     return status;
 }

@@ -1,4 +1,5 @@
 #include "tests/MockAiServer.h"
+#include "app/DocumentManager.h"
 #include "core/io/FileIO.h"
 #include "core/platform/ProcessMetrics.h"
 #include "ui/MainWindow.h"
@@ -11,6 +12,7 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QInputMethodEvent>
@@ -21,6 +23,7 @@
 #include <QSysInfo>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QTimer>
 #include <QtTest/QTest>
 
 #include <algorithm>
@@ -225,7 +228,7 @@ int main(int argc, char* argv[]) {
         gates.push_back(GateCheck{name, detail, ok});
     };
 
-    std::printf("=== LiteText Phase 1 Performance Benchmark & Release Gate (P01-P08) ===\n");
+    std::printf("=== LiteText Phase 1 Performance Benchmark & Release Gate (P01-P09) ===\n");
     std::printf("Mode: %s | Idle=%ds | LeakCycles=%d x %dms | ColdCertified=%s\n",
                 quickMode ? "QUICK" : "FULL ACCEPTANCE",
                 idleSeconds,
@@ -775,6 +778,56 @@ int main(int argc, char* argv[]) {
                    changed && restored && dispatchMs <= 16.0,
                    QString::asprintf("dispatch=%.2f ms total=%.1f ms hits=%lld undo=%s",
                        dispatchMs, elapsedMs, static_cast<long long>(count), restored ? "OK" : "FAIL"));
+    }
+
+    // ------------------------------------------------------------------------
+    // P09：真实 100 MB 正式保存覆盖快照与写盘，测量整个期间的事件循环间隔。
+    // ------------------------------------------------------------------------
+    {
+        MainWindow win(false);
+        auto* view = openThroughWindow(win, path100);
+        const auto expected = view ? computeDocumentSha256(view->document()) : QByteArray{};
+        const auto target = QDir(tempDir.path()).filePath(QStringLiteral("saved_100mb.txt"));
+        bool finished = false;
+        bool saved = false;
+        QEventLoop saveLoop;
+        QObject::connect(win.documentManager(), &DocumentManager::saveFinished, &win, [&](uint64_t, bool ok) {
+            saved = ok;
+            finished = true;
+            saveLoop.quit();
+        });
+        QElapsedTimer elapsed;
+        elapsed.start();
+        qint64 previous = 0;
+        qint64 maxGap = 0;
+        int heartbeats = 0;
+        QTimer heartbeat;
+        heartbeat.setTimerType(Qt::PreciseTimer);
+        QObject::connect(&heartbeat, &QTimer::timeout, &win, [&]() {
+            const auto now = elapsed.nsecsElapsed();
+            maxGap = std::max(maxGap, now - previous);
+            previous = now;
+            ++heartbeats;
+        });
+        heartbeat.start(1);
+        const bool accepted = view && win.saveDocumentAs(view, target, false);
+        const double dispatchMs = elapsed.nsecsElapsed() / 1e6;
+        // 使用正常事件循环，不将 waitUntil 的轮询休眠当作界面停顿。
+        QTimer::singleShot(10000, &saveLoop, &QEventLoop::quit);
+        if (accepted && !finished) saveLoop.exec();
+        const bool done = accepted && finished;
+        const double totalMs = elapsed.nsecsElapsed() / 1e6;
+        maxGap = std::max(maxGap, elapsed.nsecsElapsed() - previous);
+        heartbeat.stop();
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        QFile file(target);
+        const bool exact = done && saved && file.open(QIODevice::ReadOnly) && hash.addData(&file) && hash.result() == expected;
+        const double maxGapMs = maxGap / 1e6;
+        std::printf("[P09] Save 100 MB: dispatch=%.2f ms, total=%.1f ms | EventLoop MaxGap=%.2f ms | SHA-256=%s\n",
+                    dispatchMs, totalMs, maxGapMs, exact ? "MATCH" : "FAIL");
+        recordGate(QStringLiteral("P09.SaveResponsive"), done && saved && heartbeats > 0 && dispatchMs <= 16.0 && maxGapMs <= 16.0,
+                   QString::asprintf("dispatch=%.2f ms, eventLoopMaxGap=%.2f ms <= 16 ms", dispatchMs, maxGapMs));
+        recordGate(QStringLiteral("P09.SaveExact"), exact && !view->document()->isModified(), QStringLiteral("100 MB SHA-256 and save point"));
     }
 
     // ------------------------------------------------------------------------

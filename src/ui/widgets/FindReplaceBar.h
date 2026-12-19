@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/text/AsyncMatchCounter.h"
+#include "core/text/ReplaceOrchestrator.h"
 
 #include <QTimer>
 #include <QWidget>
@@ -32,7 +32,7 @@ public:
     void findPreviousAction();
     void replaceOneAction();
     void replaceAllAction();
-    bool isReplacing() const { return m_replacing; }
+    bool isReplacing() const { return m_orchestrator.isReplacing(); }
     void cancelReplacement();
     int64_t lastReplacementCount() const { return m_lastReplacementCount; }
 
@@ -84,11 +84,9 @@ private:
 
     void applyTheme();
     void captureSelectionScope();
-    void dispatchMatchCount();
-    void advanceTask();
+    void dispatchMatchCount(bool replacing = false);
     void requestCancellation();
     void setReplacing(bool active);
-    void finishReplacement(bool commit, const QString& message);
     void updateMatchLabels();
     void updatePreviewLabel();
     MatchCacheKey buildCacheKey() const;
@@ -115,25 +113,16 @@ private:
     int64_t m_scopeEnd = -1;
 
     // Cached match count & background async counting
-    AsyncMatchCounter m_asyncCounter;
+    ReplaceOrchestrator m_orchestrator;
     QTimer m_debounceTimer;
     QTimer m_editTimer;
     uint64_t m_viewVersion = 0;
     bool m_hasSplice = false;
-    bool m_applyingReplacement = false;
-    bool m_rollingBack = false;
-    bool m_replacing = false;
+    bool m_editing = false;
     int64_t m_lastReplacementCount = 0;
-    QTimer m_sliceTimer;
-    MatchCountRequest m_snapshot;
-    int64_t m_snapshotEnd = 0;
-    MatchCountResult m_plan;
-    qsizetype m_nextBlock = 0;
-    int64_t m_shift = 0;
     MatchCacheKey m_cacheKey;
     bool m_cacheValid = false;
     bool m_countingInBackground = false;
-    uint64_t m_activeJobId = 0;
     int64_t m_cachedTotalMatches = 0;
     int64_t m_cachedCurrentIndex = 0;
     uint64_t m_scanDispatchCount = 0;

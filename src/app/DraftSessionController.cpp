@@ -3,50 +3,48 @@
 #include "core/io/FileIO.h"
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFileInfo>
-#include <QMetaObject>
 #include <algorithm>
 #include <utility>
 
 namespace litetext {
 
 namespace {
-// Interactive drafts <= 4 MB are snapshotted in 256 KB slices and flushed off the UI thread.
-// Larger untitled drafts defer during active typing and stream directly via saveDraftStream (zero extra full copy).
-constexpr int64_t kAsyncSnapshotLimitBytes = 4 * 1024 * 1024;
 constexpr int kSnapshotSliceBytes = 256 * 1024;
+constexpr int kSnapshotBudgetMs = 3;
 constexpr int kFastDebounceMs = 150;
-constexpr int kLargeDraftDebounceMs = 1500;
-} // namespace
+}
 
-DraftSessionController::DraftSessionController(IEditorHost* host,
-                                               DocumentManager* docs,
-                                               QObject* parent)
-    : QObject(parent), m_host(host), m_docs(docs) {
+DraftSessionController::DraftSessionController(IEditorHost* host, DocumentManager* docs,
+                                               QObject* parent, DraftWriter writer)
+    : QObject(parent), m_host(host), m_docs(docs), m_writer(std::move(writer)) {
+    if (!m_writer) {
+        m_writer = [](DraftStore& store, const QString& id, const QVector<QByteArray>& chunks) {
+            return store.saveDraftStream(id, [&chunks](const AtomicFileWriter::ChunkWriter& write) {
+                for (const auto& chunk : chunks) {
+                    if (!write(chunk.constData(), static_cast<int>(chunk.size()))) return false;
+                }
+                return true;
+            });
+        };
+    }
     m_flushTimer.setSingleShot(true);
     m_flushTimer.setInterval(kFastDebounceMs);
-    connect(&m_flushTimer, &QTimer::timeout, this, [this]() { flushAsyncFromTimer(); });
-
-    m_largeDraftTimer.setSingleShot(true);
-    m_largeDraftTimer.setInterval(kLargeDraftDebounceMs);
-    connect(&m_largeDraftTimer, &QTimer::timeout, this, [this]() { flushAll(); });
+    connect(&m_flushTimer, &QTimer::timeout, this, [this]() { startFlush(); });
+    m_snapshotTimer.setSingleShot(true);
+    connect(&m_snapshotTimer, &QTimer::timeout, this, &DraftSessionController::advanceSnapshot);
+    connect(&m_tasks, &SerialTaskQueue::taskFinished, this, [this]() { continuePending(); });
+    if (m_docs) connect(m_docs, &DocumentManager::saveFinished, this, [this](uint64_t, bool) { continuePending(); });
 }
 
 DraftSessionController::~DraftSessionController() {
-    const bool hadPending = m_flushTimer.isActive() || m_largeDraftTimer.isActive() ||
-                            m_rescheduleAfterBg || hasBackgroundWork();
     m_flushTimer.stop();
-    m_largeDraftTimer.stop();
-    if (m_store && m_host && !m_restoring && hadPending) {
-        flushAll();
-    } else {
-        waitForBackgroundWorker();
-    }
-    stopBackgroundWorker();
+    m_snapshotTimer.stop();
+    // 正常关闭已等待完成信号；直接销毁时，工作队列仍独立持有已提交快照。
 }
 
 void DraftSessionController::enable(const QString& customDraftDir) {
-    waitForBackgroundWorker();
     const QString dir = customDraftDir.trimmed().isEmpty() ? DraftStore::defaultDraftDir() : customDraftDir;
     auto previous = m_store ? m_store : m_pausedStore;
     m_pausedStore.reset();
@@ -54,98 +52,152 @@ void DraftSessionController::enable(const QString& customDraftDir) {
         m_store = previous;
         return;
     }
+    abandonSnapshot(true);
     m_store = std::make_shared<DraftStore>(dir);
     if (!previous || !m_host) return;
-
-    // 换目录时使用新的 ID。新清单提交成功后，才可以清理旧目录中的这批草稿。
+    // 新目录的正文与清单均提交成功后，才清理旧目录。
+    m_retiredStores.push_back(previous);
     for (int i = 0; i < m_host->tabCount(); ++i) {
         auto* view = m_host->viewAt(i);
         if (view && view->document()->isUntitled()) view->clearDraftIdentity();
     }
-    if (flushAll()) previous->saveSession({});
+    requestFlush();
 }
 
 void DraftSessionController::disable() {
     m_flushTimer.stop();
-    m_largeDraftTimer.stop();
-    m_rescheduleAfterBg = false;
-    waitForBackgroundWorker();
-    // 暂停写入不等于关闭标签。保留实例锁，避免其他窗口接管正在编辑的草稿。
+    abandonSnapshot(false);
+    finishRequests(std::exchange(m_pendingRequests, {}), false);
+    m_flushPending = false;
     if (m_store) m_pausedStore = std::move(m_store);
     emit draftsFlushed();
 }
 
-void DraftSessionController::discardPausedSession() {
-    if (m_pausedStore) m_pausedStore->saveSession({});
+quint64 DraftSessionController::discardPausedSession() {
+    const auto request = newRequest(10000);
+    const auto store = m_pausedStore;
+    auto ok = std::make_shared<bool>(true);
+    m_tasks.submit([store, ok]() { if (store) *ok = store->saveSession({}); },
+                   [this, store, ok, request](bool executed) {
+        if (executed && *ok && m_pausedStore == store) m_pausedStore.reset();
+        finishRequests({request}, executed && *ok);
+    });
+    return request;
 }
 
 void DraftSessionController::reconfigure(const AppSettings& oldSettings, const AppSettings& newSettings) {
-    const bool enabledChanged = (oldSettings.draftAutoSaveEnabled != newSettings.draftAutoSaveEnabled);
-    const QString oldDir = oldSettings.effectiveDraftDir();
-    const QString newDir = newSettings.effectiveDraftDir();
-    const bool dirChanged = (QDir::cleanPath(oldDir).compare(QDir::cleanPath(newDir), Qt::CaseInsensitive) != 0);
-
-    if (!enabledChanged && !dirChanged) return;
-
+    const bool changed = oldSettings.draftAutoSaveEnabled != newSettings.draftAutoSaveEnabled ||
+        QDir::cleanPath(oldSettings.effectiveDraftDir()).compare(
+            QDir::cleanPath(newSettings.effectiveDraftDir()), Qt::CaseInsensitive) != 0;
+    if (!changed) return;
     if (newSettings.draftAutoSaveEnabled) {
-        const bool resuming = !m_store;
-        enable(newDir);
-        if (resuming) flushAll();
+        enable(newSettings.effectiveDraftDir());
+        requestFlush();
     } else {
         disable();
     }
 }
 
+void DraftSessionController::setAutomaticFlushEnabled(bool enabled) {
+    m_automaticFlushEnabled = enabled;
+    if (!enabled) m_flushTimer.stop();
+    else if (m_flushPending) m_flushTimer.start();
+}
+
 void DraftSessionController::scheduleFlush() {
     if (!m_store || m_restoring) return;
-    m_flushTimer.start();
+    m_flushPending = true;
+    if (m_automaticFlushEnabled) m_flushTimer.start();
 }
 
-bool DraftSessionController::hasBackgroundWork() const {
-    std::lock_guard<std::mutex> lock(m_bgMutex);
-    return m_bgBusy || m_pendingJob.has_value() || !m_completedResults.isEmpty();
+void DraftSessionController::flushIfPending() {
+    if (m_automaticFlushEnabled && m_flushPending && !m_restoring) startFlush();
 }
 
-bool DraftSessionController::flushIfPending() {
-    if (m_restoring) return true;
-    if (m_flushTimer.isActive() || m_largeDraftTimer.isActive() || m_rescheduleAfterBg || hasBackgroundWork()) {
-        return flushAll();
-    }
+quint64 DraftSessionController::newRequest(int timeoutMs) {
+    const auto request = m_nextRequest++;
+    m_liveRequests.insert(request);
+    QTimer::singleShot(std::max(1, timeoutMs), this, [this, request]() {
+        if (!m_liveRequests.remove(request)) return;
+        emit flushFinished(request, false);
+    });
+    return request;
+}
+
+quint64 DraftSessionController::requestFlush(int timeoutMs) {
+    const auto request = newRequest(timeoutMs);
+    m_pendingRequests.push_back(request);
+    m_flushPending = true;
+    m_flushTimer.stop();
+    QTimer::singleShot(0, this, [this]() { startFlush(); });
+    return request;
+}
+
+quint64 DraftSessionController::drain() {
+    const auto request = newRequest(10000);
+    m_flushTimer.stop();
+    abandonSnapshot(false);
+    finishRequests(std::exchange(m_pendingRequests, {}), false);
+    m_flushPending = false;
+    m_tasks.submit([]() {}, [this, request](bool ok) { finishRequests({request}, ok); });
+    return request;
+}
+
+bool DraftSessionController::deferUntilIdle(std::function<void()> operation) {
+    // 尚未交给工作线程的快照可以直接撤销，防止稍后覆盖另存为的目标。
+    abandonSnapshot(true);
+    if (!m_tasks.isBusy()) return false;
+    m_idleOperations.push_back(std::move(operation));
     return true;
+}
+
+void DraftSessionController::continuePending() {
+    if (isFlushing()) return;
+    auto operations = std::exchange(m_idleOperations, {});
+    for (auto& operation : operations) operation();
+    if (!m_pendingRequests.isEmpty() || (m_flushPending && m_automaticFlushEnabled)) {
+        QTimer::singleShot(0, this, [this]() { startFlush(); });
+    }
 }
 
 void DraftSessionController::onDocumentSaved(const QString& clearedDraftId, const QString& savedFilePath) {
     auto store = m_store ? m_store : m_pausedStore;
     if (clearedDraftId.isEmpty() || !store) return;
-    if (store->isSameDraftFile(clearedDraftId, savedFilePath)) {
+    abandonSnapshot(true);
+    const bool preserveFile = store->isSameDraftFile(clearedDraftId, savedFilePath);
+    m_tasks.submit([store, clearedDraftId, preserveFile]() {
+        if (!preserveFile) store->removeDraftFile(clearedDraftId);
         store->releaseDraftOwnership(clearedDraftId);
-    } else if (m_pausedStore) {
-        store->removeDraftFile(clearedDraftId);
-        store->releaseDraftOwnership(clearedDraftId);
-    }
-    if (m_store) flushAll();
+    });
+    scheduleFlush();
 }
 
 void DraftSessionController::onDocumentClosed(const QString& closedDraftId) {
     if (closedDraftId.isEmpty()) return;
+    abandonSnapshot(true);
     if (m_store) {
-        flushAll();
-    } else if (m_pausedStore) {
-        m_pausedStore->removeDraftFile(closedDraftId);
-        m_pausedStore->releaseDraftOwnership(closedDraftId);
+        scheduleFlush();
+    } else if (auto store = m_pausedStore) {
+        m_tasks.submit([store, closedDraftId]() {
+            store->removeDraftFile(closedDraftId);
+            store->releaseDraftOwnership(closedDraftId);
+        });
     }
 }
 
 QString DraftSessionController::tooltipForDraft(const IEditorView* view) const {
     if (!m_store || !view || view->draftId().isEmpty()) return {};
-    return (view->isDraftSynced() ? QStringLiteral("临时草稿（已自动保存）：%1") : QStringLiteral("临时草稿（等待保存）：%1"))
+    return (view->isDraftSynced() ? tr("临时草稿（已自动保存）：%1") : tr("临时草稿（等待保存）：%1"))
         .arg(QDir::toNativeSeparators(m_store->draftFilePath(view->draftId())));
 }
 
 int DraftSessionController::restoreSession() {
     if (!m_store || !m_host || !m_docs) return 0;
 
-    waitForBackgroundWorker();
+    if (isFlushing()) {
+        emit recoveryPending(true);
+        return 0;
+    }
     // Atomically claim unlocked drafts (and migrate any legacy v1 .txt drafts) under our OS instance lock
     bool committed = false;
     const DraftSession session = m_store->claimRecoverableSession(&committed);
@@ -200,310 +252,187 @@ int DraftSessionController::restoreSession() {
     return restoredCount;
 }
 
-void DraftSessionController::ensureWorkerStarted() {
-    std::lock_guard<std::mutex> lock(m_bgMutex);
-    if (m_bgStarted) return;
-    m_bgStop = false;
-    m_bgStarted = true;
-    m_bgThread = std::thread([this]() { workerLoop(); });
-}
-
-void DraftSessionController::workerLoop() {
-    while (true) {
-        BgFlushJob job;
-        {
-            std::unique_lock<std::mutex> lock(m_bgMutex);
-            m_bgCv.wait(lock, [this]() { return m_bgStop || m_pendingJob.has_value(); });
-            if (m_bgStop && !m_pendingJob.has_value()) {
-                break;
-            }
-            job = std::move(*m_pendingJob);
-            m_pendingJob.reset();
-            m_bgBusy = true;
-        }
-
-        BgFlushResult res;
-        res.store = job.store;
-        if (job.store) {
-            for (const QString& remId : job.removals) {
-                job.store->removeDraftFile(remId);
-            }
-            for (const auto& w : job.writes) {
-                const bool ok = job.store->saveDraftStream(
-                    w.draftId,
-                    [&w](const AtomicFileWriter::ChunkWriter& writeChunk) -> bool {
-                        for (const QByteArray& chunk : w.chunks) {
-                            if (!chunk.isEmpty() && !writeChunk(chunk.constData(), static_cast<int>(chunk.size()))) {
-                                return false;
-                            }
-                        }
-                        return true;
-                    });
-                res.writes.push_back(CompletedWrite{w.draftId, w.version, ok});
-            }
-            if (job.updateSession) {
-                DraftSession validSession;
-                int keptIdx = 0;
-                for (int i = 0; i < job.session.drafts.size(); ++i) {
-                    const auto& entry = job.session.drafts[i];
-                    if (QFileInfo::exists(job.store->draftFilePath(entry.draftId))) {
-                        if (i == job.session.activeDraftIndex) {
-                            validSession.activeDraftIndex = keptIdx;
-                        }
-                        validSession.drafts.push_back(entry);
-                        ++keptIdx;
-                    }
-                }
-                res.sessionOk = job.store->saveSession(validSession);
-            }
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(m_bgMutex);
-            m_completedResults.push_back(std::move(res));
-            m_bgBusy = false;
-        }
-        m_bgDoneCv.notify_all();
-        QMetaObject::invokeMethod(this, "onBackgroundFlushComplete", Qt::QueuedConnection);
+void DraftSessionController::startFlush(bool allowQueued) {
+    if (!m_flushPending && m_pendingRequests.isEmpty()) return;
+    // 正式保存已等待旧草稿写完；完成前不再派发可能覆盖同一路径的新草稿。
+    if (!allowQueued && m_docs && m_docs->isSaving()) return;
+    if (!m_store || !m_host || m_restoring) {
+        finishRequests(std::exchange(m_pendingRequests, {}), false);
+        return;
     }
-}
-
-void DraftSessionController::waitForBackgroundWorker() {
-    {
-        std::unique_lock<std::mutex> lock(m_bgMutex);
-        m_bgDoneCv.wait(lock, [this]() { return !m_bgBusy && !m_pendingJob.has_value(); });
-    }
-    applyCompletedResults();
-}
-
-void DraftSessionController::stopBackgroundWorker() {
-    std::thread toJoin;
-    {
-        std::lock_guard<std::mutex> lock(m_bgMutex);
-        if (!m_bgStarted) return;
-        m_bgStop = true;
-        toJoin = std::move(m_bgThread);
-        m_bgStarted = false;
-    }
-    m_bgCv.notify_all();
-    if (toJoin.joinable()) {
-        toJoin.join();
-    }
-}
-
-void DraftSessionController::applyCompletedResults() {
-    QVector<BgFlushResult> results;
-    {
-        std::lock_guard<std::mutex> lock(m_bgMutex);
-        if (m_completedResults.isEmpty()) return;
-        results.swap(m_completedResults);
-    }
-
-    if (m_host) {
-        for (const auto& res : results) {
-            // Only mark drafts persisted when BOTH file write AND session manifest succeeded for the active store
-            if (!res.sessionOk || res.store != m_store) continue;
-            for (const auto& w : res.writes) {
-                if (!w.ok) continue;
-                for (int i = 0; i < m_host->tabCount(); ++i) {
-                    auto* view = m_host->viewAt(i);
-                    if (view && view->draftId() == w.draftId) {
-                        view->markDraftPersisted(w.version);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    emit draftsFlushed();
-}
-
-void DraftSessionController::onBackgroundFlushComplete() {
-    applyCompletedResults();
-    if (m_rescheduleAfterBg && m_store && !m_restoring) {
-        m_rescheduleAfterBg = false;
-        flushAsyncFromTimer();
-    }
-}
-
-void DraftSessionController::flushAsyncFromTimer() {
-    if (!m_store || !m_host || m_restoring) return;
-
-    // Drain any already-finished background completions before taking the next snapshot
-    applyCompletedResults();
-
-    {
-        std::lock_guard<std::mutex> lock(m_bgMutex);
-        if (m_bgBusy || m_pendingJob.has_value()) {
-            m_rescheduleAfterBg = true;
+    if (m_snapshot || (!allowQueued && (m_tasks.isBusy() || !m_idleOperations.isEmpty()))) return;
+    for (int i = 0; i < m_host->tabCount(); ++i) {
+        auto* view = m_host->viewAt(i);
+        if (view && view->document()->isApplyingReplacement()) {
+            scheduleFlush();
             return;
         }
     }
-
-    // 分批操作提交前禁止将半成品写入草稿，完成或回滚时会重新安排暂存。
-    for (int i = 0; i < m_host->tabCount(); ++i) {
-        auto* v = m_host->viewAt(i);
-        if (v && v->document()->isApplyingReplacement()) return;
-    }
-    BgFlushJob job;
+    m_flushPending = false;
+    FlushJob job;
     job.store = m_store;
-    bool hasLargeDeferredDraft = false;
-    int draftIdx = 0;
-    const int activeTabIdx = m_host->currentTabIndex();
-
+    job.retiredStores = m_retiredStores;
     for (int i = 0; i < m_host->tabCount(); ++i) {
         auto* view = m_host->viewAt(i);
-        if (!view || !view->document() || !view->document()->isUntitled()) continue;
-        const IDocument* doc = view->document();
-        const int64_t len = doc->byteLength();
-
-        if (len <= 0) {
+        auto* doc = view ? view->document() : nullptr;
+        if (!doc || !doc->isUntitled()) continue;
+        if (!doc->byteLength()) {
             if (!view->draftId().isEmpty()) {
                 job.removals.push_back(view->draftId());
                 view->clearDraftIdentity();
             }
             continue;
         }
-
-        if (view->draftId().isEmpty()) {
-            view->setDraftId(DraftStore::generateDraftId());
+        if (view->draftId().isEmpty()) view->setDraftId(DraftStore::generateDraftId());
+        if (view->lastSavedDraftVersion() != doc->contentVersion()) {
+            job.writes.push_back({view->draftId(), doc->docId(), doc->contentVersion(), doc->byteLength(), {}});
         }
-
-        const bool dirty = (view->lastSavedDraftVersion() != doc->contentVersion());
-        if (dirty) {
-            if (len <= kAsyncSnapshotLimitBytes) {
-                PendingWrite pw;
-                pw.draftId = view->draftId();
-                pw.version = doc->contentVersion();
-                doc->streamAllBytes([&pw](const char* data, int chunkLen) -> bool {
-                    int offset = 0;
-                    while (offset < chunkLen) {
-                        const int take = std::min(kSnapshotSliceBytes, chunkLen - offset);
-                        pw.chunks.push_back(QByteArray(data + offset, take));
-                        offset += take;
-                    }
-                    return true;
-                });
-                job.writes.push_back(std::move(pw));
-            } else {
-                // Defer large untitled drafts (> 4 MB) until typing pauses to avoid RAM duplication
-                hasLargeDeferredDraft = true;
-            }
-        }
-
-        const SelectionRange sel = doc->selection();
+        const auto selection = doc->selection();
         DraftEntry entry;
         entry.draftId = view->draftId();
         entry.title = doc->displayName();
-        entry.caretByte = sel.caretByte;
-        entry.selStartByte = sel.startByte;
-        entry.selEndByte = sel.endByte;
+        entry.caretByte = selection.caretByte;
+        entry.selStartByte = selection.startByte;
+        entry.selEndByte = selection.endByte;
         entry.wordWrap = view->wordWrap();
+        entry.language = languageKey(doc->languageSelection());
         entry.hasBom = doc->encoding().hasBom;
         entry.eol = doc->encoding().eol;
-        if (i == activeTabIdx) {
-            job.session.activeDraftIndex = draftIdx;
-        }
+        if (i == m_host->currentTabIndex()) job.session.activeDraftIndex = job.session.drafts.size();
         job.session.drafts.push_back(entry);
-        ++draftIdx;
     }
-
-    if (hasLargeDeferredDraft) {
-        m_largeDraftTimer.start();
-    }
-
-    if (job.writes.isEmpty() && job.removals.isEmpty() && hasLargeDeferredDraft) {
-        return;
-    }
-
-    ensureWorkerStarted();
-    {
-        std::lock_guard<std::mutex> lock(m_bgMutex);
-        m_pendingJob = std::move(job);
-    }
-    m_bgCv.notify_one();
+    m_snapshot = std::move(job);
+    m_snapshotWrite = 0;
+    m_snapshotOffset = 0;
+    m_snapshotRequests = std::exchange(m_pendingRequests, {});
+    m_snapshotTimer.start(0);
 }
 
-bool DraftSessionController::flushAll() {
-    m_flushTimer.stop();
-    m_largeDraftTimer.stop();
-    m_rescheduleAfterBg = false;
-    waitForBackgroundWorker();
-    if (!m_store || !m_host) return false;
-
-    for (int i = 0; i < m_host->tabCount(); ++i) {
-        auto* v = m_host->viewAt(i);
-        if (v && v->document()->isApplyingReplacement()) return false;
-    }
-    bool allOk = true;
-    DraftSession session;
-    int draftIdx = 0;
-    const int activeTabIdx = m_host->currentTabIndex();
-    QVector<std::pair<IEditorView*, uint64_t>> writtenThisFlush;
-
+IEditorView* DraftSessionController::findSnapshotView(const PendingWrite& write) const {
+    if (!m_host) return nullptr;
     for (int i = 0; i < m_host->tabCount(); ++i) {
         auto* view = m_host->viewAt(i);
-        if (!view || !view->document() || !view->document()->isUntitled()) continue;
-        const IDocument* doc = view->document();
+        if (view && view->document()->docId() == write.docId && view->draftId() == write.draftId &&
+            view->document()->contentVersion() == write.version && !view->document()->isApplyingReplacement()) return view;
+    }
+    return nullptr;
+}
 
-        if (doc->byteLength() <= 0) {
-            if (!view->draftId().isEmpty()) {
-                m_store->removeDraftFile(view->draftId());
-                view->clearDraftIdentity();
-            }
+void DraftSessionController::advanceSnapshot() {
+    if (!m_snapshot) return;
+    QElapsedTimer slice;
+    slice.start();
+    while (m_snapshotWrite < m_snapshot->writes.size() && slice.elapsed() < kSnapshotBudgetMs) {
+        auto& write = m_snapshot->writes[m_snapshotWrite];
+        auto* view = findSnapshotView(write);
+        if (!view) {
+            abandonSnapshot(true);
+            continuePending();
+            return;
+        }
+        const auto length = std::min<int64_t>(kSnapshotSliceBytes, write.length - m_snapshotOffset);
+        auto chunk = view->document()->readRange(m_snapshotOffset, length);
+        if (chunk.size() != length) {
+            abandonSnapshot(false);
+            return;
+        }
+        write.chunks.push_back(std::move(chunk));
+        m_snapshotOffset += length;
+        if (m_snapshotOffset == write.length) {
+            ++m_snapshotWrite;
+            m_snapshotOffset = 0;
+        }
+    }
+    if (m_snapshotWrite < m_snapshot->writes.size()) m_snapshotTimer.start(0);
+    else submitSnapshot();
+}
+
+void DraftSessionController::abandonSnapshot(bool retry) {
+    m_snapshotTimer.stop();
+    if (!m_snapshot) return;
+    m_snapshot.reset();
+    if (retry) {
+        m_pendingRequests += std::exchange(m_snapshotRequests, {});
+        m_flushPending = true;
+    } else {
+        finishRequests(std::exchange(m_snapshotRequests, {}), false);
+    }
+}
+
+DraftSessionController::FlushResult DraftSessionController::writeSnapshot(const FlushJob& job, const DraftWriter& writer) {
+    FlushResult result;
+    result.ok = true;
+    for (const auto& id : job.removals) job.store->removeDraftFile(id);
+    for (const auto& write : job.writes) {
+        const bool ok = writer(*job.store, write.draftId, write.chunks);
+        result.written.push_back(ok);
+        result.ok = result.ok && ok;
+    }
+    DraftSession valid;
+    for (int i = 0; i < job.session.drafts.size(); ++i) {
+        const auto& entry = job.session.drafts[i];
+        if (!QFileInfo::exists(job.store->draftFilePath(entry.draftId))) {
+            result.ok = false;
             continue;
         }
+        if (i == job.session.activeDraftIndex) valid.activeDraftIndex = valid.drafts.size();
+        valid.drafts.push_back(entry);
+    }
+    result.sessionOk = job.store->saveSession(valid);
+    result.ok = result.ok && result.sessionOk;
+    if (result.ok) {
+        for (const auto& store : job.retiredStores) result.ok = store->saveSession({}) && result.ok;
+    }
+    return result;
+}
 
-        if (view->draftId().isEmpty()) {
-            view->setDraftId(DraftStore::generateDraftId());
-        }
-
-        if (view->lastSavedDraftVersion() != doc->contentVersion()) {
-            // Stream directly from document chunks without duplicating entire document via allBytes()
-            const bool saved = m_store->saveDraftStream(
-                view->draftId(),
-                [doc](const AtomicFileWriter::ChunkWriter& writeChunk) -> bool {
-                    return doc->streamAllBytes(writeChunk);
-                });
-            if (saved) {
-                writtenThisFlush.push_back({view, doc->contentVersion()});
-            } else {
-                allOk = false;
-            }
-        }
-
-        if (QFileInfo::exists(m_store->draftFilePath(view->draftId()))) {
-            const SelectionRange sel = doc->selection();
-            DraftEntry entry;
-            entry.draftId = view->draftId();
-            entry.title = doc->displayName();
-            entry.caretByte = sel.caretByte;
-            entry.selStartByte = sel.startByte;
-            entry.selEndByte = sel.endByte;
-            entry.wordWrap = view->wordWrap();
-            entry.hasBom = doc->encoding().hasBom;
-            entry.eol = doc->encoding().eol;
-
-            if (i == activeTabIdx) {
-                session.activeDraftIndex = draftIdx;
-            }
-            session.drafts.push_back(entry);
-            ++draftIdx;
-        } else {
-            allOk = false;
+void DraftSessionController::submitSnapshot() {
+    for (const auto& write : m_snapshot->writes) {
+        if (!findSnapshotView(write)) {
+            abandonSnapshot(true);
+            continuePending();
+            return;
         }
     }
-
-    const bool sessionOk = m_store->saveSession(session);
-    if (sessionOk) {
-        for (const auto& [v, ver] : writtenThisFlush) {
-            v->markDraftPersisted(ver);
+    auto job = std::make_shared<FlushJob>(std::move(*m_snapshot));
+    m_snapshot.reset();
+    const auto requests = std::exchange(m_snapshotRequests, {});
+    auto result = std::make_shared<FlushResult>();
+    m_tasks.submit([job, result, writer = m_writer]() { *result = writeSnapshot(*job, writer); },
+                   [this, job, result, requests](bool executed) {
+        const bool current = job->store == m_store;
+        if (executed && result->sessionOk && current && m_host) {
+            for (qsizetype i = 0; i < job->writes.size(); ++i) {
+                if (!result->written.value(i)) continue;
+                const auto& write = job->writes[i];
+                for (int tab = 0; tab < m_host->tabCount(); ++tab) {
+                    auto* view = m_host->viewAt(tab);
+                    if (view && view->draftId() == write.draftId) view->markDraftPersisted(write.version);
+                }
+            }
+            if (result->ok) m_retiredStores.clear();
         }
-    } else {
-        allOk = false;
+        emit draftsFlushed();
+        finishRequests(requests, executed && result->ok && current);
+    });
+}
+
+void DraftSessionController::finishRequests(const QVector<quint64>& requests, bool ok) {
+    for (const auto request : requests) {
+        if (m_liveRequests.remove(request)) emit flushFinished(request, ok);
     }
-    emit draftsFlushed();
-    return allOk;
+}
+
+void DraftSessionController::detachHost() {
+    m_flushTimer.stop();
+    if (m_store && m_host && (m_flushPending || m_snapshot || !m_pendingRequests.isEmpty())) {
+        // 直接销毁没有事件循环可用，只收集内存快照，不等待任何磁盘操作。
+        abandonSnapshot(true);
+        startFlush(true);
+        while (m_snapshot) advanceSnapshot();
+    }
+    m_snapshotTimer.stop();
+    m_host = nullptr;
 }
 
 } // namespace litetext

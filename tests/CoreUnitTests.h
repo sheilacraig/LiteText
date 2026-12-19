@@ -13,6 +13,8 @@
 #include <QDir>
 #include <QFile>
 #include <QSignalSpy>
+#include <QSemaphore>
+#include <stdexcept>
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
 
@@ -21,6 +23,39 @@ namespace litetext {
 class CoreUnitTests : public QObject {
     Q_OBJECT
 private slots:
+    void test_serial_tasks_keep_order_and_report_failure() {
+        SerialTaskQueue tasks;
+        QSignalSpy finished(&tasks, &SerialTaskQueue::taskFinished);
+        auto values = std::make_shared<QVector<int>>();
+        const auto first = tasks.submit([values]() { values->push_back(1); });
+        const auto failed = tasks.submit([]() { throw std::runtime_error("test failure"); });
+        const auto last = tasks.submit([values]() { values->push_back(3); });
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 3, 2000);
+        QCOMPARE(*values, (QVector<int>{1, 3}));
+        QCOMPARE(finished[0][0].toULongLong(), first);
+        QCOMPARE(finished[1][0].toULongLong(), failed);
+        QVERIFY(!finished[1][1].toBool());
+        QCOMPARE(finished[2][0].toULongLong(), last);
+        QVERIFY(finished[2][1].toBool());
+    }
+
+    void test_serial_queue_destruction_does_not_wait_or_deliver_callbacks() {
+        auto release = std::make_shared<QSemaphore>();
+        auto completed = std::make_shared<QSemaphore>();
+        bool callbackCalled = false;
+        {
+            SerialTaskQueue tasks;
+            tasks.submit([release, completed]() {
+                release->acquire();
+                completed->release();
+            }, [&callbackCalled](bool) { callbackCalled = true; });
+        }
+        release->release();
+        QVERIFY(completed->tryAcquire(1, 2000));
+        QCoreApplication::processEvents();
+        QVERIFY(!callbackCalled);
+    }
+
     void test_eol_serialization_and_labels() {
         QCOMPARE(eolToKey(EolStyle::CRLF), QStringLiteral("CRLF"));
         QCOMPARE(eolToKey(EolStyle::LF), QStringLiteral("LF"));

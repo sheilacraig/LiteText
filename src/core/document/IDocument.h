@@ -2,6 +2,7 @@
 
 #include "EolStyle.h"
 #include "FileMetadata.h"
+#include "core/text/TextLanguage.h"
 
 #include <QByteArray>
 #include <QString>
@@ -16,8 +17,8 @@ struct SelectionRange {
     int64_t endByte = 0;
     int64_t caretByte = 0;
     int64_t line = 0;            // 0-based line index
-    int64_t graphemeColumn = 0;  // 0-based grapheme column
-    int64_t selectedGraphemes = 0;
+    int64_t graphemeColumn = 0;  // 从零开始；-1 表示正在后台统计
+    int64_t selectedGraphemes = 0; // -1 表示正在后台统计，不能当作字节数显示
 
     bool isEmpty() const { return startByte == endByte; }
     int64_t selectedBytes() const { return endByte > startByte ? (endByte - startByte) : 0; }
@@ -30,6 +31,9 @@ public:
 
     virtual uint64_t docId() const = 0;
     virtual uint64_t contentVersion() const = 0;
+    virtual TextLanguage languageSelection() const = 0;
+    virtual TextLanguage effectiveLanguage() const = 0;
+    virtual void setLanguage(TextLanguage language) = 0;
 
     virtual QString filePath() const = 0;
     virtual QString displayName() const = 0;

@@ -4,6 +4,7 @@
 #include <QString>
 #include <QVector>
 #include <cstdint>
+#include <atomic>
 
 namespace litetext {
 
@@ -11,6 +12,7 @@ namespace litetext {
 class GraphemeUtils {
 public:
     static int64_t countGraphemes(const QByteArray& utf8);
+    static int64_t countGraphemes(const QByteArray& utf8, const std::atomic<bool>& cancelled);
     static int64_t countGraphemes(const QString& text);
     static int64_t utf8OffsetToGraphemeColumn(const QByteArray& lineUtf8, int64_t byteOffsetInLine);
     static QVector<QString> splitGraphemes(const QString& text);

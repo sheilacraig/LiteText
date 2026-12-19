@@ -4,7 +4,9 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QMap>
+#include <QPointer>
 #include <QRegularExpression>
+#include <QTimer>
 
 namespace litetext {
 
@@ -17,6 +19,7 @@ DocumentManager::DocumentManager(IEditorHost* host,
       m_fileWatcher(this) {
     connect(&m_fileWatcher, &QFileSystemWatcher::fileChanged,
             this, &DocumentManager::onWatchedFileChanged);
+    connect(&m_saver, &SaveController::finished, this, &DocumentManager::completeSave);
 }
 
 IUserInteraction* DocumentManager::interaction(bool interactive) const {
@@ -181,89 +184,124 @@ QString DocumentManager::resolveInitialSavePath(const IEditorView* view) const {
 }
 
 bool DocumentManager::saveCurrentDocument(bool interactive) {
-    if (!m_host) return false;
-    IEditorView* view = m_host->currentView();
+    auto* view = m_host ? m_host->currentView() : nullptr;
     if (!view || !view->document()) return false;
-    if (view->document()->isUntitled()) {
-        return saveDocumentAs(view, {}, interactive);
-    }
-
-    const QString path = view->document()->filePath();
-    m_fileWatcher.removePath(path);
-
-    SaveResult res = view->saveToFile(path, true);
-    if (res.error == SaveError::ExternallyModified) {
-        watchFilePath(path);
-        if (!interactive) return false;
-
-        const auto choice = interaction(true)->askExternalConflict(view->document()->displayName());
-        if (choice == ExternalConflictChoice::Reload) {
-            reloadCurrentFromDisk(true);
-            return false;
-        }
-        if (choice == ExternalConflictChoice::SaveAs) {
-            return saveDocumentAs(view, {}, true);
-        }
-        if (choice == ExternalConflictChoice::Overwrite) {
-            m_fileWatcher.removePath(path);
-            res = view->saveToFile(path, false);
-            watchFilePath(path);
-            if (res.error == SaveError::None) {
-                emit documentSaved(view, {});
-                emit uiSyncRequested();
-                return true;
-            }
-        } else {
-            return false;
-        }
-    }
-
-    watchFilePath(path);
-
-    if (res.error != SaveError::None) {
-        if (interactive && interaction(true)->askSaveAfterFailure(QStringLiteral("保存失败"), res.errorMessage)) {
-            return saveDocumentAs(view, {}, true);
-        }
-        return false;
-    }
-
-    emit documentSaved(view, {});
-    emit uiSyncRequested();
-    return true;
+    if (view->document()->isUntitled()) return saveDocumentAs(view, {}, interactive);
+    return requestSave(view, view->document()->filePath(), interactive, false, view->diskMeta());
 }
 
-bool DocumentManager::saveDocumentAs(IEditorView* view,
-                                     const QString& explicitPath,
-                                     bool interactive) {
-    if (!view || !view->document()) return false;
+bool DocumentManager::requestSave(IEditorView* view, const QString& path, bool interactive, bool saveAs,
+                                  std::optional<FileDiskMeta> expectedMeta) {
+    if (!view || !view->document() || isSaving() || view->document()->isApplyingReplacement()) {
+        emit saveStatusChanged(tr("已有保存或替换任务正在进行，请完成后再保存。"));
+        return false;
+    }
+    auto* doc = view->document();
+    SaveRequest request;
+    request.docId = doc->docId();
+    request.version = doc->contentVersion();
+    request.targetPath = path;
+    request.oldPath = doc->filePath();
+    request.interactive = interactive;
+    request.saveAs = saveAs;
+    request.writeBom = doc->encoding().hasBom;
+    request.expectedDiskMeta = expectedMeta;
+    const auto docId = request.docId;
+    m_savingDocId = docId;
+    m_fileWatcher.removePath(path);
+    const bool accepted = m_saver.start(std::move(request), [this, docId]() -> IDocument* {
+        const auto* target = findViewByDocId(docId);
+        return target ? target->document() : nullptr;
+    });
+    if (!accepted) m_savingDocId = 0;
+    if (accepted) emit saveStatusChanged(tr("正在保存 %1…").arg(doc->displayName()));
+    return accepted;
+}
 
+bool DocumentManager::saveDocumentAs(IEditorView* view, const QString& explicitPath, bool interactive) {
+    if (!view || !view->document() || isSaving()) return false;
     QString targetPath = explicitPath;
     if (targetPath.isEmpty()) {
         if (!interactive) return false;
         targetPath = interaction(true)->askSaveFilePath(resolveInitialSavePath(view));
         if (targetPath.isEmpty()) return false;
     }
-
-    const QString oldPath = view->document()->filePath();
-    const QString oldDraftId = view->draftId();
-    // 另存目标可能就是原草稿路径，必须先等旧快照写完。
-    if (!oldDraftId.isEmpty()) emit aboutToSaveDraft();
-    m_fileWatcher.removePath(targetPath);
-
-    const SaveResult res = view->saveToFile(targetPath, false);
-    if (res.error != SaveError::None) {
-        if (!oldPath.isEmpty()) watchFilePath(oldPath);
-        interaction(interactive)->showWarning(QStringLiteral("另存为失败"), res.errorMessage);
-        return false;
+    const auto docId = view->document()->docId();
+    if (!view->draftId().isEmpty() && m_draftSaveDeferrer) {
+        QPointer<DocumentManager> self(this);
+        m_deferredSaveDocId = docId;
+        if (m_draftSaveDeferrer([self, docId, targetPath, interactive]() {
+            if (!self) return;
+            self->m_deferredSaveDocId = 0;
+            auto* target = self->findViewByDocId(docId);
+            if (!target || !self->saveDocumentAs(target, targetPath, interactive)) {
+                if (!self->isSaving()) self->finishSave(docId, false);
+            }
+        })) {
+            emit saveDeferred();
+            return false;
+        }
+        m_deferredSaveDocId = 0;
     }
+    return requestSave(view, targetPath, interactive, true, FileIO::queryDiskMeta(targetPath));
+}
 
-    if (!oldPath.isEmpty() && FileIO::canonicalPathKey(oldPath) != FileIO::canonicalPathKey(targetPath)) {
-        unwatchFilePathIfUnused(oldPath);
+void DocumentManager::completeSave(const SaveRequest& request, const SaveResult& result) {
+    m_savingDocId = 0;
+    auto* view = findViewByDocId(request.docId);
+    watchFilePath(request.oldPath);
+    watchFilePath(request.targetPath);
+    if (!view || !view->document()) {
+        finishSave(request.docId, false);
+        return;
     }
-    watchFilePath(targetPath);
-    emit documentSaved(view, oldDraftId);
+    if (result.error == SaveError::None) {
+        const auto clearedDraftId = view->draftId();
+        view->acceptSavedSnapshot(request.targetPath, result.newDiskMeta, request.version);
+        if (FileIO::canonicalPathKey(request.oldPath) != FileIO::canonicalPathKey(request.targetPath)) {
+            unwatchFilePathIfUnused(request.oldPath);
+        }
+        emit documentSaved(view, clearedDraftId);
+        emit uiSyncRequested();
+        emit saveStatusChanged(view->document()->isModified()
+            ? tr("快照已保存，后续编辑尚未保存。") : tr("保存完成"));
+        finishSave(request.docId, true);
+        return;
+    }
+    if (request.interactive && result.error == SaveError::ExternallyModified) {
+        const auto choice = interaction(true)->askExternalConflict(view->document()->displayName());
+        if (choice == ExternalConflictChoice::Overwrite) {
+            if (requestSave(view, request.targetPath, true, request.saveAs, FileIO::queryDiskMeta(request.targetPath))) return;
+        } else if (choice == ExternalConflictChoice::SaveAs) {
+            if (saveDocumentAs(view, {}, true) || isSaving()) return;
+        } else if (choice == ExternalConflictChoice::Reload) {
+            const int index = m_host->indexOfView(view);
+            if (index >= 0) m_host->setCurrentTabIndex(index);
+            reloadCurrentFromDisk(true);
+        }
+    } else if (request.interactive) {
+        if (!request.saveAs && interaction(true)->askSaveAfterFailure(tr("保存失败"), result.errorMessage)) {
+            if (saveDocumentAs(view, {}, true) || isSaving()) return;
+        } else if (request.saveAs) {
+            interaction(true)->showWarning(tr("另存为失败"), result.errorMessage);
+        }
+    }
     emit uiSyncRequested();
-    return true;
+    emit saveStatusChanged(result.errorMessage);
+    finishSave(request.docId, false);
+}
+
+void DocumentManager::finishSave(uint64_t docId, bool ok) {
+    const auto pendingClose = m_closeAfterSave;
+    m_closeAfterSave.reset();
+    emit saveFinished(docId, ok);
+    if (ok && pendingClose && pendingClose->docId == docId) {
+        QTimer::singleShot(0, this, [this, pendingClose]() {
+            if (auto* view = findViewByDocId(pendingClose->docId)) {
+                closeTab(m_host->indexOfView(view), pendingClose->interactive, pendingClose->draftAutoSaveActive);
+            }
+        });
+    }
 }
 
 bool DocumentManager::confirmSaveBeforeClose(IEditorView* view, bool interactive) {
@@ -276,7 +314,8 @@ bool DocumentManager::confirmSaveBeforeClose(IEditorView* view, bool interactive
 
     const int idx = m_host->indexOfView(view);
     if (idx >= 0) m_host->setCurrentTabIndex(idx);
-    return saveCurrentDocument(true);
+    saveCurrentDocument(true);
+    return false;
 }
 
 bool DocumentManager::closeTab(int index, bool interactive, bool draftAutoSaveActive) {
@@ -284,16 +323,23 @@ bool DocumentManager::closeTab(int index, bool interactive, bool draftAutoSaveAc
     IEditorView* view = m_host->viewAt(index);
     if (!view || !view->document()) return false;
 
+    if (view->document()->docId() == m_savingDocId || view->document()->docId() == m_deferredSaveDocId) {
+        m_closeAfterSave = PendingClose{view->document()->docId(), interactive, draftAutoSaveActive};
+        return false;
+    }
     if (interactive) {
         if (view->document()->isUntitled() && draftAutoSaveActive) {
             if (view->document()->byteLength() > 0) {
                 const auto ans = interaction(true)->askSaveBeforeClose(view->document()->displayName(), true);
                 if (ans == SavePromptChoice::Cancel) return false;
                 if (ans == SavePromptChoice::Save) {
-                    if (!saveDocumentAs(view, {}, true)) return false;
+                    saveDocumentAs(view, {}, true);
+                    if (isSaving()) m_closeAfterSave = PendingClose{view->document()->docId(), interactive, draftAutoSaveActive};
+                    return false;
                 }
             }
         } else if (!confirmSaveBeforeClose(view, true)) {
+            if (isSaving()) m_closeAfterSave = PendingClose{view->document()->docId(), interactive, draftAutoSaveActive};
             return false;
         }
     }
@@ -316,12 +362,14 @@ bool DocumentManager::closeTab(int index, bool interactive, bool draftAutoSaveAc
 
 bool DocumentManager::confirmCloseAllDocuments(bool draftAutoSaveActive, bool draftsFlushedOk) {
     if (!m_host) return true;
+    if (isSaving()) return false;
     bool warnedDraftFailure = false;
 
     for (int i = 0; i < m_host->tabCount(); ++i) {
         IEditorView* v = m_host->viewAt(i);
         if (!v || !v->document()) continue;
         const IDocument* doc = v->document();
+        if (m_closeDiscardedDocs.contains(doc->docId())) continue;
 
         if (doc->isUntitled()) {
             if (doc->byteLength() <= 0) {
@@ -345,18 +393,22 @@ bool DocumentManager::confirmCloseAllDocuments(bool draftAutoSaveActive, bool dr
                 return false;
             }
             if (ans == SavePromptChoice::Save) {
-                if (!saveDocumentAs(v, {}, true)) {
-                    return false;
-                }
+                saveDocumentAs(v, {}, true);
+                return false;
             }
+            m_closeDiscardedDocs.insert(doc->docId());
             continue;
         }
 
         if (doc->isModified()) {
             m_host->setCurrentTabIndex(i);
-            if (!confirmSaveBeforeClose(v, true)) {
+            const auto choice = interaction(true)->askSaveBeforeClose(doc->displayName(), false);
+            if (choice == SavePromptChoice::Cancel) return false;
+            if (choice == SavePromptChoice::Save) {
+                saveCurrentDocument(true);
                 return false;
             }
+            m_closeDiscardedDocs.insert(doc->docId());
         }
     }
     return true;
@@ -366,6 +418,10 @@ bool DocumentManager::reloadCurrentFromDisk(bool interactive) {
     if (!m_host) return false;
     IEditorView* view = m_host->currentView();
     if (!view || !view->document() || view->document()->isUntitled()) return false;
+    if (view->document()->docId() == m_savingDocId || view->document()->docId() == m_deferredSaveDocId) {
+        emit saveStatusChanged(tr("正在保存当前文档，请完成后再重新加载。"));
+        return false;
+    }
 
     if (interactive && view->document()->isModified()) {
         const bool ok = interaction(true)->askConfirm(

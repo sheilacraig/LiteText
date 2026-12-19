@@ -328,13 +328,13 @@ SaveResult FileIO::atomicSave(
     const std::function<bool(const std::function<bool(const char*, int)>& writeChunk)>& provideChunks) {
 
     auto verifyDiskUnchanged = [&](SaveResult& outErr) -> bool {
-        if (expectedDiskMeta == nullptr || !expectedDiskMeta->exists) {
+        if (expectedDiskMeta == nullptr) {
             return true;
         }
         const FileDiskMeta currentDisk = queryDiskMeta(targetPath);
-        if (!currentDisk.exists || currentDisk != *expectedDiskMeta) {
+        if (currentDisk != *expectedDiskMeta) {
             outErr.error = SaveError::ExternallyModified;
-            outErr.errorMessage = QStringLiteral("磁盘上的原文件已被外部程序修改或删除，已中止静默覆盖。");
+            outErr.errorMessage = QStringLiteral("目标文件在保存前或保存期间被外部程序创建、修改或删除，已中止静默覆盖。");
             return false;
         }
         return true;

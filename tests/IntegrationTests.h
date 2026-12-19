@@ -11,6 +11,7 @@
 #include "ui/ai/AiSidebar.h"
 #include "ui/ai/AiChatPane.h"
 #include "app/DraftSessionController.h"
+#include "app/DocumentManager.h"
 #include <QPlainTextEdit>
 #include "ui/commands/CommandRegistry.h"
 #include "ui/dialogs/AiSettingsDialog.h"
@@ -25,6 +26,8 @@
 #include <QInputMethodEvent>
 #include <QKeyEvent>
 #include <QTemporaryDir>
+#include <QSemaphore>
+#include <QScopeGuard>
 #include <QtTest/QtTest>
 
 #ifdef _WIN32
@@ -35,7 +38,229 @@ namespace litetext {
 
 class IntegrationTests : public QObject {
     Q_OBJECT
+private:
+    static bool saveAndWait(MainWindow& window, const std::function<bool()>& start) {
+        QSignalSpy finished(window.documentManager(), &DocumentManager::saveFinished);
+        if (!start() && !window.documentManager()->isSaving()) return false;
+        if (finished.isEmpty() && !finished.wait(5000)) return false;
+        return finished.last()[1].toBool();
+    }
+
+    static bool flushDrafts(MainWindow& window) {
+        QSignalSpy finished(window.draftController(), &DraftSessionController::flushFinished);
+        const auto request = window.flushAllDrafts(5000);
+        QElapsedTimer deadline;
+        deadline.start();
+        while (deadline.elapsed() < 6000) {
+            for (const auto& result : finished) {
+                if (result.at(0).toULongLong() == request) return result.at(1).toBool();
+            }
+            if (!finished.wait(static_cast<int>(6000 - deadline.elapsed()))) break;
+        }
+        return false;
+    }
+
+    static bool closeWindow(MainWindow& window) {
+        QSignalSpy finished(&window, &MainWindow::closeFinished);
+        QCloseEvent event;
+        QApplication::sendEvent(&window, &event);
+        if (event.isAccepted()) return true;
+        if (finished.isEmpty() && !finished.wait(12000)) return false;
+        return finished.last().at(0).toBool();
+    }
+
 private slots:
+    void test_slow_draft_timeout_keeps_events_alive_and_destruction_safe() {
+        QTemporaryDir directory;
+        MainWindow window(false);
+        auto entered = std::make_shared<QSemaphore>();
+        auto release = std::make_shared<QSemaphore>();
+        auto unblock = qScopeGuard([release]() { release->release(); });
+        auto controller = std::make_unique<DraftSessionController>(&window, window.documentManager(), nullptr,
+            [entered, release](DraftStore& store, const QString& id, const QVector<QByteArray>& chunks) {
+                entered->release();
+                release->acquire();
+                return store.saveDraftStream(id, [&chunks](const AtomicFileWriter::ChunkWriter& write) {
+                    for (const auto& chunk : chunks) if (!write(chunk.constData(), chunk.size())) return false;
+                    return true;
+                });
+            });
+        controller->enable(directory.path());
+        window.currentView()->insertUtf8AtCaret(QStringLiteral("慢 IO 仍需完整保留的正文").toUtf8());
+        QSignalSpy finished(controller.get(), &DraftSessionController::flushFinished);
+        const auto request = controller->requestFlush(100);
+        QTRY_VERIFY_WITH_TIMEOUT(entered->available() > 0, 2000);
+        bool heartbeat = false;
+        QTimer::singleShot(0, &window, [&heartbeat]() { heartbeat = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(heartbeat, 1000);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 2000);
+        QCOMPARE(finished[0][0].toULongLong(), request);
+        QVERIFY(!finished[0][1].toBool());
+        QVERIFY(controller->isFlushing());
+        const auto id = window.currentView()->draftId();
+        controller.reset();
+        release->release();
+        const DraftStore reader(directory.path());
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(reader.sessionFilePath()), 3000);
+        QByteArray bytes;
+        QVERIFY(reader.loadDraftContent(id, bytes));
+        QCOMPARE(bytes, QStringLiteral("慢 IO 仍需完整保留的正文").toUtf8());
+        QCOMPARE(finished.count(), 1);
+    }
+
+    void test_large_draft_snapshot_writes_off_ui_thread_and_preserves_bytes() {
+        QTemporaryDir directory;
+        auto entered = std::make_shared<QSemaphore>();
+        auto release = std::make_shared<QSemaphore>();
+        auto unblock = qScopeGuard([release]() { release->release(); });
+        auto background = std::make_shared<std::atomic<bool>>(false);
+        MainWindow window(false, nullptr,
+            [entered, release, background](DraftStore& store, const QString& id, const QVector<QByteArray>& chunks) {
+                background->store(QThread::currentThread() != QCoreApplication::instance()->thread());
+                entered->release();
+                release->acquire();
+                return store.saveDraftStream(id, [&chunks](const AtomicFileWriter::ChunkWriter& write) {
+                    for (const auto& chunk : chunks) if (!write(chunk.constData(), chunk.size())) return false;
+                    return true;
+                });
+            });
+        window.enableDraftAutoSave(directory.path());
+        const QByteArray content = QStringLiteral("大草稿𠀀😀\n").toUtf8().repeated(400000);
+        QVERIFY(content.size() > 4 * 1024 * 1024);
+        window.currentView()->setInitialContent(content, true);
+        QSignalSpy finished(window.draftController(), &DraftSessionController::flushFinished);
+        const auto request = window.flushAllDrafts();
+        QTRY_VERIFY_WITH_TIMEOUT(entered->available() > 0, 3000);
+        QVERIFY(background->load());
+        bool heartbeat = false;
+        QTimer::singleShot(0, &window, [&heartbeat]() { heartbeat = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(heartbeat, 1000);
+        release->release();
+        QTRY_VERIFY_WITH_TIMEOUT(!finished.isEmpty() && finished.last()[0].toULongLong() == request, 3000);
+        QVERIFY(finished.last()[1].toBool());
+        QVERIFY(window.currentView()->isDraftSynced());
+        QByteArray saved;
+        QVERIFY(DraftStore(directory.path()).loadDraftContent(window.currentView()->draftId(), saved));
+        QCOMPARE(saved, content);
+    }
+
+    void test_close_timeout_keeps_window_open_and_ignores_late_completion() {
+        QTemporaryDir directory;
+        auto entered = std::make_shared<QSemaphore>();
+        auto release = std::make_shared<QSemaphore>();
+        auto unblock = qScopeGuard([release]() { release->release(); });
+        auto firstWrite = std::make_shared<std::atomic<bool>>(true);
+        MainWindow window(false, nullptr,
+            [entered, release, firstWrite](DraftStore& store, const QString& id, const QVector<QByteArray>& chunks) {
+                if (firstWrite->exchange(false)) {
+                    entered->release();
+                    release->acquire();
+                }
+                return store.saveDraftStream(id, [&chunks](const AtomicFileWriter::ChunkWriter& write) {
+                    for (const auto& chunk : chunks) if (!write(chunk.constData(), chunk.size())) return false;
+                    return true;
+                });
+            });
+        window.enableDraftAutoSave(directory.path());
+        window.currentView()->insertUtf8AtCaret("keep this window open");
+        window.show();
+        QSignalSpy closed(&window, &MainWindow::closeFinished);
+        QVERIFY(!window.close());
+        QTRY_VERIFY_WITH_TIMEOUT(entered->available() > 0, 2000);
+        bool heartbeat = false;
+        QTimer::singleShot(0, &window, [&heartbeat]() { heartbeat = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(heartbeat, 1000);
+        QTRY_COMPARE_WITH_TIMEOUT(closed.count(), 1, 12000);
+        QVERIFY(!closed.last()[0].toBool());
+        QVERIFY(window.isVisible());
+        QVERIFY(window.centralWidget()->isEnabled());
+        release->release();
+        QTRY_VERIFY_WITH_TIMEOUT(window.currentView()->isDraftSynced() && !window.draftController()->isFlushing(), 3000);
+        QCOMPARE(closed.count(), 1);
+        QVERIFY(window.isVisible());
+        QVERIFY(closeWindow(window));
+    }
+
+    void test_save_as_draft_path_waits_asynchronously_for_old_snapshot() {
+        QTemporaryDir directory;
+        MainWindow window(false);
+        auto entered = std::make_shared<QSemaphore>();
+        auto release = std::make_shared<QSemaphore>();
+        auto unblock = qScopeGuard([release]() { release->release(); });
+        DraftSessionController controller(&window, window.documentManager(), nullptr,
+            [entered, release](DraftStore& store, const QString& id, const QVector<QByteArray>& chunks) {
+                entered->release();
+                release->acquire();
+                return store.saveDraftStream(id, [&chunks](const AtomicFileWriter::ChunkWriter& write) {
+                    for (const auto& chunk : chunks) if (!write(chunk.constData(), chunk.size())) return false;
+                    return true;
+                });
+            });
+        controller.enable(directory.path());
+        window.documentManager()->setDraftSaveDeferrer([&controller](std::function<void()> operation) {
+            return controller.deferUntilIdle(std::move(operation));
+        });
+        connect(window.documentManager(), &DocumentManager::documentSaved, &controller,
+                [&controller](IEditorView* view, const QString& id) { controller.onDocumentSaved(id, view->document()->filePath()); });
+        auto* view = window.currentView();
+        view->insertUtf8AtCaret("old");
+        controller.requestFlush();
+        QTRY_VERIFY_WITH_TIMEOUT(entered->available() > 0, 2000);
+        view->insertUtf8AtCaret(" latest");
+        const QString target = DraftStore(directory.path()).draftFilePath(view->draftId());
+        QSignalSpy deferred(window.documentManager(), &DocumentManager::saveDeferred);
+        QVERIFY(!window.saveDocumentAs(view, target, false));
+        QCOMPARE(deferred.count(), 1);
+        QVERIFY(view->document()->isUntitled());
+        release->release();
+        QTRY_COMPARE_WITH_TIMEOUT(view->document()->filePath(), target, 3000);
+        QSignalSpy finished(&controller, &DraftSessionController::flushFinished);
+        const auto request = controller.drain();
+        QTRY_VERIFY_WITH_TIMEOUT(!finished.isEmpty() && finished.last()[0].toULongLong() == request, 3000);
+        QVERIFY(finished.last()[1].toBool());
+        QFile file(target);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), QByteArray("old latest"));
+        window.documentManager()->setDraftSaveDeferrer({});
+        controller.detachHost();
+    }
+
+    void test_replace_orchestrator_phases_cancel_and_commit() {
+        MainWindow window(false);
+        auto* view = window.currentView();
+        view->setInitialContent("a a a", true);
+        ReplaceOrchestrator orchestrator;
+        QSignalSpy finished(&orchestrator, &ReplaceOrchestrator::replacementFinished);
+        QSignalSpy phases(&orchestrator, &ReplaceOrchestrator::phaseChanged);
+        auto request = [view]() {
+            MatchCountRequest request;
+            request.docId = view->document()->docId();
+            request.docVersion = view->document()->contentVersion();
+            request.query = "a";
+            request.matchCase = true;
+            request.replacement = QByteArray("bbb");
+            return request;
+        };
+        const auto cancellation = connect(&orchestrator, &ReplaceOrchestrator::phaseChanged, &orchestrator,
+            [&orchestrator](ReplaceOrchestrator::Phase phase) {
+                if (phase == ReplaceOrchestrator::Phase::Applying) orchestrator.requestCancellation();
+            });
+        orchestrator.start(view->document(), view->searchableDocument(), request(), view->document()->byteLength());
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 2000);
+        QVERIFY(!finished.last()[0].toBool());
+        QCOMPARE(view->document()->allBytes(), QByteArray("a a a"));
+        QCOMPARE(orchestrator.phase(), ReplaceOrchestrator::Phase::Idle);
+        QVERIFY(phases.count() >= 5);
+        disconnect(cancellation);
+        orchestrator.start(view->document(), view->searchableDocument(), request(), view->document()->byteLength());
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 2, 2000);
+        QVERIFY(finished.last()[0].toBool());
+        QCOMPARE(finished.last()[1].toLongLong(), 3LL);
+        QCOMPARE(view->document()->allBytes(), QByteArray("bbb bbb bbb"));
+        view->document()->undo();
+        QCOMPARE(view->document()->allBytes(), QByteArray("a a a"));
+    }
+
     // E01: Chinese path, CJK/Ext-B/Emoji, BOM/no-BOM, LF/CRLF/Mixed/No-trailing-NL byte-exact preservation
     void test_E01_utf8_bom_eol_and_chinese_path() {
         QTemporaryDir tempDir;
@@ -77,7 +302,7 @@ private slots:
             QCOMPARE(ed->document()->encoding().hasBom, c.expectBom);
             QCOMPARE(ed->document()->encoding().eol, c.expectEol);
 
-            QVERIFY(win.saveDocumentAs(ed, dstPath, false));
+            QVERIFY(saveAndWait(win, [&]() { return win.saveDocumentAs(ed, dstPath, false); }));
             QFile outF(dstPath);
             QVERIFY(outF.open(QIODevice::ReadOnly));
             QCOMPARE(outF.readAll(), c.raw);
@@ -93,7 +318,7 @@ private slots:
         IEditorView* ed = win.openFile(mixedPath, false);
         QVERIFY(ed != nullptr);
         QVERIFY(ed->document()->replaceRange(0, QByteArray("首行A").size(), QByteArray("首行Z"), ed->document()->contentVersion()));
-        QVERIFY(win.saveCurrentDocument(false));
+        QVERIFY(saveAndWait(win, [&]() { return win.saveCurrentDocument(false); }));
 
         QFile checkF(mixedPath);
         QVERIFY(checkF.open(QIODevice::ReadOnly));
@@ -149,7 +374,7 @@ private slots:
             QFile check(p1); QVERIFY(check.open(QIODevice::ReadOnly));
             QCOMPARE(check.readAll(), QByteArray("original A"));
         }
-        QVERIFY(win.saveDocumentAs(ed1, pSaveAs, false));
+        QVERIFY(saveAndWait(win, [&]() { return win.saveDocumentAs(ed1, pSaveAs, false); }));
         {
             QFile check(pSaveAs); QVERIFY(check.open(QIODevice::ReadOnly));
             QCOMPARE(check.readAll(), QByteArray("edited A A"));
@@ -542,9 +767,7 @@ private slots:
             ed1->insertUtf8AtCaret(QStringLiteral("追加内容").toUtf8());
             win1.setCurrentTabIndex(1);
 
-            QCloseEvent closeEv;
-            QApplication::sendEvent(&win1, &closeEv);
-            QVERIFY(closeEv.isAccepted());
+            QVERIFY(closeWindow(win1));
 
             draft2Id = ed2->draftId();
             QVERIFY(!draft2Id.isEmpty());
@@ -570,10 +793,10 @@ private slots:
             QCOMPARE(win2.currentView(), r2);
 
             const QString formalPath = QDir(saveTempDir.path()).filePath(QStringLiteral("正式文档.txt"));
-            QVERIFY(win2.saveDocumentAs(r1, formalPath, false));
+            QVERIFY(saveAndWait(win2, [&]() { return win2.saveDocumentAs(r1, formalPath, false); }));
             QVERIFY(!r1->document()->isUntitled());
             QVERIFY(r1->draftId().isEmpty());
-            QVERIFY(!QFileInfo::exists(DraftStore(draftTempDir.path()).draftFilePath(draft1Id)));
+            QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(DraftStore(draftTempDir.path()).draftFilePath(draft1Id)), 3000);
             QVERIFY(QFileInfo::exists(DraftStore(draftTempDir.path()).draftFilePath(draft2Id)));
 
             QFile f(formalPath);
@@ -655,7 +878,7 @@ private slots:
         QVERIFY(QDir(customSaveDir).exists());
 
         newTab->insertUtf8AtCaret(QStringLiteral("写入自定义草稿目录").toUtf8());
-        QVERIFY(win.flushAllDrafts());
+        QVERIFY(flushDrafts(win));
         QVERIFY(!newTab->draftId().isEmpty());
         QVERIFY(QFileInfo::exists(DraftStore(customDraftDir).draftFilePath(newTab->draftId())));
     }
@@ -701,15 +924,13 @@ private slots:
 
         IEditorView* ed = win.currentView();
         ed->insertUtf8AtCaret(QStringLiteral("重要临时笔记，绝不能静默丢失").toUtf8());
-        QVERIFY(!win.flushAllDrafts());
+        QVERIFY(!flushDrafts(win));
         QVERIFY(!ed->isDraftSynced());
 
         // Attempt close with user choosing Cancel -> MUST reject closeEvent and warn user!
         prompt.nextChoice = SavePromptChoice::Cancel;
         {
-            QCloseEvent ev;
-            QApplication::sendEvent(&win, &ev);
-            QVERIFY(!ev.isAccepted());
+            QVERIFY(!closeWindow(win));
             QVERIFY(prompt.warningCount >= 1);
             QCOMPARE(prompt.savePromptCount, 1);
         }
@@ -717,9 +938,7 @@ private slots:
         // Only if user explicitly chooses Discard should close proceed
         prompt.nextChoice = SavePromptChoice::Discard;
         {
-            QCloseEvent ev;
-            QApplication::sendEvent(&win, &ev);
-            QVERIFY(ev.isAccepted());
+            QVERIFY(closeWindow(win));
             QCOMPARE(prompt.savePromptCount, 2);
         }
     }
@@ -1085,14 +1304,14 @@ private slots:
         win.enableDraftAutoSave(draftDir.path());
         IEditorView* ed = win.currentView();
         ed->insertUtf8AtCaret(QStringLiteral("另存为自身草稿路径的正文内容").toUtf8());
-        QVERIFY(win.flushAllDrafts());
+        QVERIFY(flushDrafts(win));
 
         const QString draftId = ed->draftId();
         QVERIFY(!draftId.isEmpty());
         const QString ownDraftPath = DraftStore(draftDir.path()).draftFilePath(draftId);
         QVERIFY(QFileInfo::exists(ownDraftPath));
 
-        const bool ok = win.saveDocumentAs(ed, ownDraftPath, false);
+        const bool ok = saveAndWait(win, [&]() { return win.saveDocumentAs(ed, ownDraftPath, false); });
         QVERIFY(ok);
         QVERIFY(QFileInfo::exists(ownDraftPath));
         QFile f(ownDraftPath);
@@ -1111,7 +1330,7 @@ private slots:
             win1.enableDraftAutoSave(draftDir.path());
             IEditorView* ed1 = win1.currentView();
             ed1->insertUtf8AtCaret(QStringLiteral("窗口1的未命名草稿").toUtf8());
-            QVERIFY(win1.flushAllDrafts());
+            QVERIFY(flushDrafts(win1));
             const QString id1 = ed1->draftId();
             QVERIFY(QFileInfo::exists(DraftStore(draftDir.path()).draftFilePath(id1)));
 
@@ -1121,10 +1340,10 @@ private slots:
             QCOMPARE(win2.restoreDraftSession(), 0);
             IEditorView* ed2 = win2.currentView();
             ed2->insertUtf8AtCaret(QStringLiteral("窗口2临时内容").toUtf8());
-            QVERIFY(win2.flushAllDrafts());
+            QVERIFY(flushDrafts(win2));
             // Clearing win2's draft MUST NOT delete win1's draft!
             ed2->setInitialContent(QByteArray(), true);
-            QVERIFY(win2.flushAllDrafts());
+            QVERIFY(flushDrafts(win2));
             QVERIFY(QFileInfo::exists(DraftStore(draftDir.path()).draftFilePath(id1)));
         }
 
@@ -1139,7 +1358,7 @@ private slots:
         winFail.enableDraftAutoSave(blockedManifestDir.path());
         IEditorView* edFail = winFail.currentView();
         edFail->insertUtf8AtCaret(QStringLiteral("清单写入失败时不得显示已同步").toUtf8());
-        QVERIFY(!winFail.flushAllDrafts());
+        QVERIFY(!flushDrafts(winFail));
         QVERIFY(!edFail->isDraftSynced());
     }
 
@@ -1251,7 +1470,7 @@ private slots:
         first.setAppSettings(s);
         auto* v = first.currentView();
         v->insertUtf8AtCaret("note");
-        QVERIFY(first.flushAllDrafts());
+        QVERIFY(flushDrafts(first));
         const QString id = v->draftId();
         s.draftAutoSaveEnabled = false;
         first.setAppSettings(s);
@@ -1263,9 +1482,9 @@ private slots:
         first.setAppSettings(s);
         QCOMPARE(v->draftId(), id);
         QCOMPARE(second.restoreDraftSession(), 0);
-        QVERIFY(first.saveDocumentAs(v, dir.filePath("saved.txt"), false));
+        QVERIFY(saveAndWait(first, [&]() { return first.saveDocumentAs(v, dir.filePath("saved.txt"), false); }));
         DraftStore reader(dir.path());
-        QVERIFY(reader.loadSession().drafts.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(reader.loadSession().drafts.isEmpty(), 3000);
         QVERIFY(!QFileInfo::exists(reader.draftFilePath(id)));
         QFile saved(dir.filePath("saved.txt"));
         QVERIFY(saved.open(QIODevice::ReadOnly));
@@ -1280,17 +1499,17 @@ private slots:
         win.enableDraftAutoSave(dir.path());
         auto* view = win.currentView();
         view->insertUtf8AtCaret("draft");
-        QVERIFY(win.flushAllDrafts());
+        QVERIFY(flushDrafts(win));
         DraftStore store(dir.path());
         const QString path = store.draftFilePath(view->draftId());
         view->insertUtf8AtCaret(" saved");
         HANDLE lock = CreateFileW(store.sessionFilePath().toStdWString().c_str(), GENERIC_READ,
                                   FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         QVERIFY(lock != INVALID_HANDLE_VALUE);
-        const bool saved = win.saveDocumentAs(view, path, false);
+        const bool saved = saveAndWait(win, [&]() { return win.saveDocumentAs(view, path, false); });
         CloseHandle(lock);
         QVERIFY(saved);
-        QVERIFY(win.flushAllDrafts());
+        QVERIFY(flushDrafts(win));
         QVERIFY(store.loadSession().drafts.isEmpty());
         QFile file(path);
         QVERIFY(file.open(QIODevice::ReadOnly));
@@ -1335,7 +1554,7 @@ private slots:
         CloseHandle(draft);
         QCOMPARE(n3, 0);
         QVERIFY(w.currentView());
-        QVERIFY(w.flushAllDrafts());
+        QVERIFY(flushDrafts(w));
         QCOMPARE(reader.loadSession().drafts.size(), 1);
         QCOMPARE(other.restoreDraftSession(), 0);
         QCOMPARE(w.restoreDraftSession(), 1);

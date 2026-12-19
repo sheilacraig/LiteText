@@ -1,11 +1,17 @@
 #include "ScintillaEditorView.h"
+#include "SyntaxHighlighter.h"
 #include "ui/theme/ThemeManager.h"
 
 #include <QContextMenuEvent>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
 #include <QInputMethodEvent>
 #include <QKeyEvent>
+#include <QMimeData>
 #include <QPainter>
 #include <QScopedValueRollback>
+#include <QUrl>
 #include <algorithm>
 
 namespace litetext {
@@ -16,6 +22,14 @@ constexpr int kLineNumberMargin = 0;
 
 int toSciColor(const QColor& c) {
     return (c.blue() << 16) | (c.green() << 8) | c.red();
+}
+
+bool hasLocalFileUrls(const QMimeData* mime) {
+    if (!mime || !mime->hasUrls()) return false;
+    for (const QUrl& url : mime->urls()) {
+        if (url.isLocalFile()) return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -68,6 +82,7 @@ void ScintillaEditorView::initializeView(bool attachNewDocument) {
         applyIndentationAndCaretPrefs();
         m_lastMarginLineDigits = 0;
         updateLineNumberMargin();
+        applyLanguage(true);
     });
     connect(m_doc.get(), &ScintillaDocument::beforeContentMutated, this, &ScintillaEditorView::clearGhostSuggestion);
     connect(m_doc.get(), &ScintillaDocument::stateChanged, this, [this]() {
@@ -75,12 +90,17 @@ void ScintillaEditorView::initializeView(bool attachNewDocument) {
         emit documentStateChanged();
     });
     connect(m_doc.get(), &ScintillaDocument::selectionChanged, this, &ScintillaEditorView::selectionOrCaretChanged);
+    connect(m_doc.get(), &ScintillaDocument::languageChanged, this, [this]() {
+        applyLanguage();
+        emit languageChanged();
+    });
 
     if (attachNewDocument) {
         m_doc->attachPrimaryView(this);
     }
 
     applyVisualStyling();
+    applyLanguage();
     applyIndentationAndCaretPrefs();
     updateLineNumberMargin();
 
@@ -109,6 +129,17 @@ void ScintillaEditorView::applyVisualStyling() {
     send(SCI_SETCARETLINEBACK, toSciColor(m_palette.editorCaretLineBg));
     send(SCI_SETSELBACK, 1, toSciColor(m_palette.editorSelectionBg));
     send(SCI_SETCARETFORE, toSciColor(m_palette.editorCaretFg));
+    SyntaxHighlighter::applyColors(*this, m_doc->effectiveLanguage(), m_palette);
+}
+
+void ScintillaEditorView::applyLanguage(bool force) {
+    const auto language = m_doc->effectiveLanguage();
+    if (!force && m_appliedLanguage == language) return;
+    SyntaxHighlighter::applyLexer(*this, language);
+    m_appliedLanguage = language;
+    // 恢复默认配色，避免上一个语言的同编号样式遗留。
+    applyVisualStyling();
+    viewport()->update();
 }
 
 void ScintillaEditorView::applyIndentationAndCaretPrefs() {
@@ -307,6 +338,50 @@ void ScintillaEditorView::inputMethodEvent(QInputMethodEvent* event) {
 void ScintillaEditorView::contextMenuEvent(QContextMenuEvent* event) {
     emit contextMenuRequested(event->globalPos());
     event->accept();
+}
+
+void ScintillaEditorView::dragEnterEvent(QDragEnterEvent* event) {
+    // 拦截 URL 拖放，避免被 ScintillaEditBase 静默吞掉；纯文本拖拽仍交给 Scintilla。
+    if (event->mimeData() && event->mimeData()->hasUrls()) {
+        if (hasLocalFileUrls(event->mimeData())) {
+            event->acceptProposedAction();
+        } else {
+            event->ignore();
+        }
+        return;
+    }
+    ScintillaEditBase::dragEnterEvent(event);
+}
+
+void ScintillaEditorView::dragMoveEvent(QDragMoveEvent* event) {
+    if (event->mimeData() && event->mimeData()->hasUrls()) {
+        if (hasLocalFileUrls(event->mimeData())) {
+            event->acceptProposedAction();
+        } else {
+            event->ignore();
+        }
+        return;
+    }
+    ScintillaEditBase::dragMoveEvent(event);
+}
+
+void ScintillaEditorView::dropEvent(QDropEvent* event) {
+    if (event->mimeData() && event->mimeData()->hasUrls()) {
+        QStringList localFiles;
+        for (const QUrl& url : event->mimeData()->urls()) {
+            if (url.isLocalFile()) {
+                localFiles.append(url.toLocalFile());
+            }
+        }
+        if (!localFiles.isEmpty()) {
+            event->acceptProposedAction();
+            emit localFilesDropped(localFiles);
+        } else {
+            event->ignore();
+        }
+        return;
+    }
+    ScintillaEditBase::dropEvent(event);
 }
 
 void ScintillaEditorView::onScintillaModified(Scintilla::ModificationFlags type,

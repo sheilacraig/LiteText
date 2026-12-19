@@ -24,6 +24,9 @@ public:
 
     uint64_t docId() const override { return 999; }
     uint64_t contentVersion() const override { return 1; }
+    TextLanguage languageSelection() const override { return m_language; }
+    TextLanguage effectiveLanguage() const override { return m_language == TextLanguage::Automatic ? TextLanguage::PlainText : m_language; }
+    void setLanguage(TextLanguage language) override { m_language = language; }
     QString filePath() const override { return m_path; }
     QString displayName() const override { return QStringLiteral("fake.txt"); }
     EncodingInfo encoding() const override { return {}; }
@@ -49,6 +52,7 @@ public:
 private:
     QByteArray m_bytes;
     QString m_path;
+    TextLanguage m_language = TextLanguage::Automatic;
 };
 
 class AiUnitTests : public QObject {

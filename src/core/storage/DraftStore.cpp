@@ -247,6 +247,7 @@ DraftSession DraftStore::parseSessionObject(const QJsonObject& obj, const DraftS
         e.selStartByte = o.value(QStringLiteral("selStartByte")).toInteger(0);
         e.selEndByte = o.value(QStringLiteral("selEndByte")).toInteger(0);
         e.wordWrap = o.value(QStringLiteral("wordWrap")).toBool(false);
+        e.language = o.value(QStringLiteral("language")).toString(QStringLiteral("auto"));
         e.hasBom = o.value(QStringLiteral("hasBom")).toBool(false);
         e.eol = eolFromKey(o.value(QStringLiteral("eol")).toString(), EolStyle::CRLF);
         if (validDraftId(e.draftId) &&
@@ -267,6 +268,7 @@ QJsonObject DraftStore::serializeSessionObject(const DraftSession& session) {
         o.insert(QStringLiteral("selStartByte"), static_cast<qint64>(d.selStartByte));
         o.insert(QStringLiteral("selEndByte"), static_cast<qint64>(d.selEndByte));
         o.insert(QStringLiteral("wordWrap"), d.wordWrap);
+        o.insert(QStringLiteral("language"), d.language);
         o.insert(QStringLiteral("hasBom"), d.hasBom);
         o.insert(QStringLiteral("eol"), eolToKey(d.eol));
         arr.append(o);

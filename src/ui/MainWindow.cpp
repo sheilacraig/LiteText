@@ -19,10 +19,12 @@
 
 #include <QCloseEvent>
 #include <QDragEnterEvent>
+#include <QDragMoveEvent>
 #include <QDropEvent>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QMessageBox>
+#include <QMenuBar>
 #include <QPushButton>
 #include <QStatusBar>
 #include <QMimeData>
@@ -35,7 +37,7 @@
 
 namespace litetext {
 
-MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent)
+MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent, DraftSessionController::DraftWriter draftWriter)
     : QMainWindow(parent) {
     setWindowTitle(QStringLiteral("LiteText"));
     setWindowIcon(AppIcons::appIcon());
@@ -48,7 +50,7 @@ MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent)
     // Core controllers
     m_userInteraction = std::make_unique<QtUserInteraction>(this, [this]() { openAiSettingsDialog(); });
     m_docs = new DocumentManager(this, m_userInteraction.get(), this);
-    m_drafts = new DraftSessionController(this, m_docs, this);
+    m_drafts = new DraftSessionController(this, m_docs, this, std::move(draftWriter));
     m_ai = new AiController(this, m_userInteraction.get(), loadPersistedSettings, this);
     m_commands = new CommandRegistry(this);
 
@@ -85,6 +87,9 @@ MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent)
     m_commands->syncToolbarLabelsState(m_appSettings.showToolbarLabels);
 
     m_statusBar = new StatusBarController(statusBar(), this);
+    connect(m_statusBar, &StatusBarController::languageSelected, this, [this](TextLanguage language) {
+        if (auto* view = currentView()) view->document()->setLanguage(language);
+    });
     m_fileOpen = new FileOpenQueue(m_docs, this);
     auto* stopOpen = new QPushButton(this);
     statusBar()->addWidget(stopOpen);
@@ -114,7 +119,30 @@ MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent)
         syncAllUiState();
     });
 
-    connect(m_docs, &DocumentManager::aboutToSaveDraft, m_drafts, &DraftSessionController::waitForBackgroundWorker);
+    m_docs->setDraftSaveDeferrer([this](std::function<void()> operation) {
+        return m_drafts->deferUntilIdle(std::move(operation));
+    });
+    connect(m_docs, &DocumentManager::saveDeferred, this, [this]() {
+        statusBar()->showMessage(tr("正在等待草稿保存，完成后继续另存为"));
+    });
+    connect(m_docs, &DocumentManager::saveStatusChanged, this, [this](const QString& message) {
+        statusBar()->showMessage(message, 5000);
+    });
+    connect(m_docs, &DocumentManager::saveFinished, this, [this](uint64_t, bool ok) {
+        if (m_closePhase != ClosePhase::WaitingForSave && m_closePhase != ClosePhase::Saving) return;
+        if (!ok) {
+            resetClose(tr("文件保存未完成，窗口保持打开。"));
+        } else if (m_closePhase == ClosePhase::WaitingForSave) {
+            beginCloseFlush();
+        } else {
+            confirmClose(m_closeDraftsFlushedOk);
+        }
+    });
+    m_cancelClose = new QPushButton(tr("取消关闭"), this);
+    statusBar()->addPermanentWidget(m_cancelClose);
+    m_cancelClose->hide();
+    connect(m_cancelClose, &QPushButton::clicked, this, [this]() { resetClose(tr("已取消关闭")); });
+    connect(m_drafts, &DraftSessionController::flushFinished, this, &MainWindow::handleCloseFlush);
     connect(m_docs, &DocumentManager::documentSaved, this, [this](IEditorView* view, const QString& oldDraftId) {
         const QString savedPath = (view && view->document()) ? view->document()->filePath() : QString();
         m_drafts->onDocumentSaved(oldDraftId, savedPath);
@@ -170,7 +198,7 @@ MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent)
 
 MainWindow::~MainWindow() {
     m_findBar->cancelReplacement();
-    m_drafts->flushIfPending();
+    m_drafts->detachHost();
     m_ai->cancelAllRequests();
 }
 
@@ -311,6 +339,10 @@ void MainWindow::registerAllCommands() {
 
 IEditorView* MainWindow::createEditorView() {
     auto* view = new ScintillaEditorView(m_tabs);
+    connect(view, &ScintillaEditorView::languageChanged, this, [this, view]() {
+        if (view == currentView()) m_statusBar->updateDocumentState(view, m_drafts->isEnabled());
+        if (view->document()->isUntitled() && m_drafts->isEnabled()) m_drafts->scheduleFlush();
+    });
     connect(view, &ScintillaEditorView::textSpliced, this, [this, view](int64_t pos, int64_t removed, int64_t inserted) {
         m_findBar->onTextSpliced(view, pos, removed, inserted);
     });
@@ -359,6 +391,12 @@ IEditorView* MainWindow::createEditorView() {
             [this](const AiTemplate& tpl) { m_ai->invokeSelectionTemplate(tpl, true); },
             [this]() { openAiChat(true); },
             this);
+    });
+    connect(view, &ScintillaEditorView::localFilesDropped, this, [this](const QStringList& paths) {
+        if (m_closePhase != ClosePhase::Idle) return;
+        for (const QString& path : paths) {
+            requestOpenFile(path);
+        }
     });
     return view;
 }
@@ -562,20 +600,88 @@ void MainWindow::openAiChat(bool attachSelection) {
     sb->focusChat(attachSelection);
 }
 
+void MainWindow::setClosePending(bool pending) {
+    centralWidget()->setEnabled(!pending);
+    menuBar()->setEnabled(!pending);
+    m_mainToolBar->setEnabled(!pending);
+    m_cancelClose->setVisible(pending);
+    m_drafts->setAutomaticFlushEnabled(!pending);
+}
+
+void MainWindow::resetClose(const QString& message) {
+    m_closeRequest = 0;
+    m_closePhase = ClosePhase::Idle;
+    m_docs->cancelCloseAll();
+    setClosePending(false);
+    if (!message.isEmpty()) statusBar()->showMessage(message, 5000);
+    emit closeFinished(false);
+}
+
 void MainWindow::closeEvent(QCloseEvent* event) {
-    m_findBar->cancelReplacement();
-    bool draftsFlushedOk = true;
-    if (m_drafts->isEnabled()) {
-        draftsFlushedOk = m_drafts->flushAll();
-    }
-    if (!m_docs->confirmCloseAllDocuments(m_drafts->isEnabled(), draftsFlushedOk)) {
-        event->ignore();
+    if (m_closePhase == ClosePhase::Ready) {
+        event->accept();
+        emit closeFinished(true);
         return;
     }
-    cancelFileOpen();
-    m_drafts->discardPausedSession();
-    m_ai->cancelAllRequests();
-    event->accept();
+    event->ignore();
+    if (m_closePhase != ClosePhase::Idle) return;
+    m_findBar->cancelReplacement();
+    m_docs->beginCloseAll();
+    setClosePending(true);
+    if (m_docs->isSaving()) {
+        m_closePhase = ClosePhase::WaitingForSave;
+        statusBar()->showMessage(tr("正在保存文件，完成后关闭窗口…"));
+        return;
+    }
+    beginCloseFlush();
+}
+
+void MainWindow::beginCloseFlush() {
+    if (m_drafts->isEnabled()) {
+        m_closePhase = ClosePhase::Flushing;
+        statusBar()->showMessage(tr("正在保存草稿，完成后关闭窗口…"));
+        m_closeRequest = m_drafts->requestFlush();
+    } else {
+        confirmClose(true);
+    }
+}
+
+void MainWindow::handleCloseFlush(quint64 requestId, bool ok) {
+    if (requestId != m_closeRequest || !m_closeRequest) return;
+    m_closeRequest = 0;
+    if (!ok && m_drafts->isFlushing()) {
+        resetClose(tr("草稿保存尚未完成，窗口保持打开，请稍后重试"));
+        return;
+    }
+    if (m_closePhase == ClosePhase::Flushing) {
+        confirmClose(ok);
+    } else if (m_closePhase == ClosePhase::Draining) {
+        if (!ok) {
+            resetClose(tr("草稿清理失败，窗口保持打开，请检查草稿目录"));
+            return;
+        }
+        m_closePhase = ClosePhase::Ready;
+        cancelFileOpen();
+        m_ai->cancelAllRequests();
+        QTimer::singleShot(0, this, [this]() { close(); });
+    }
+}
+
+void MainWindow::confirmClose(bool draftsFlushedOk) {
+    m_closePhase = ClosePhase::Confirming;
+    m_closeDraftsFlushedOk = draftsFlushedOk;
+    if (!m_docs->confirmCloseAllDocuments(m_drafts->isEnabled(), draftsFlushedOk)) {
+        if (m_docs->isSaving()) {
+            m_closePhase = ClosePhase::Saving;
+            statusBar()->showMessage(tr("正在保存文件，完成后继续关闭…"));
+        } else {
+            resetClose();
+        }
+        return;
+    }
+    m_closePhase = ClosePhase::Draining;
+    // 提示期间的另存为可能产生清理任务，必须完成后才能退出。
+    m_closeRequest = m_drafts->isEnabled() ? m_drafts->drain() : m_drafts->discardPausedSession();
 }
 
 void MainWindow::changeEvent(QEvent* event) {
@@ -589,18 +695,45 @@ void MainWindow::changeEvent(QEvent* event) {
     }
 }
 
+namespace {
+
+bool hasLocalFileUrls(const QMimeData* mime) {
+    if (!mime || !mime->hasUrls()) return false;
+    for (const QUrl& url : mime->urls()) {
+        if (url.isLocalFile()) return true;
+    }
+    return false;
+}
+
+} // namespace
+
 void MainWindow::dragEnterEvent(QDragEnterEvent* event) {
-    if (event->mimeData()->hasUrls()) {
+    if (m_closePhase == ClosePhase::Idle && hasLocalFileUrls(event->mimeData())) {
         event->acceptProposedAction();
+    } else {
+        event->ignore();
+    }
+}
+
+void MainWindow::dragMoveEvent(QDragMoveEvent* event) {
+    if (m_closePhase == ClosePhase::Idle && hasLocalFileUrls(event->mimeData())) {
+        event->acceptProposedAction();
+    } else {
+        event->ignore();
     }
 }
 
 void MainWindow::dropEvent(QDropEvent* event) {
+    if (m_closePhase != ClosePhase::Idle || !hasLocalFileUrls(event->mimeData())) {
+        event->ignore();
+        return;
+    }
     for (const QUrl& url : event->mimeData()->urls()) {
         if (url.isLocalFile()) {
             requestOpenFile(url.toLocalFile());
         }
     }
+    event->acceptProposedAction();
 }
 
 // ============================================================================
@@ -688,7 +821,7 @@ void MainWindow::cancelInlineCompletion() { m_ai->cancelInlineCompletion(); }
 void MainWindow::enableDraftAutoSave(const QString& customDraftDir) { m_drafts->enable(customDraftDir); }
 void MainWindow::disableDraftAutoSave() { m_drafts->disable(); }
 int MainWindow::restoreDraftSession() { return m_drafts->restoreSession(); }
-bool MainWindow::flushAllDrafts() { return m_drafts->flushAll(); }
+quint64 MainWindow::flushAllDrafts(int timeoutMs) { return m_drafts->requestFlush(timeoutMs); }
 QString MainWindow::draftDirectory() const { return m_drafts->draftDirectory(); }
 
 void MainWindow::setUserInteraction(IUserInteraction* customUi) {

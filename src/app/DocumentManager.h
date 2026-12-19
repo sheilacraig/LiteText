@@ -2,13 +2,16 @@
 
 #include "IEditorHost.h"
 #include "IUserInteraction.h"
+#include "SaveController.h"
 #include "core/document/FileMetadata.h"
 #include "core/storage/AppSettings.h"
 
 #include <QFileSystemWatcher>
 #include <QObject>
+#include <QSet>
 #include <QString>
 #include <functional>
+#include <utility>
 
 namespace litetext {
 
@@ -22,6 +25,8 @@ public:
                     QObject* parent = nullptr);
 
     void setUserInteraction(IUserInteraction* ui) { m_ui = ui; }
+    using DraftSaveDeferrer = std::function<bool(std::function<void()>)>;
+    void setDraftSaveDeferrer(DraftSaveDeferrer deferrer) { m_draftSaveDeferrer = std::move(deferrer); }
     void setAppSettings(const AppSettings& settings);
     const AppSettings& appSettings() const { return m_appSettings; }
 
@@ -34,10 +39,15 @@ public:
                           bool interactive = true,
                           const FileLimits& limits = FileLimits{},
                           const PreparedLoad& prepared = {});
+    // 返回是否已接受保存请求；写盘结果通过 saveFinished 返回。
     bool saveCurrentDocument(bool interactive = true);
     bool saveDocumentAs(IEditorView* view,
                         const QString& explicitPath = {},
                         bool interactive = true);
+    bool isSaving() const { return m_saver.busy() || m_deferredSaveDocId != 0; }
+    bool setSaveWriter(SaveController::Writer writer) { return m_saver.setWriter(std::move(writer)); }
+    void beginCloseAll() { m_closeDiscardedDocs.clear(); }
+    void cancelCloseAll() { m_closeDiscardedDocs.clear(); }
     bool closeTab(int index, bool interactive = true, bool draftAutoSaveActive = false);
     bool reloadCurrentFromDisk(bool interactive = true);
 
@@ -54,7 +64,9 @@ public:
 
 signals:
     void documentOpened(IEditorView* view);
-    void aboutToSaveDraft();
+    void saveDeferred();
+    void saveFinished(uint64_t docId, bool ok);
+    void saveStatusChanged(const QString& message);
     void documentSaved(IEditorView* view, const QString& clearedDraftId);
     void documentClosed(uint64_t docId, const QString& closedDraftId);
     void documentReloaded(IEditorView* view);
@@ -69,6 +81,10 @@ private:
     void watchFilePath(const QString& path);
     void unwatchFilePathIfUnused(const QString& path);
     bool confirmSaveBeforeClose(IEditorView* view, bool interactive);
+    bool requestSave(IEditorView* view, const QString& path, bool interactive, bool saveAs,
+                     std::optional<FileDiskMeta> expectedMeta);
+    void completeSave(const SaveRequest& request, const SaveResult& result);
+    void finishSave(uint64_t docId, bool ok);
 
     IEditorHost* m_host = nullptr;
     IUserInteraction* m_ui = nullptr;
@@ -76,6 +92,13 @@ private:
     AppSettings m_appSettings;
     QFileSystemWatcher m_fileWatcher;
     int m_untitledCounter = 1;
+    DraftSaveDeferrer m_draftSaveDeferrer;
+    SaveController m_saver;
+    uint64_t m_savingDocId = 0;
+    uint64_t m_deferredSaveDocId = 0;
+    struct PendingClose { uint64_t docId; bool interactive; bool draftAutoSaveActive; };
+    std::optional<PendingClose> m_closeAfterSave;
+    QSet<uint64_t> m_closeDiscardedDocs;
 };
 
 } // namespace litetext
