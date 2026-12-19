@@ -19,7 +19,7 @@ struct FileDiskMeta {
 struct FileLimits {
     // Decimal MB per product spec Section 8.1 & 8.3
     int64_t maxFileBytes = 100'000'000;
-    int64_t maxSingleLineBytes = 1'000'000;
+    int64_t maxSingleLineBytes = 0; // 默认不限制单行长度；调用方仍可显式设置上限。
 };
 
 enum class OpenError {

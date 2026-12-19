@@ -82,6 +82,9 @@ void StatusBarController::updateDocumentState(const IEditorView* view,
     m_languageButton->setToolTip(automatic
         ? tr("自动识别为 %1；点击选择文本格式").arg(languageName)
         : tr("已手动选择 %1；可在菜单中恢复自动识别").arg(languageName));
+    if (doc->usesLongLineMode()) {
+        m_languageButton->setToolTip(tr("超长行模式：已暂停语法着色和自动换行，仍可编辑、查找和保存。"));
+    }
     for (auto* action : m_languageMenu->actions()) {
         if (action->isCheckable()) action->setChecked(action->data().toInt() == static_cast<int>(doc->languageSelection()));
     }
@@ -110,7 +113,7 @@ void StatusBarController::updateDocumentState(const IEditorView* view,
                                 ? QStringLiteral("临时草稿·已暂存")
                                 : QStringLiteral("临时草稿·暂存中"));
     } else {
-        m_roStatus->setText(QStringLiteral("可写"));
+        m_roStatus->setText(doc->usesLongLineMode() ? tr("可写 · 超长行") : QStringLiteral("可写"));
     }
 }
 

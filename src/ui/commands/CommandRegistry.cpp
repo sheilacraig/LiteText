@@ -206,6 +206,7 @@ void CommandRegistry::syncEditorActionStates(const IEditorView* view, const Sele
 
     if (auto* a = action(CommandId::ViewWordWrap); a && view) {
         QSignalBlocker b(a);
+        a->setEnabled(!doc->usesLongLineMode());
         a->setChecked(view->wordWrap());
     }
     if (auto* a = action(CommandId::ViewReadOnly); a && doc) {

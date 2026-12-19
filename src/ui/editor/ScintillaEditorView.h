@@ -58,7 +58,7 @@ public:
     void setByteSelection(int64_t startByte, int64_t endByte) override { m_doc->setByteSelection(startByte, endByte); }
     void insertUtf8AtCaret(const QByteArray& utf8Text) override { m_doc->insertUtf8AtCaret(utf8Text); }
 
-    bool wordWrap() const override { return m_wordWrap; }
+    bool wordWrap() const override { return m_wordWrap && !m_doc->usesLongLineMode(); }
     void setWordWrap(bool enabled) override;
     void applyEditorPreferences(const AppSettings& settings) override;
     void applyTheme(const ThemePalette& palette);

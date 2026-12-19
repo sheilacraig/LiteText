@@ -238,6 +238,7 @@ add_executable(LiteText_tests
     tests/IntegrationTests.h
     tests/PriorityRegressionTests.h
     tests/LanguageTests.h
+    tests/LongLineTests.h
     tests/TestMain.cpp
 )
 

@@ -50,6 +50,8 @@ public:
     bool isModified() const override;
     bool isReadOnly() const override;
     bool isApplyingReplacement() const override { return m_replacing; }
+    bool usesLongLineMode() const override { return m_longLineMode; }
+    static constexpr int64_t kLongLineThreshold = 256 * 1024;
 
     int64_t byteLength() const override;
     int64_t lineCount() const override;
@@ -125,6 +127,7 @@ signals:
     void stateChanged();
     void selectionChanged();
     void languageChanged();
+    void longLineModeChanged();
 
 private:
     struct MetricsRequest {
@@ -141,6 +144,8 @@ private:
     bool resolveSearchRange(const SearchScope& scope, int64_t& outStart, int64_t& outEnd) const;
     void detectLanguage();
     void scheduleLanguageDetection();
+    void setLongLineMode(bool enabled);
+    void refreshLongLineMode();
 
     QPointer<ScintillaEditBase> m_view;
     QTimer m_metricsTimer;
@@ -165,6 +170,7 @@ private:
     EncodingInfo m_encoding;
     FileDiskMeta m_diskMeta;
     bool m_batchEditing = false;
+    bool m_longLineMode = false;
     bool m_replacing = false;
     bool m_hasReplacement = false;
     int64_t m_previousAnchor = 0;

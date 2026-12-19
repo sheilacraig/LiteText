@@ -348,6 +348,7 @@ PreflightResult ScintillaDocument::loadFromFile(const QString& path, const FileL
     const bool wasReadOnly = isReadOnly();
 
     m_encoding = pre.encoding;
+    setLongLineMode(pre.maxLineBytes > kLongLineThreshold);
     resetBackingDocument(pre.payloadBytes + 64);
     m_view->send(SCI_SETREADONLY, 0);
     m_view->send(SCI_SETUNDOCOLLECTION, 0);
@@ -379,6 +380,7 @@ PreflightResult ScintillaDocument::loadFromFile(const QString& path, const FileL
 PreflightResult ScintillaDocument::attachLoadedFile(const QString& path, const PreflightResult& pre,
                                                    intptr_t docPointer) {
     if (pre.error != OpenError::None || !m_view) return pre;
+    setLongLineMode(pre.maxLineBytes > kLongLineThreshold);
     const bool wasReadOnly = isReadOnly();
     if (docPointer) {
         emit beforeContentMutated();
@@ -481,6 +483,7 @@ void ScintillaDocument::loadDraftContent(const QByteArray& utf8, const DraftEntr
         m_view->send(SCI_APPENDTEXT, static_cast<uptr_t>(utf8.size()), reinterpret_cast<sptr_t>(utf8.constData()));
     }
 
+    refreshLongLineMode();
     applyEolModeToView(entry.eol);
     m_view->send(SCI_EMPTYUNDOBUFFER);
     m_view->send(SCI_SETUNDOCOLLECTION, 1);
@@ -535,6 +538,7 @@ void ScintillaDocument::setInitialContent(const QByteArray& utf8, bool markClean
         }
     }
 
+    refreshLongLineMode();
     m_view->send(SCI_GOTOPOS, 0);
     ++m_contentVersion;
     m_batchEditing = false;
@@ -729,6 +733,7 @@ bool ScintillaDocument::applyReplacementBlock(int64_t start, int64_t end, const 
     m_view->send(SCI_SETTARGETEND, static_cast<uptr_t>(end));
     const auto size = m_view->send(SCI_REPLACETARGET, static_cast<uptr_t>(text.size()),
                                    reinterpret_cast<sptr_t>(text.constData()));
+    if (!m_longLineMode) refreshLongLineMode();
     m_view->send(SCI_SETREADONLY, 1);
     m_hasReplacement = true;
     return size == text.size();
@@ -771,6 +776,7 @@ void ScintillaDocument::finishReplacement(bool commit, const SearchScope& scope)
             }
         }
     }
+    refreshLongLineMode();
     m_replacing = m_batchEditing = false;
     emit stateChanged();
     emit selectionChanged();
@@ -838,6 +844,7 @@ ReplaceAllResult ScintillaDocument::replaceAll(const QString& query, const QStri
     res.finalSelectionStart = rangeStart;
     res.finalSelectionEnd = rangeEnd;
 
+    refreshLongLineMode();
     if (options.scope.selectionOnly && undoStarted) {
         m_view->send(SCI_SETSEL, static_cast<uptr_t>(rangeStart), static_cast<sptr_t>(rangeEnd));
     }
@@ -872,8 +879,36 @@ void ScintillaDocument::insertUtf8AtCaret(const QByteArray& utf8Text) {
 }
 
 void ScintillaDocument::notifyExternalTextModified() {
+    refreshLongLineMode();
     ++m_contentVersion;
     emit stateChanged();
+}
+
+void ScintillaDocument::setLongLineMode(bool enabled) {
+    if (m_longLineMode == enabled) return;
+    m_longLineMode = enabled;
+    emit longLineModeChanged();
+}
+
+void ScintillaDocument::refreshLongLineMode() {
+    if (!m_view) return;
+    // 按阈值取样行索引：任何超过阈值的行至少命中一次，无需逐字节或逐行扫描。
+    const auto total = byteLength();
+    int64_t position = 0;
+    for (;;) {
+        const auto line = m_view->send(SCI_LINEFROMPOSITION, static_cast<uptr_t>(position));
+        const auto start = m_view->send(SCI_POSITIONFROMLINE, static_cast<uptr_t>(line));
+        const auto end = m_view->send(SCI_GETLINEENDPOSITION, static_cast<uptr_t>(line));
+        if (end - start > kLongLineThreshold) {
+            setLongLineMode(true);
+            return;
+        }
+        if (position == total) {
+            setLongLineMode(false);
+            return;
+        }
+        position = std::min(position + kLongLineThreshold, total);
+    }
 }
 
 void ScintillaDocument::setLanguage(TextLanguage language) {

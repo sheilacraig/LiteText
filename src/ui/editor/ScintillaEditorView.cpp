@@ -94,6 +94,13 @@ void ScintillaEditorView::initializeView(bool attachNewDocument) {
         applyLanguage();
         emit languageChanged();
     });
+    connect(m_doc.get(), &ScintillaDocument::longLineModeChanged, this, [this]() {
+        // 先停止换行和词法分析，再进行光标定位或重绘，避免首次显示触发整行重排。
+        send(SCI_SETWRAPMODE, wordWrap() ? SC_WRAP_WORD : SC_WRAP_NONE);
+        send(SCI_SETLAYOUTCACHE, m_doc->usesLongLineMode() ? SC_CACHE_CARET : SC_CACHE_PAGE);
+        applyLanguage();
+        emit documentStateChanged();
+    });
 
     if (attachNewDocument) {
         m_doc->attachPrimaryView(this);
@@ -119,6 +126,7 @@ void ScintillaEditorView::applyVisualStyling() {
 
     sends(SCI_STYLESETFONT, STYLE_DEFAULT, fontUtf8.constData());
     send(SCI_STYLESETSIZE, STYLE_DEFAULT, fontSize);
+    send(SCI_STYLESETCHECKMONOSPACED, STYLE_DEFAULT, 1);
     send(SCI_STYLESETFORE, STYLE_DEFAULT, toSciColor(m_palette.editorFg));
     send(SCI_STYLESETBACK, STYLE_DEFAULT, toSciColor(m_palette.editorBg));
     send(SCI_STYLECLEARALL);
@@ -133,7 +141,7 @@ void ScintillaEditorView::applyVisualStyling() {
 }
 
 void ScintillaEditorView::applyLanguage(bool force) {
-    const auto language = m_doc->effectiveLanguage();
+    const auto language = m_doc->usesLongLineMode() ? TextLanguage::PlainText : m_doc->effectiveLanguage();
     if (!force && m_appliedLanguage == language) return;
     SyntaxHighlighter::applyLexer(*this, language);
     m_appliedLanguage = language;
@@ -209,7 +217,7 @@ void ScintillaEditorView::setInitialContent(const QByteArray& utf8, bool markCle
 
 void ScintillaEditorView::setWordWrap(bool enabled) {
     m_wordWrap = enabled;
-    send(SCI_SETWRAPMODE, enabled ? SC_WRAP_WORD : SC_WRAP_NONE);
+    send(SCI_SETWRAPMODE, wordWrap() ? SC_WRAP_WORD : SC_WRAP_NONE);
 }
 
 void ScintillaEditorView::cut() {

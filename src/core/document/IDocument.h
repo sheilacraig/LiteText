@@ -41,6 +41,7 @@ public:
     virtual bool isModified() const = 0;
     virtual bool isReadOnly() const = 0;
     virtual bool isApplyingReplacement() const { return false; }
+    virtual bool usesLongLineMode() const { return false; }
     virtual bool isUntitled() const { return filePath().isEmpty(); }
 
     virtual int64_t byteLength() const = 0;

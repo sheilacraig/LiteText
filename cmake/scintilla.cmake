@@ -3,6 +3,32 @@
 set(SCINTILLA_DIR "${CMAKE_SOURCE_DIR}/third_party/scintilla")
 set(SCINTILLA_QT_DIR "${SCINTILLA_DIR}/qt/ScintillaEditBase")
 
+# Qt 默认在 endLayout 后释放字形缓存；随后逐字符 cursorToX 会重复排版。
+# 生成本地适配源，不改动 third_party，确保重新获取依赖后仍应用同一修复。
+file(READ "${SCINTILLA_QT_DIR}/PlatQt.cpp" SCINTILLA_QT_PLATFORM)
+set(SCINTILLA_LAYOUT_BEGIN "\ttlay.beginLayout();")
+string(FIND "${SCINTILLA_QT_PLATFORM}" "${SCINTILLA_LAYOUT_BEGIN}" SCINTILLA_LAYOUT_OFFSET)
+if(SCINTILLA_LAYOUT_OFFSET EQUAL -1)
+    message(FATAL_ERROR "Scintilla Qt 排版源码已变化，请重新检查字形缓存适配")
+endif()
+string(REPLACE "${SCINTILLA_LAYOUT_BEGIN}" "\ttlay.setCacheEnabled(true);\n${SCINTILLA_LAYOUT_BEGIN}"
+    SCINTILLA_QT_PLATFORM "${SCINTILLA_QT_PLATFORM}")
+set(SCINTILLA_QT_PLATFORM_PATH "${CMAKE_CURRENT_BINARY_DIR}/scintilla/PlatQt.cpp")
+file(CONFIGURE OUTPUT "${SCINTILLA_QT_PLATFORM_PATH}" CONTENT "${SCINTILLA_QT_PLATFORM}" @ONLY)
+
+# 默认仅缓存不足 40 字节的字形测量，长行拆出的 100 字节片段无法命中。
+# 覆盖控件已有的片段长度；缓存项数量不变，避免中文片段在每次编辑后重复测量。
+file(READ "${SCINTILLA_DIR}/src/PositionCache.cxx" SCINTILLA_POSITION_CACHE)
+set(SCINTILLA_CACHE_LIMIT "constexpr size_t maxCachedLength = 40;")
+string(FIND "${SCINTILLA_POSITION_CACHE}" "${SCINTILLA_CACHE_LIMIT}" SCINTILLA_CACHE_OFFSET)
+if(SCINTILLA_CACHE_OFFSET EQUAL -1)
+    message(FATAL_ERROR "Scintilla 字形测量缓存源码已变化，请重新检查缓存适配")
+endif()
+string(REPLACE "${SCINTILLA_CACHE_LIMIT}" "constexpr size_t maxCachedLength = lengthStartSubdivision + 1;"
+    SCINTILLA_POSITION_CACHE "${SCINTILLA_POSITION_CACHE}")
+set(SCINTILLA_POSITION_CACHE_PATH "${CMAKE_CURRENT_BINARY_DIR}/scintilla/PositionCache.cxx")
+file(CONFIGURE OUTPUT "${SCINTILLA_POSITION_CACHE_PATH}" CONTENT "${SCINTILLA_POSITION_CACHE}" @ONLY)
+
 # 搜索后台与编辑器共用同一份 Unicode 折叠表，避免大小文件使用不同规则。
 add_library(scintilla_unicode STATIC
     "${SCINTILLA_DIR}/src/CaseConvert.cxx"
@@ -33,7 +59,7 @@ set(SCINTILLA_CORE_SOURCES
     "${SCINTILLA_DIR}/src/LineMarker.cxx"
     "${SCINTILLA_DIR}/src/MarginView.cxx"
     "${SCINTILLA_DIR}/src/PerLine.cxx"
-    "${SCINTILLA_DIR}/src/PositionCache.cxx"
+    "${SCINTILLA_POSITION_CACHE_PATH}"
     "${SCINTILLA_DIR}/src/RESearch.cxx"
     "${SCINTILLA_DIR}/src/RunStyles.cxx"
     "${SCINTILLA_DIR}/src/ScintillaBase.cxx"
@@ -46,7 +72,7 @@ set(SCINTILLA_CORE_SOURCES
 )
 
 set(SCINTILLA_QT_SOURCES
-    "${SCINTILLA_QT_DIR}/PlatQt.cpp"
+    "${SCINTILLA_QT_PLATFORM_PATH}"
     "${SCINTILLA_QT_DIR}/PlatQt.h"
     "${SCINTILLA_QT_DIR}/ScintillaQt.cpp"
     "${SCINTILLA_QT_DIR}/ScintillaQt.h"

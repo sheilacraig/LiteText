@@ -3,6 +3,7 @@
 #include "IntegrationTests.h"
 #include "PriorityRegressionTests.h"
 #include "LanguageTests.h"
+#include "LongLineTests.h"
 
 #include <QApplication>
 #include <QStringList>
@@ -43,6 +44,10 @@ int main(int argc, char* argv[]) {
     if (onlySuite.isEmpty() || onlySuite == QStringLiteral("language")) {
         litetext::LanguageTests languageSuite;
         status |= QTest::qExec(&languageSuite, qtArgs);
+    }
+    if (onlySuite.isEmpty() || onlySuite == QStringLiteral("longline")) {
+        litetext::LongLineTests longLineSuite;
+        status |= QTest::qExec(&longLineSuite, qtArgs);
     }
     return status;
 }
