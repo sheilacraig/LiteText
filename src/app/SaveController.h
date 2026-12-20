@@ -19,12 +19,14 @@ struct SaveRequest {
     bool interactive = false;
     bool saveAs = false;
     bool writeBom = false;
+    QString encoding = QStringLiteral("UTF-8");
     std::optional<FileDiskMeta> expectedDiskMeta;
 };
 
 struct SaveSnapshot {
     SaveRequest request;
     QVector<QByteArray> chunks;
+    std::shared_ptr<const PagedFile> paged;
     int64_t capturedBytes = 0;
 };
 

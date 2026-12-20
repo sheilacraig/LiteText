@@ -45,6 +45,9 @@ enum class CommandId {
     ViewReadOnly,
     ViewAiSidebar,
     ViewToolbarLabels,
+    ViewThemeSystem,
+    ViewThemeLight,
+    ViewThemeDark,
 
     AiToggleEnabled,
     AiOpenChat,
@@ -104,6 +107,7 @@ public:
     void syncEditorActionStates(const IEditorView* view, const SelectionRange& sel);
     void syncAiSettingsState(const AiSettings& settings);
     void syncToolbarLabelsState(bool showLabels);
+    void syncThemeState(const QString& themeId);
     void syncAiSidebarChecked(bool visible);
     void refreshIcons();
 

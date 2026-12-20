@@ -1,5 +1,6 @@
 #include "ScintillaDocument.h"
 #include "core/io/FileIO.h"
+#include "core/io/TextCodec.h"
 #include "core/text/GraphemeUtils.h"
 #include "core/text/LiteralMatcher.h"
 #include "core/text/LanguageDetector.h"
@@ -17,9 +18,8 @@ namespace litetext {
 
 namespace {
 std::atomic<uint64_t> g_nextDocId{1};
-constexpr int64_t kMaxLineForPageCache = 8 * 1024;
 int documentOptionsFor(int64_t bytes) {
-    // 普通文件使用标准索引，超过 2 GiB 时才启用宽索引；两种模式均保留样式存储。
+    // 普通文件使用标准索引，超过 2 GiB 时才启用宽索引。
     return bytes >= std::numeric_limits<int32_t>::max() ? SC_DOCUMENTOPTION_TEXT_LARGE : SC_DOCUMENTOPTION_DEFAULT;
 }
 } // namespace
@@ -49,6 +49,15 @@ void ScintillaDocument::attachPrimaryView(ScintillaEditBase* view) {
     m_view = view;
     if (m_view) {
         resetBackingDocument(0);
+        connect(view, &ScintillaEditBase::notify, this, [this](Scintilla::NotificationData* n) {
+            if (n->nmhdr.code != Scintilla::Notification::Modified ||
+                !(int(n->modificationType) & SC_MOD_CONTAINER) || n->token < 1 || n->token > m_formats.size()) return;
+            const auto& change = m_formats[n->token-1];
+            m_encoding = int(n->modificationType) & SC_PERFORMED_UNDO ? change.first : change.second;
+            applyEolModeToView(m_encoding.eol);
+            ++m_contentVersion;
+            emit stateChanged();
+        });
     }
 }
 
@@ -63,9 +72,31 @@ intptr_t ScintillaDocument::nativeDocPointer() const {
     return static_cast<intptr_t>(m_view->send(SCI_GETDOCPOINTER));
 }
 
+void ScintillaDocument::setPageLineOffset(qint64 offset) {
+    if (!m_pages || !m_view) return;
+    m_pages->lineOffset=offset;
+    auto* native=static_cast<Scintilla::Internal::Document*>(
+        reinterpret_cast<Scintilla::IDocumentEditable*>(nativeDocPointer()));
+    if (native) native->displayLineOffset=offset;
+    m_view->viewport()->update();
+}
+
+bool ScintillaDocument::ensureStyleStorage() {
+    auto* native=static_cast<Scintilla::Internal::Document*>(
+        reinterpret_cast<Scintilla::IDocumentEditable*>(nativeDocPointer()));
+    if (!native) return false;
+    try {
+        native->EnableStyles();
+        return true;
+    } catch (const std::bad_alloc&) {
+        emit pageStatus(tr("内存不足，保留纯文本显示。"));
+        return false;
+    }
+}
+
 std::shared_ptr<Scintilla::ILoader> ScintillaDocument::createLoader(int64_t reserve) {
     // 与 SCI_CREATELOADER 相同的独立文档。在工作线程预分配，避免大块清零占用界面线程。
-    const auto options = static_cast<Scintilla::DocumentOption>(documentOptionsFor(reserve));
+    const auto options = static_cast<Scintilla::DocumentOption>(documentOptionsFor(reserve) | SC_DOCUMENTOPTION_STYLES_NONE);
     auto* doc = new Scintilla::Internal::Document(options);
     doc->AddRef();
     std::shared_ptr<Scintilla::ILoader> loader(doc, [](Scintilla::ILoader* ptr) { ptr->Release(); });
@@ -118,7 +149,7 @@ void ScintillaDocument::setDefaultEolStyle(EolStyle eol) {
 }
 
 bool ScintillaDocument::isModified() const {
-    return m_view && m_view->send(SCI_GETMODIFY) != 0;
+    return (m_pages && m_pages->dirty) || (m_view && m_view->send(SCI_GETMODIFY) != 0);
 }
 
 bool ScintillaDocument::isReadOnly() const {
@@ -126,7 +157,7 @@ bool ScintillaDocument::isReadOnly() const {
 }
 
 void ScintillaDocument::setReadOnlyMode(bool readOnly) {
-    if (m_replacing) return;
+    if (m_replacing || (m_pages && m_pages->saving)) return;
     if (!m_view) return;
     m_view->send(SCI_SETREADONLY, readOnly ? 1 : 0);
     emit stateChanged();
@@ -318,69 +349,69 @@ void ScintillaDocument::endUndoAction() {
 }
 
 bool ScintillaDocument::canUndo() const {
-    return m_view && m_view->send(SCI_CANUNDO) != 0;
+    return (m_pages && !m_pages->undo.isEmpty()) || (m_view && m_view->send(SCI_CANUNDO) != 0);
 }
 
 bool ScintillaDocument::canRedo() const {
-    return m_view && m_view->send(SCI_CANREDO) != 0;
+    return (m_pages && !m_pages->redo.isEmpty()) || (m_view && m_view->send(SCI_CANREDO) != 0);
 }
 
 void ScintillaDocument::undo() {
-    if (!m_view || m_replacing) return;
+    if (!m_view || m_replacing || isReadOnly()) return;
     emit beforeContentMutated();
+    if (m_pages && !m_view->send(SCI_CANUNDO)) return pageUndo(false);
     m_view->send(SCI_UNDO);
 }
 
 void ScintillaDocument::redo() {
-    if (!m_view || m_replacing) return;
+    if (!m_view || m_replacing || isReadOnly()) return;
     emit beforeContentMutated();
+    if (m_pages && !m_view->send(SCI_CANREDO)) return pageUndo(true);
     m_view->send(SCI_REDO);
 }
 
 PreflightResult ScintillaDocument::loadFromFile(const QString& path, const FileLimits& limits) {
-    PreflightResult pre = FileIO::preflightCheck(path, limits);
+    PreflightResult pre = TextCodec::inspect(path, limits, nullptr);
     if (pre.error != OpenError::None || !m_view) {
         return pre;
     }
 
-    emit beforeContentMutated();
-    m_batchEditing = true;
-    const bool wasReadOnly = isReadOnly();
-
-    m_encoding = pre.encoding;
-    setLongLineMode(pre.maxLineBytes > kLongLineThreshold);
-    resetBackingDocument(pre.payloadBytes + 64);
-    m_view->send(SCI_SETREADONLY, 0);
-    m_view->send(SCI_SETUNDOCOLLECTION, 0);
-
-    QString streamErr;
-    const bool ok = FileIO::streamReadPayload(
-        path,
-        pre.encoding.hasBom,
-        [this](const char* chunkData, int len) -> bool {
-            m_view->send(SCI_APPENDTEXT, static_cast<uptr_t>(len), reinterpret_cast<sptr_t>(chunkData));
-            return true;
-        },
-        &streamErr);
-
-    if (!ok) {
-        m_view->send(SCI_CLEARALL);
-        m_view->send(SCI_SETUNDOCOLLECTION, 1);
-        m_view->send(SCI_SETREADONLY, wasReadOnly ? 1 : 0);
-        m_batchEditing = false;
+    if (m_pages && m_pages->saving) {
         pre.error = OpenError::CannotOpen;
-        pre.errorMessage = QStringLiteral("流式读取文件失败：%1").arg(streamErr);
+        pre.errorMessage = tr("保存期间无法重开。");
         return pre;
     }
-
-    m_view->send(SCI_SETREADONLY, wasReadOnly ? 1 : 0);
-    return attachLoadedFile(path, pre, 0);
+    auto loader = createLoader(pre.payloadBytes + 64);
+    const auto feed = [&](const char* data, int len) { return loader->AddData(data, len) == SC_STATUS_OK; };
+    const bool ok = pre.prepared ? (pre.initialUtf8.isEmpty() || feed(pre.initialUtf8.constData(), int(pre.initialUtf8.size())))
+        : FileIO::streamReadPayload(path, pre.encoding.hasBom, feed, &pre.errorMessage);
+    if (!ok || FileIO::queryDiskMeta(path) != pre.diskMeta) {
+        pre.error = OpenError::CannotOpen;
+        if (pre.errorMessage.isEmpty()) pre.errorMessage = tr("文件已变化，未替换当前文档。");
+        return pre;
+    }
+    return attachLoadedFile(path, pre, reinterpret_cast<intptr_t>(loader->ConvertToDocument()));
 }
 
 PreflightResult ScintillaDocument::attachLoadedFile(const QString& path, const PreflightResult& pre,
                                                    intptr_t docPointer) {
     if (pre.error != OpenError::None || !m_view) return pre;
-    setLongLineMode(pre.maxLineBytes > kLongLineThreshold);
+    auto source=pre.paged?PagedFile::open(path):PagedFile{};
+    if (!docPointer || (pre.paged && source.source!=pre.diskMeta)) {
+        auto failed=pre;
+        failed.error=OpenError::CannotOpen;
+        failed.errorMessage=tr("文件在加载期间发生变化，已取消打开。");
+        return failed;
+    }
+    m_pages.reset();
+    m_formats.clear();
+    if (pre.paged) {
+        m_pages = std::make_unique<Pages>();
+        m_pages->file = std::move(source);
+        m_pages->loaded = pre.initialUtf8;
+        buildIndex();
+    }
+    setLongLineMode(pre.paged || pre.maxLineBytes > kLongLineThreshold);
     const bool wasReadOnly = isReadOnly();
     if (docPointer) {
         emit beforeContentMutated();
@@ -390,8 +421,8 @@ PreflightResult ScintillaDocument::attachLoadedFile(const QString& path, const P
         m_view->send(SCI_SETCODEPAGE, SC_CP_UTF8);
         emit backingDocumentReset();
     }
-    // 普通文件复用一屏的行布局，包含长行时只缓存光标行，避免按整屏保留长行缓冲区。
-    m_view->send(SCI_SETLAYOUTCACHE, pre.maxLineBytes <= kMaxLineForPageCache ? SC_CACHE_PAGE : SC_CACHE_CARET);
+    if (m_pages) m_pages->loadedLines=lineCount();
+    m_view->send(SCI_SETENDATLASTLINE,!m_pages);
     applyEolModeToView(pre.encoding.eol);
     m_view->send(SCI_EMPTYUNDOBUFFER);
     m_view->send(SCI_SETUNDOCOLLECTION, 1);
@@ -436,11 +467,15 @@ SaveResult ScintillaDocument::saveToFile(const QString& targetPath, bool checkEx
             ? &m_diskMeta
             : nullptr;
 
-    SaveResult res = FileIO::atomicSave(
+    const auto snapshot = pagedSnapshot();
+    SaveResult res = m_encoding.name != "UTF-8"
+        ? TextCodec::save(targetPath, m_encoding.name, m_encoding.hasBom, expectedMeta, {allBytes()})
+        : FileIO::atomicSave(
         targetPath,
         m_encoding.hasBom,
         expectedMeta,
-        [this](const std::function<bool(const char*, int)>& writeChunk) -> bool {
+        [this, snapshot](const std::function<bool(const char*, int)>& writeChunk) -> bool {
+            if (snapshot) return snapshot->stream(0, snapshot->size, writeChunk);
             return streamAllBytes(writeChunk);
         });
 
@@ -455,6 +490,20 @@ void ScintillaDocument::acceptSavedSnapshot(const QString& path, const FileDiskM
     m_filePath = path;
     clearDraftIdentity();
     m_diskMeta = meta;
+    if (m_pages) {
+        auto saved=PagedFile::open(path);
+        if (saved.source!=meta) {
+            emit pageStatus(tr("保存后原件发生变化，请重新打开。"));
+            return;
+        }
+        m_pages->file = std::move(saved);
+        m_pages->loaded = allBytes();
+        m_pages->loadedLines=lineCount();
+        m_pages->dirty = false;
+        m_pages->undo.clear();
+        m_pages->redo.clear();
+        buildIndex();
+    }
     if (savedVersion == m_contentVersion) {
         m_view->send(SCI_SETSAVEPOINT);
     } else {
@@ -758,9 +807,15 @@ bool ScintillaDocument::rollbackReplacementSlice() {
 }
 
 void ScintillaDocument::finishReplacement(bool commit, const SearchScope& scope) {
+    finishTextChange(commit,scope,nullptr);
+}
+
+void ScintillaDocument::finishTextChange(bool commit, const SearchScope& scope, const EncodingInfo* format) {
     if (!m_view || !m_replacing) return;
     m_view->send(SCI_SETREADONLY, 0);
     if (m_hasReplacement) {
+        if (commit && format) recordFormat(*format);
+        if (commit && m_pages) m_pages->redo.clear();
         endUndoAction();
         auto* native = static_cast<Scintilla::Internal::Document*>(
             reinterpret_cast<Scintilla::IDocumentEditable*>(nativeDocPointer()));
@@ -879,6 +934,7 @@ void ScintillaDocument::insertUtf8AtCaret(const QByteArray& utf8Text) {
 }
 
 void ScintillaDocument::notifyExternalTextModified() {
+    if (m_pages) m_pages->redo.clear();
     refreshLongLineMode();
     ++m_contentVersion;
     emit stateChanged();
@@ -891,7 +947,7 @@ void ScintillaDocument::setLongLineMode(bool enabled) {
 }
 
 void ScintillaDocument::refreshLongLineMode() {
-    if (!m_view) return;
+    if (!m_view || m_pages) return;
     // 按阈值取样行索引：任何超过阈值的行至少命中一次，无需逐字节或逐行扫描。
     const auto total = byteLength();
     int64_t position = 0;

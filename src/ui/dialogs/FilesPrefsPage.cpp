@@ -87,6 +87,11 @@ FilesPrefsPage::FilesPrefsPage(QWidget* parent)
         m_customDraftDirEdit->setEnabled(on);
         m_browseDraftBtn->setEnabled(on);
     });
+    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() {
+        const auto style = ThemeManager::instance().mutedHintStyle();
+        m_defaultSaveHint->setStyleSheet(style);
+        m_draftDirHint->setStyleSheet(style);
+    });
 }
 
 QIcon FilesPrefsPage::icon() const {

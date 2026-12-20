@@ -80,7 +80,19 @@ private:
 
     QPointer<AiRequestSession> m_session;
     QString m_activeEndpointKey;
-    QMap<QString, QVector<ChatMessage>> m_historyByEndpoint;
+    struct Conversation {
+        QVector<ChatMessage> messages;
+        QString model;
+        double temperature = -1;
+    };
+    Conversation conversation() const;
+    void restoreConversation(const Conversation& chat);
+    AiSettings chatSettings() const;
+    void manageChats();
+    QString m_chatModel;
+    double m_temperature = -1;
+    QMap<QString, Conversation> m_historyByEndpoint;
+    QMap<QString, QList<Conversation>> m_archive;
     QVector<ChatMessage> m_chatHistory;
     QString m_streamingReply;
     QString m_lastError;

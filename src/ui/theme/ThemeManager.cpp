@@ -1,4 +1,10 @@
 #include "ThemeManager.h"
+#include "core/storage/AppSettings.h"
+
+#include <QApplication>
+#include <QPalette>
+#include <QScopedValueRollback>
+#include <QStyleHints>
 
 namespace litetext {
 
@@ -76,7 +82,12 @@ ThemePalette ThemePalette::dark() {
 }
 
 ThemeManager::ThemeManager()
-    : m_palette(ThemePalette::light()) {}
+    : m_palette(ThemePalette::light()) {
+    connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this,
+        [this](Qt::ColorScheme colorScheme) {
+            if (!m_settingColorScheme && m_selectedThemeId == QStringLiteral("system")) updateTheme(colorScheme);
+        });
+}
 
 ThemeManager& ThemeManager::instance() {
     static ThemeManager mgr;
@@ -84,12 +95,60 @@ ThemeManager& ThemeManager::instance() {
 }
 
 void ThemeManager::setThemeById(const QString& themeId) {
-    ThemePalette next = (themeId == QStringLiteral("dark"))
-        ? ThemePalette::dark()
-        : ThemePalette::light();
-    if (next.id == m_palette.id) return;
+    const auto selected = AppSettings::normalizeThemeId(themeId);
+    const bool changed = m_selectedThemeId != selected;
+    if (!changed && m_paletteApplied) return;
+    m_selectedThemeId = selected;
+    auto* hints = QGuiApplication::styleHints();
+    {
+        QScopedValueRollback<bool> changing(m_settingColorScheme, true);
+        // 仅设置本应用的外观提示；Unknown 会移除覆盖，恢复系统跟随。
+        hints->setColorScheme(selected == QStringLiteral("system") ? Qt::ColorScheme::Unknown
+            : selected == QStringLiteral("dark") ? Qt::ColorScheme::Dark : Qt::ColorScheme::Light);
+    }
+    updateTheme(hints->colorScheme());
+    if (changed) emit themePreferenceChanged(m_selectedThemeId);
+}
+
+void ThemeManager::updateTheme(Qt::ColorScheme colorScheme) {
+    const bool dark = m_selectedThemeId == QStringLiteral("dark") ||
+        (m_selectedThemeId == QStringLiteral("system") && colorScheme == Qt::ColorScheme::Dark);
+    const auto next = dark ? ThemePalette::dark() : ThemePalette::light();
+    if (m_paletteApplied && next.id == m_palette.id) return;
     m_palette = next;
+    applyApplicationPalette();
+    m_paletteApplied = true;
     emit themeChanged(m_palette);
+}
+
+void ThemeManager::applyApplicationPalette() {
+    // 原生菜单、复选框和对话框共用应用调色板，避免与编辑器的深浅色混搭。
+    QPalette palette;
+    palette.setColor(QPalette::Window, m_palette.windowBg);
+    palette.setColor(QPalette::WindowText, m_palette.textPrimary);
+    palette.setColor(QPalette::Base, m_palette.windowBg);
+    palette.setColor(QPalette::AlternateBase, m_palette.surfaceBg);
+    palette.setColor(QPalette::Text, m_palette.textPrimary);
+    palette.setColor(QPalette::PlaceholderText, m_palette.textMuted);
+    palette.setColor(QPalette::Button, m_palette.surfaceBg);
+    palette.setColor(QPalette::ButtonText, m_palette.textPrimary);
+    palette.setColor(QPalette::ToolTipBase, m_palette.surfaceBg);
+    palette.setColor(QPalette::ToolTipText, m_palette.textPrimary);
+    palette.setColor(QPalette::Highlight, m_palette.accent);
+    palette.setColor(QPalette::HighlightedText, Qt::white);
+    palette.setColor(QPalette::Link, m_palette.accent);
+    palette.setColor(QPalette::LinkVisited, m_palette.iconViolet);
+    palette.setColor(QPalette::Accent, m_palette.accent);
+    palette.setColor(QPalette::Light, m_palette.surfaceHoverBg);
+    palette.setColor(QPalette::Midlight, m_palette.border);
+    palette.setColor(QPalette::Mid, m_palette.border);
+    palette.setColor(QPalette::Dark, m_palette.textMuted);
+    for (const auto role : {QPalette::WindowText, QPalette::Text, QPalette::ButtonText}) {
+        palette.setColor(QPalette::Disabled, role, m_palette.textDisabled);
+    }
+    palette.setColor(QPalette::Disabled, QPalette::Highlight, m_palette.surfaceHoverBg);
+    palette.setColor(QPalette::Disabled, QPalette::HighlightedText, m_palette.textMuted);
+    QApplication::setPalette(palette);
 }
 
 QString ThemeManager::mainToolBarStyle() const {

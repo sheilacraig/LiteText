@@ -80,6 +80,8 @@ set(SCINTILLA_QT_SOURCES
     "${SCINTILLA_QT_DIR}/ScintillaEditBase.h"
 )
 
+include("${CMAKE_CURRENT_LIST_DIR}/scintilla-long-lines.cmake")
+
 add_library(scintilla_qt STATIC
     ${SCINTILLA_CORE_SOURCES}
     ${SCINTILLA_QT_SOURCES}
@@ -92,6 +94,7 @@ set_target_properties(scintilla_qt PROPERTIES
 )
 
 target_include_directories(scintilla_qt PUBLIC
+    "${SCINTILLA_LONG_LINE_CORE_DIR}"
     "${SCINTILLA_DIR}/include"
     "${SCINTILLA_DIR}/src"
     "${SCINTILLA_QT_DIR}"

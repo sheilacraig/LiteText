@@ -9,8 +9,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <memory>
 
 namespace litetext {
+
+class PagedFile;
 
 struct SelectionRange {
     int64_t startByte = 0;
@@ -41,11 +44,17 @@ public:
     virtual bool isModified() const = 0;
     virtual bool isReadOnly() const = 0;
     virtual bool isApplyingReplacement() const { return false; }
+    virtual void lockPagedSave(bool) {}
+    virtual bool isPaged() const { return false; }
+    virtual int64_t lineOffset() const { return 0; }
+    virtual std::shared_ptr<const PagedFile> pagedSnapshot() const { return {}; }
     virtual bool usesLongLineMode() const { return false; }
     virtual bool isUntitled() const { return filePath().isEmpty(); }
 
     virtual int64_t byteLength() const = 0;
     virtual int64_t lineCount() const = 0;
+    virtual qint64 totalBytes() const { return byteLength(); }
+    virtual qint64 indexedLines() const { return lineCount(); }
 
     virtual QByteArray readRange(int64_t startByte, int64_t lengthBytes) const = 0;
     virtual QByteArray lineBytes(int64_t lineIndex) const = 0;

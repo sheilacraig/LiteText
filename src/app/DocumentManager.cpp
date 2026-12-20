@@ -208,12 +208,13 @@ bool DocumentManager::requestSave(IEditorView* view, const QString& path, bool i
     request.expectedDiskMeta = expectedMeta;
     const auto docId = request.docId;
     m_savingDocId = docId;
+    doc->lockPagedSave(true);
     m_fileWatcher.removePath(path);
     const bool accepted = m_saver.start(std::move(request), [this, docId]() -> IDocument* {
         const auto* target = findViewByDocId(docId);
         return target ? target->document() : nullptr;
     });
-    if (!accepted) m_savingDocId = 0;
+    if (!accepted) { m_savingDocId = 0; doc->lockPagedSave(false); }
     if (accepted) emit saveStatusChanged(tr("正在保存 %1…").arg(doc->displayName()));
     return accepted;
 }
@@ -255,6 +256,7 @@ void DocumentManager::completeSave(const SaveRequest& request, const SaveResult&
         finishSave(request.docId, false);
         return;
     }
+    view->document()->lockPagedSave(false);
     if (result.error == SaveError::None) {
         const auto clearedDraftId = view->draftId();
         view->acceptSavedSnapshot(request.targetPath, result.newDiskMeta, request.version);

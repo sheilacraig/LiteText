@@ -15,6 +15,7 @@ public:
 
     const ThemePalette& palette() const { return m_palette; }
     QString currentThemeId() const { return m_palette.id; }
+    QString selectedThemeId() const { return m_selectedThemeId; }
     void setThemeById(const QString& themeId);
 
     // Reusable QSS stylesheets derived strictly from active ThemePalette
@@ -34,10 +35,16 @@ public:
 
 signals:
     void themeChanged(const ThemePalette& palette);
+    void themePreferenceChanged(const QString& themeId);
 
 private:
     ThemeManager();
+    void updateTheme(Qt::ColorScheme colorScheme);
+    void applyApplicationPalette();
     ThemePalette m_palette;
+    QString m_selectedThemeId = QStringLiteral("system");
+    bool m_settingColorScheme = false;
+    bool m_paletteApplied = false;
 };
 
 } // namespace litetext

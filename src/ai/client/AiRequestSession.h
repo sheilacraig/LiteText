@@ -33,6 +33,7 @@ public:
                      QObject* parent = nullptr);
     ~AiRequestSession() override;
 
+    bool confidenceAccepted() const;
     uint64_t requestId() const { return m_requestId; }
     bool isActive() const { return m_active; }
     const AiRequestSnapshot& snapshot() const { return m_snapshot; }
@@ -62,6 +63,9 @@ private:
 
     uint64_t m_requestId = 0;
     AiRequestSnapshot m_snapshot;
+    void collectConfidence(const QByteArray& json);
+    double m_logSum = 0;
+    int m_tokenCount = 0;
     AiSettings m_settings;
     bool m_expectStream = true;
     const IAiProvider* m_provider = nullptr;

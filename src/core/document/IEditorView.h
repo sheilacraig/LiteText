@@ -56,6 +56,8 @@ public:
     virtual bool wordWrap() const = 0;
     virtual void setWordWrap(bool enabled) = 0;
     virtual void applyEditorPreferences(const AppSettings& settings) = 0;
+    virtual void setSearchHighlights(const QString& query, const SearchOptions& options) = 0;
+    virtual void setCurrentSearchMatch(int64_t startByte, int64_t endByte) = 0;
 
     // Inline ghost completion & IME
     virtual void setGhostSuggestion(const QString& text, uint64_t expectedVersion, int64_t expectedCaret) = 0;

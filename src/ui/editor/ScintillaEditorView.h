@@ -9,6 +9,9 @@
 #include "ScintillaEditBase.h"
 
 #include <QStringList>
+#include <QTimer>
+#include <QVector>
+#include <atomic>
 #include <memory>
 
 namespace litetext {
@@ -62,6 +65,12 @@ public:
     void setWordWrap(bool enabled) override;
     void applyEditorPreferences(const AppSettings& settings) override;
     void applyTheme(const ThemePalette& palette);
+    void setSearchHighlights(const QString& query, const SearchOptions& options) override;
+    void setCurrentSearchMatch(int64_t startByte, int64_t endByte) override;
+    static constexpr int kSearchMatchIndicator = 20;
+    static constexpr int kCurrentSearchMatchIndicator = 21;
+    QVector<QPair<int64_t,int64_t>> visibleRanges(int64_t scopeStart, int64_t scopeEnd, int64_t padding, bool multiline);
+    int64_t lastHighlightScanBytes() const { return m_lastHighlightScanBytes; }
 
     void setGhostSuggestion(const QString& text, uint64_t expectedVersion, int64_t expectedCaret) override;
     void clearGhostSuggestion() override;
@@ -83,6 +92,7 @@ signals:
 protected:
     void paintEvent(QPaintEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
+    void wheelEvent(QWheelEvent* event) override;
     void inputMethodEvent(QInputMethodEvent* event) override;
     void contextMenuEvent(QContextMenuEvent* event) override;
     void dragEnterEvent(QDragEnterEvent* event) override;
@@ -95,6 +105,27 @@ private:
     void applyLanguage(bool force = false);
     void applyIndentationAndCaretPrefs();
     void updateLineNumberMargin();
+    void updateFileScroll();
+    void scrollFile();
+    QScrollBar* m_fileScroll = nullptr;
+    QTimer m_scrollDelay;
+    qint64 m_scrollLimit = 0;
+    bool m_scrollLines = false;
+    void updateLineScroll();
+    void scrollLongLine();
+    void alignLongLine(qint64 position);
+    void hideLineScroll();
+    QScrollBar* m_lineScroll = nullptr;
+    QTimer m_lineDelay;
+    SerialTaskQueue m_lineTasks;
+    std::shared_ptr<std::atomic<bool>> m_lineStop;
+    qint64 m_lineStart = -1, m_lineEnd = -1, m_lineProbe = -1;
+    uint64_t m_lineVersion = 0;
+    bool m_adjustingLine = false;
+    void scheduleSearchHighlight();
+    void refreshSearchHighlights();
+    void clearSearchIndicators();
+    void refreshCurrentSearchMatch();
 
     void onScintillaModified(Scintilla::ModificationFlags type,
                              Scintilla::Position position,
@@ -113,6 +144,17 @@ private:
     bool m_wordWrap = false;
     int64_t m_lastMarginLineDigits = 0;
     TextLanguage m_appliedLanguage = TextLanguage::Automatic;
+
+    QByteArray m_searchQuery;
+    SearchOptions m_searchOptions;
+    QTimer m_highlightTimer;
+    SerialTaskQueue m_highlightTasks;
+    std::shared_ptr<std::atomic<bool>> m_highlightCancel;
+    uint64_t m_highlightGeneration = 0;
+    uint64_t m_highlightVersion = 0;
+    QVector<QPair<int64_t, int64_t>> m_highlightWindows;
+    QPair<int64_t, int64_t> m_currentSearchMatch{-1, -1};
+    int64_t m_lastHighlightScanBytes = 0;
 
     GhostOverlayRenderer m_ghost;
     bool m_imeComposing = false;

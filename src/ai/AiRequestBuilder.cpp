@@ -40,6 +40,7 @@ QString AiRequestSnapshot::buildHumanPreview() const {
     QString out;
     out += QStringLiteral("目标服务：%1\n").arg(endpointUrl);
     out += QStringLiteral("模型名称：%1\n").arg(model);
+    if (temperature>=0) out += QStringLiteral("采样温度：%1\n").arg(temperature);
     out += QStringLiteral("凭据状态：已隐藏（不展示 API Key）\n");
 
     if (kind == AiRequestKind::SelectionTemplate) {

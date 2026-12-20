@@ -4,6 +4,9 @@
 #include "PriorityRegressionTests.h"
 #include "LanguageTests.h"
 #include "LongLineTests.h"
+#include "PhaseTwoTests.h"
+#include "FindBarTests.h"
+#include "ThemeTests.h"
 
 #include <QApplication>
 #include <QStringList>
@@ -48,6 +51,18 @@ int main(int argc, char* argv[]) {
     if (onlySuite.isEmpty() || onlySuite == QStringLiteral("longline")) {
         litetext::LongLineTests longLineSuite;
         status |= QTest::qExec(&longLineSuite, qtArgs);
+    }
+    if (onlySuite.isEmpty() || onlySuite == QStringLiteral("findbar")) {
+        litetext::FindBarTests findBarSuite;
+        status |= QTest::qExec(&findBarSuite, qtArgs);
+    }
+    if (onlySuite.isEmpty() || onlySuite == QStringLiteral("theme")) {
+        litetext::ThemeTests themeSuite;
+        status |= QTest::qExec(&themeSuite, qtArgs);
+    }
+    if (onlySuite.isEmpty() || onlySuite == QStringLiteral("phase2")) {
+        litetext::PhaseTwoTests phaseTwoSuite;
+        status |= QTest::qExec(&phaseTwoSuite, qtArgs);
     }
     return status;
 }

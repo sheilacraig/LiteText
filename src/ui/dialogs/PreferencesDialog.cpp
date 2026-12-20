@@ -74,6 +74,12 @@ PreferencesDialog::PreferencesDialog(const AppSettings& current, QWidget* parent
     if (m_navList->count() > 0) {
         m_navList->setCurrentRow(0);
     }
+    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, &PreferencesDialog::applyTheme);
+}
+
+void PreferencesDialog::applyTheme() {
+    m_navList->setStyleSheet(ThemeManager::instance().navListStyle());
+    for (int i = 0; i < m_pages.size(); ++i) m_navList->item(i)->setIcon(m_pages[i]->icon());
 }
 
 void PreferencesDialog::addPage(IPreferencesPage* page) {

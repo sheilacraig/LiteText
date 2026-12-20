@@ -8,6 +8,11 @@
 
 namespace litetext {
 
+QString AppSettings::normalizeThemeId(const QString& themeId) {
+    return themeId == QStringLiteral("light") || themeId == QStringLiteral("dark")
+        ? themeId : QStringLiteral("system");
+}
+
 QString AppSettings::effectiveDefaultSaveDir() const {
     const QString trimmed = defaultSaveDir.trimmed();
     if (!trimmed.isEmpty()) {
@@ -55,8 +60,7 @@ AppSettings AppSettingsStore::load(const QString& overridePath) {
     s.highlightCurrentLine = obj.value(QStringLiteral("highlightCurrentLine")).toBool(true);
     s.showToolbarLabels = obj.value(QStringLiteral("showToolbarLabels")).toBool(false);
 
-    const QString theme = obj.value(QStringLiteral("themeId")).toString();
-    if (!theme.isEmpty()) s.themeId = theme;
+    s.themeId = AppSettings::normalizeThemeId(obj.value(QStringLiteral("themeId")).toString());
     return s;
 }
 
@@ -77,7 +81,7 @@ bool AppSettingsStore::save(const AppSettings& s, const QString& overridePath) {
     obj.insert(QStringLiteral("showLineNumbers"), s.showLineNumbers);
     obj.insert(QStringLiteral("highlightCurrentLine"), s.highlightCurrentLine);
     obj.insert(QStringLiteral("showToolbarLabels"), s.showToolbarLabels);
-    obj.insert(QStringLiteral("themeId"), s.themeId.isEmpty() ? QStringLiteral("light") : s.themeId);
+    obj.insert(QStringLiteral("themeId"), AppSettings::normalizeThemeId(s.themeId));
 
     return JsonConfigStore::writeObject(path, obj);
 }

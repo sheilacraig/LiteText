@@ -41,6 +41,9 @@ add_library(litetext_core STATIC
     src/core/io/AtomicFileWriter.cpp
     src/core/io/Utf8Validator.h
     src/core/io/Utf8Validator.cpp
+    src/core/io/PagedFile.cpp
+    src/core/io/TextCodec.cpp
+    src/core/text/TextActions.cpp
     src/core/io/FileIO.h
     src/core/io/FileIO.cpp
     src/core/storage/AppPaths.h
@@ -76,7 +79,7 @@ target_include_directories(litetext_core PUBLIC
     "${CMAKE_SOURCE_DIR}/src"
 )
 
-target_link_libraries(litetext_core PUBLIC Qt6::Core PRIVATE scintilla_unicode)
+target_link_libraries(litetext_core PUBLIC Qt6::Core PRIVATE scintilla_unicode Qt6::Core5Compat)
 
 if(WIN32)
     target_link_libraries(litetext_core PUBLIC psapi crypt32 iphlpapi ws2_32)
@@ -154,6 +157,12 @@ add_library(litetext_ui STATIC
     src/ui/icons/AppIcons.cpp
     src/ui/editor/GhostOverlayRenderer.h
     src/ui/editor/GhostOverlayRenderer.cpp
+    src/ui/editor/PagedEditing.cpp
+    src/ui/editor/LongLineScroll.cpp
+    src/ui/editor/EditorTools.cpp
+    src/ui/editor/EditorPanels.cpp
+    src/ui/editor/AiTools.cpp
+    src/ui/editor/TextTools.cpp
     src/ui/editor/ScintillaDocument.h
     src/ui/editor/ScintillaDocument.cpp
     src/ui/editor/SyntaxHighlighter.h
@@ -174,6 +183,7 @@ add_library(litetext_ui STATIC
     src/ui/ai/AiProposalPane.cpp
     src/ui/ai/AiChatPane.h
     src/ui/ai/AiChatPane.cpp
+    src/ui/ai/ChatHistory.cpp
     src/ui/ai/AiSidebar.h
     src/ui/ai/AiSidebar.cpp
     src/ui/dialogs/IPreferencesPage.h
@@ -239,6 +249,9 @@ add_executable(LiteText_tests
     tests/PriorityRegressionTests.h
     tests/LanguageTests.h
     tests/LongLineTests.h
+    tests/PhaseTwoTests.h
+    tests/FindBarTests.h
+    tests/ThemeTests.h
     tests/TestMain.cpp
 )
 
@@ -259,6 +272,8 @@ add_executable(LiteText_bench
     tests/MockAiServer.h
     tests/MockAiServer.cpp
     bench/BenchMain.cpp
+    bench/ScrollBench.h
+    bench/ScrollBench.cpp
 )
 
 target_include_directories(LiteText_bench PRIVATE "${CMAKE_SOURCE_DIR}")

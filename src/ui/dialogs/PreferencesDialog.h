@@ -27,6 +27,7 @@ signals:
 
 private:
     void populateAll(const AppSettings& settings);
+    void applyTheme();
 
     AppSettings m_baseSettings;
     QListWidget* m_navList = nullptr;

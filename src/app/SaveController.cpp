@@ -1,5 +1,7 @@
 #include "SaveController.h"
 #include "core/io/FileIO.h"
+#include "core/io/PagedFile.h"
+#include "core/io/TextCodec.h"
 
 #include <QElapsedTimer>
 #include <algorithm>
@@ -43,9 +45,12 @@ void SaveController::advanceSnapshot() {
         m_snapshot->chunks.clear();
         m_snapshot->capturedBytes = 0;
     }
+    m_snapshot->request.encoding = doc->encoding().name;
+    m_snapshot->request.writeBom = doc->encoding().hasBom;
+    if (doc->isPaged()) m_snapshot->paged = doc->pagedSnapshot();
     QElapsedTimer slice;
     slice.start();
-    const auto length = doc->byteLength();
+    const auto length = m_snapshot->paged ? 0 : doc->byteLength();
     while (m_snapshot->capturedBytes < length && slice.elapsed() < 3) {
         const auto count = std::min<int64_t>(256 * 1024, length - m_snapshot->capturedBytes);
         auto chunk = doc->readRange(m_snapshot->capturedBytes, count);
@@ -77,9 +82,13 @@ void SaveController::advanceSnapshot() {
 }
 
 SaveResult SaveController::writeSnapshot(const SaveSnapshot& snapshot) {
+    if (snapshot.request.encoding != QStringLiteral("UTF-8"))
+        return TextCodec::save(snapshot.request.targetPath, snapshot.request.encoding, snapshot.request.writeBom,
+            snapshot.request.expectedDiskMeta ? &*snapshot.request.expectedDiskMeta : nullptr, snapshot.chunks);
     return FileIO::atomicSave(snapshot.request.targetPath, snapshot.request.writeBom,
         snapshot.request.expectedDiskMeta ? &*snapshot.request.expectedDiskMeta : nullptr,
         [&snapshot](const auto& write) {
+            if (snapshot.paged) return snapshot.paged->stream(0, snapshot.paged->size, write);
             for (const auto& chunk : snapshot.chunks) {
                 if (!write(chunk.constData(), static_cast<int>(chunk.size()))) return false;
             }

@@ -18,6 +18,7 @@
 #include "ui/widgets/StatusBarController.h"
 
 #include <QCloseEvent>
+#include <QAction>
 #include <QDragEnterEvent>
 #include <QDragMoveEvent>
 #include <QDropEvent>
@@ -34,6 +35,8 @@
 #include <QToolBar>
 #include <QUrl>
 #include <QVBoxLayout>
+
+#include "editor/EditorTools.h"
 
 namespace litetext {
 
@@ -85,6 +88,7 @@ MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent, DraftSession
     });
     m_commands->syncAiSettingsState(m_ai->settings());
     m_commands->syncToolbarLabelsState(m_appSettings.showToolbarLabels);
+    m_commands->syncThemeState(m_appSettings.themeId);
 
     m_statusBar = new StatusBarController(statusBar(), this);
     connect(m_statusBar, &StatusBarController::languageSelected, this, [this](TextLanguage language) {
@@ -101,8 +105,13 @@ MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent, DraftSession
     });
     m_statusBar->updateAiStatus(m_ai->formattedStatusText());
 
+    m_tools = new EditorTools(this, leftLayout, m_tabs);
     applyTheme();
     connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, &MainWindow::applyTheme);
+    connect(&ThemeManager::instance(), &ThemeManager::themePreferenceChanged, this, [this](const QString& themeId) {
+        m_appSettings.themeId = themeId;
+        m_commands->syncThemeState(themeId);
+    });
 
     // Wire controller <-> UI signals
     connect(m_extChangeBanner, &ExternalChangeBanner::reloadRequested, this, [this]() {
@@ -197,6 +206,7 @@ MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent, DraftSession
 }
 
 MainWindow::~MainWindow() {
+    m_tools->unsplit();
     m_findBar->cancelReplacement();
     m_drafts->detachHost();
     m_ai->cancelAllRequests();
@@ -299,6 +309,25 @@ void MainWindow::registerAllCommands() {
             }
             AppSettingsStore::save(m_appSettings);
         });
+    const auto chooseTheme = [this](const QString& themeId, bool checked) {
+        if (!checked) return;
+        m_appSettings.themeId = themeId;
+        ThemeManager::instance().setThemeById(themeId);
+        m_commands->syncThemeState(themeId);
+        if (!AppSettingsStore::save(m_appSettings)) {
+            statusBar()->showMessage(tr("主题已切换，但设置保存失败，下次启动可能无法恢复。"), 5000);
+        }
+    };
+    const auto registerTheme = [this, &reg, chooseTheme](CommandId id, const char* key,
+                                                        const QString& label, const QString& themeId) {
+        reg(id, key, label, IconId::AppLogo, false, {}, {}, true, {});
+        // 用户触发时才保存；设置页同步勾选时仍须通知 QActionGroup，但不执行命令。
+        connect(m_commands->action(id), &QAction::triggered, this,
+            [chooseTheme, themeId](bool checked) { chooseTheme(themeId, checked); });
+    };
+    registerTheme(CommandId::ViewThemeSystem, "view.theme.system", tr("跟随系统"), QStringLiteral("system"));
+    registerTheme(CommandId::ViewThemeLight, "view.theme.light", tr("浅色"), QStringLiteral("light"));
+    registerTheme(CommandId::ViewThemeDark, "view.theme.dark", tr("深色"), QStringLiteral("dark"));
 
     // AI
     reg(CommandId::AiToggleEnabled, "ai.toggle", QStringLiteral("启用 AI 模块"), IconId::AiSparkle, true, {}, {}, true,
@@ -339,6 +368,7 @@ void MainWindow::registerAllCommands() {
 
 IEditorView* MainWindow::createEditorView() {
     auto* view = new ScintillaEditorView(m_tabs);
+    m_tools->bind(view);
     connect(view, &ScintillaEditorView::languageChanged, this, [this, view]() {
         if (view == currentView()) m_statusBar->updateDocumentState(view, m_drafts->isEnabled());
         if (view->document()->isUntitled() && m_drafts->isEnabled()) m_drafts->scheduleFlush();
@@ -407,6 +437,7 @@ int MainWindow::addViewTab(IEditorView* view, const QString& label) {
 }
 
 void MainWindow::removeAndDestroyTab(int index) {
+    m_tools->unsplit();
     QWidget* w = m_tabs->widget(index);
     m_tabs->removeTab(index);
     delete w;
@@ -626,6 +657,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
     event->ignore();
     if (m_closePhase != ClosePhase::Idle) return;
     m_findBar->cancelReplacement();
+    m_tools->cancelTextJob();
     m_docs->beginCloseAll();
     setClosePending(true);
     if (m_docs->isSaving()) {
@@ -756,7 +788,10 @@ IEditorView* MainWindow::openFile(const QString& path, bool interactive, const F
 }
 
 bool MainWindow::closeTab(int index, bool interactive) {
-    if (index == currentTabIndex()) m_findBar->cancelReplacement();
+    if (index == currentTabIndex()) {
+        m_findBar->cancelReplacement();
+        m_tools->cancelTextJob();
+    }
     return m_docs->closeTab(index, interactive, m_drafts->isEnabled());
 }
 
@@ -784,8 +819,10 @@ void MainWindow::setAppSettings(const AppSettings& settings, bool persist) {
     m_findBar->cancelReplacement();
     const AppSettings previous = m_appSettings;
     m_appSettings = settings;
+    m_appSettings.themeId = AppSettings::normalizeThemeId(m_appSettings.themeId);
 
     ThemeManager::instance().setThemeById(m_appSettings.themeId);
+    m_commands->syncThemeState(m_appSettings.themeId);
     m_docs->setAppSettings(m_appSettings);
 
     if (m_mainToolBar) {

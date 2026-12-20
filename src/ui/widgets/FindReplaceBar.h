@@ -2,8 +2,11 @@
 
 #include "core/text/ReplaceOrchestrator.h"
 
-#include <QTimer>
 #include <QWidget>
+#include "core/async/SerialTaskQueue.h"
+#include <QPointer>
+#include <atomic>
+#include <memory>
 #include <cstdint>
 
 class QCheckBox;
@@ -14,10 +17,9 @@ class QPushButton;
 namespace litetext {
 
 class IEditorView;
+class ScintillaDocument;
 
-// View-agnostic Find & Replace bar operating strictly against IEditorView + ISearchableDocument.
-// Separates find criteria changes from replace-text edits, caches match counts per document version,
-// and offloads large-document match counting to a cancellable background AsyncMatchCounter.
+// 查找高亮、导航和手动计数相互独立；通过可取消的后台任务统计全文匹配数。
 class FindReplaceBar : public QWidget {
     Q_OBJECT
 public:
@@ -30,6 +32,7 @@ public:
 
     void findNextAction();
     void findPreviousAction();
+    void countMatchesAction();
     void replaceOneAction();
     void replaceAllAction();
     bool isReplacing() const { return m_orchestrator.isReplacing(); }
@@ -89,9 +92,15 @@ private:
     void setReplacing(bool active);
     void updateMatchLabels();
     void updatePreviewLabel();
+    void navigate(bool forward);
+    void setStatusMessage(const QString& message);
     MatchCacheKey buildCacheKey() const;
 
     IEditorView* m_view = nullptr;
+    QPointer<ScintillaDocument> m_editor;
+    QMetaObject::Connection m_matchConnection;
+    SerialTaskQueue m_fileCounts;
+    std::shared_ptr<std::atomic<bool>> m_stopCount;
 
     QLineEdit* m_findEdit = nullptr;
     QLineEdit* m_replaceEdit = nullptr;
@@ -102,6 +111,7 @@ private:
 
     QPushButton* m_prevBtn = nullptr;
     QPushButton* m_nextBtn = nullptr;
+    QPushButton* m_countBtn = nullptr;
     QPushButton* m_replaceBtn = nullptr;
     QPushButton* m_replaceAllBtn = nullptr;
     QPushButton* m_closeBtn = nullptr;
@@ -114,8 +124,6 @@ private:
 
     // Cached match count & background async counting
     ReplaceOrchestrator m_orchestrator;
-    QTimer m_debounceTimer;
-    QTimer m_editTimer;
     uint64_t m_viewVersion = 0;
     bool m_hasSplice = false;
     bool m_editing = false;
@@ -123,8 +131,7 @@ private:
     MatchCacheKey m_cacheKey;
     bool m_cacheValid = false;
     bool m_countingInBackground = false;
-    int64_t m_cachedTotalMatches = 0;
-    int64_t m_cachedCurrentIndex = 0;
+    int64_t m_cachedTotalMatches = -1;
     uint64_t m_scanDispatchCount = 0;
 };
 

@@ -4,6 +4,7 @@
 #include "core/io/FileIO.h"
 #include "ui/MainWindow.h"
 #include "ui/editor/ScintillaEditorView.h"
+#include "ScintillaQt.h"
 
 #include <QElapsedTimer>
 #include <QEventLoop>
@@ -33,6 +34,107 @@ private:
     }
 
 private slots:
+    void test_page_cache_reuses_lines_and_evicts_oldest_by_bytes() {
+        using Scintilla::Internal::LineLayoutCache;
+        LineLayoutCache cache;
+        cache.SetLevel(Scintilla::LineCache::Page);
+        const auto retrieve = [&](int line) { return cache.Retrieve(line, 1, 300000, 0, 32, 500); };
+        auto first = retrieve(1);
+        const auto compactBytes = first->MemoryBytes();
+        first->SetUniformPositions(9.25);
+        QCOMPARE(first->GetPosition(299999), 299999 * 9.25);
+        QCOMPARE(first->PositionMemoryBytes(), size_t(0));
+        auto second = retrieve(2);
+        second->ClearPositions();
+        QVERIFY(second->MemoryBytes() > compactBytes);
+        std::weak_ptr oldest = second;
+        second.reset();
+        QCOMPARE(retrieve(1).get(), first.get());
+        // 模拟即将分配的位置缓冲区，验证只清退最久未用的那一行。
+        const auto reserve = LineLayoutCache::byteBudget - cache.MemoryBytes() + 1;
+        cache.TrimToBudget(nullptr, reserve);
+        QVERIFY(oldest.expired());
+        QVERIFY(cache.MemoryBytes() + reserve <= LineLayoutCache::byteBudget);
+        QCOMPARE(retrieve(1).get(), first.get());
+        first->ClearPositions();
+        QVERIFY(!first->HasUniformPositions());
+        QVERIFY(first->PositionMemoryBytes() > 0);
+    }
+
+    void test_multiple_long_lines_scroll_hit_test_and_highlight() {
+        ScintillaEditorView view;
+        view.resize(910, 510);
+        view.show();
+        QByteArray row(300000, 'a');
+        row.replace(row.size() - 6, 6, "needle");
+        const auto pair = row + "\r\n" + QByteArray(400000, 'b') + '\n';
+        const auto content = pair.repeated(25);
+        view.setInitialContent(content, true);
+        view.setSearchHighlights(QStringLiteral("needle"), {});
+        QTest::qWait(30);
+        QCOMPARE(view.send(SCI_GETLAYOUTCACHE), SC_CACHE_PAGE);
+        QCOMPARE(view.send(SCI_GETENDSTYLED), content.size());
+        const auto x = [&](int pos) { return view.send(SCI_POINTXFROMPOSITION, 0, pos); };
+        const auto width = x(10000) - x(0);
+        QVERIFY(width > 0);
+        QVERIFY(qAbs(x(row.size()) - x(0) - width * 30) <= 30);
+        view.send(SCI_SETXOFFSET, x(row.size()) - x(0) - 350);
+        for (const int index : {0, 12, 3, 0}) {
+            view.send(SCI_SETFIRSTVISIBLELINE, index * 2);
+            view.viewport()->repaint();
+            const int hit = index * pair.size() + row.size() - 6;
+            const auto y = view.send(SCI_POINTYFROMPOSITION, 0, hit) + view.send(SCI_TEXTHEIGHT, 0) / 2;
+            QVERIFY(x(hit) > 0 && x(hit) < view.viewport()->width());
+            QCOMPARE(view.send(SCI_POSITIONFROMPOINTCLOSE, x(hit), y), hit);
+            QTRY_VERIFY_WITH_TIMEOUT(view.send(SCI_INDICATORVALUEAT, ScintillaEditorView::kSearchMatchIndicator, hit), 2000);
+            QVERIFY(view.lastHighlightScanBytes() < 65536);
+        }
+        QCOMPARE(view.document()->allBytes(), content);
+        QVERIFY(!view.document()->isModified());
+    }
+
+    void test_long_line_layout_fallback_and_invalidation() {
+        ScintillaEditorView view;
+        view.resize(900, 500);
+        view.show();
+        const QByteArray original(300000, 'i');
+        view.setInitialContent(original, true);
+        const auto x = [&](int pos) { return view.send(SCI_POINTXFROMPOSITION, 0, pos); };
+        const auto originalWidthTotal = x(original.size()) - x(0);
+        const auto originalWidth = x(12001) - x(12000);
+        QVERIFY(originalWidth > 0);
+        // 等长替换也必须使旧坐标失效。制表符跨四列，撤销后恢复等宽索引。
+        view.send(SCI_SETTABWIDTH, 4);
+        QVERIFY(view.document()->replaceRange(12000, 12001, "\t", view.document()->contentVersion()));
+        QVERIFY(x(12001) - x(12000) > originalWidth * 2);
+        view.document()->undo();
+        QCOMPARE(x(original.size()) - x(0), originalWidthTotal);
+        const auto utf8 = QStringLiteral("中😀").toUtf8();
+        QVERIFY(view.document()->replaceRange(12000, 12001, utf8, view.document()->contentVersion()));
+        QVERIFY(x(12000 + utf8.size()) > x(12000));
+        QCOMPARE(view.send(SCI_POSITIONAFTER, 12000), 12003);
+        view.document()->undo();
+        view.send(SCI_STYLESETSIZE, 1, 24);
+        view.send(SCI_STARTSTYLING, 12000);
+        view.send(SCI_SETSTYLING, 1, 1);
+        QVERIFY(x(12001) - x(12000) > originalWidth);
+        view.send(SCI_CLEARDOCUMENTSTYLE);
+        AppSettings settings;
+        settings.fontFamily = QStringLiteral("Arial");
+        view.applyEditorPreferences(settings);
+        // 无窗口平台可能只提供等宽替代字体，以同字体、同内容的短行实测宽度为准。
+        const auto mixed = QByteArray("WWWWWWWWWWiiiiiiiiii");
+        view.setInitialContent(mixed + '\n' + original, true);
+        const auto offset = mixed.size() + 1;
+        QVERIFY(view.document()->replaceRange(offset, offset + mixed.size(), mixed, view.document()->contentVersion()));
+        for (int pos : {10, 20})
+            QCOMPARE(x(offset + pos) - x(offset), x(pos) - x(0));
+        if (QGuiApplication::platformName() == QStringLiteral("windows"))
+            QVERIFY(x(offset + 10) - x(offset) > x(offset + 20) - x(offset + 10));
+        view.document()->undo();
+        QCOMPARE(view.document()->allBytes(), mixed + '\n' + original);
+    }
+
     void test_default_accepts_long_line_and_explicit_limits_still_work() {
         QTemporaryDir directory;
         const auto path = directory.filePath(QStringLiteral("long.txt"));

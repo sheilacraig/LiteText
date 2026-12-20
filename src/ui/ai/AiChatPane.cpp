@@ -31,11 +31,16 @@ AiChatPane::AiChatPane(AiService* service, QWidget* parent)
     chatLayout->setSpacing(6);
 
     auto* chatTopRow = new QHBoxLayout();
-    m_newChatBtn = new QPushButton(AppIcons::get(IconId::NewFile), QStringLiteral("新建 / 清空会话"), this);
+    m_newChatBtn = new QPushButton(AppIcons::get(IconId::NewFile), QStringLiteral("新建"), this);
     m_copyReplyBtn = new QPushButton(AppIcons::get(IconId::Copy), QStringLiteral("复制"), this);
     m_insertReplyBtn = new QPushButton(AppIcons::get(IconId::InsertCaret), QStringLiteral("插入"), this);
     m_newTabReplyBtn = new QPushButton(AppIcons::get(IconId::NewTab), QStringLiteral("新标签"), this);
     chatTopRow->addWidget(m_newChatBtn);
+    auto* history=new QPushButton(tr("会话"),this);
+    history->setToolTip(tr("切换、检索、清理、导入导出与模型参数"));
+    history->setObjectName("manageChats");
+    connect(history,&QPushButton::clicked,this,&AiChatPane::manageChats);
+    chatTopRow->addWidget(history);
     chatTopRow->addStretch();
     chatTopRow->addWidget(m_copyReplyBtn);
     chatTopRow->addWidget(m_insertReplyBtn);
@@ -118,8 +123,8 @@ void AiChatPane::setSettings(const AiSettings& settings) {
         // Isolate chat history & cancel any in-flight old-service request when switching endpoints
         stopRequest();
         m_attachSelectionCheck->setChecked(false);
-        m_historyByEndpoint.insert(m_activeEndpointKey, m_chatHistory);
-        m_chatHistory = m_historyByEndpoint.value(newEp);
+        m_historyByEndpoint.insert(m_activeEndpointKey, conversation());
+        restoreConversation(m_historyByEndpoint.take(newEp));
         m_streamingReply.clear();
         m_lastError.clear();
         m_lastSnapshot.reset();
@@ -160,7 +165,7 @@ bool AiChatPane::isRetryEnabled() const {
 bool AiChatPane::canRetryLastSnapshot() const {
     if (!m_lastSnapshot || !m_service || !m_settings.enabled || isBusy()) return false;
     if (!m_lastSnapshot->originalSelectionText.isEmpty() && !m_attachSelectionCheck->isChecked()) return false;
-    return AiRequestBuilder::isSnapshotValidForSend(*m_lastSnapshot, m_settings, m_activeDoc);
+    return AiRequestBuilder::isSnapshotValidForSend(*m_lastSnapshot, chatSettings(), m_activeDoc);
 }
 
 void AiChatPane::stopRequest() {
@@ -185,7 +190,7 @@ void AiChatPane::dispatchSnapshot(const AiRequestSnapshot& snap, const QString& 
     m_streamingReply.clear();
     m_lastError.clear();
 
-    m_session = m_service->createSession(snap, m_settings, true, this);
+    m_session = m_service->createSession(snap, chatSettings(), true, this);
     connect(m_session, &AiRequestSession::deltaReceived, this, &AiChatPane::onDeltaReceived);
     connect(m_session, &AiRequestSession::finished, this, &AiChatPane::onFinished);
     connect(m_session, &AiRequestSession::failed, this, &AiChatPane::onFailed);
@@ -207,8 +212,9 @@ void AiChatPane::onSendClicked() {
     const QString question = m_chatInput->toPlainText().trimmed();
     if (question.isEmpty()) return;
 
-    const AiRequestSnapshot snap = AiRequestBuilder::buildChatSnapshot(
-        m_settings, m_chatHistory, question, m_activeDoc, m_attachSelectionCheck->isChecked());
+    auto snap = AiRequestBuilder::buildChatSnapshot(
+        chatSettings(), m_chatHistory, question, m_activeDoc, m_attachSelectionCheck->isChecked());
+    snap.temperature=m_temperature;
     m_lastSnapshot = snap;
     m_lastSnapshotPreview = snap.buildHumanPreview();
     dispatchSnapshot(snap, QStringLiteral("对话生成中..."));
@@ -216,21 +222,25 @@ void AiChatPane::onSendClicked() {
 
 void AiChatPane::onPreviewClicked() {
     const QString question = m_chatInput->toPlainText().trimmed();
-    const AiRequestSnapshot snap = AiRequestBuilder::buildChatSnapshot(
-        m_settings,
+    auto snap = AiRequestBuilder::buildChatSnapshot(
+        chatSettings(),
         m_chatHistory,
         question.isEmpty() ? QStringLiteral("(空问题)") : question,
         m_activeDoc,
         m_attachSelectionCheck->isChecked());
+    snap.temperature=m_temperature;
     QMessageBox box(this);
     box.setWindowTitle(QStringLiteral("发送内容预览（凭据已隐藏）"));
+    box.setTextFormat(Qt::PlainText);
     box.setText(snap.buildHumanPreview());
     box.exec();
 }
 
 void AiChatPane::onNewChatClicked() {
     stopRequest();
-    m_chatHistory.clear();
+    if (!m_chatHistory.isEmpty()) m_archive[m_activeEndpointKey].prepend(conversation());
+    restoreConversation({});
+    m_chatInput->clear();
     if (!m_activeEndpointKey.isEmpty()) {
         m_historyByEndpoint.remove(m_activeEndpointKey);
     }

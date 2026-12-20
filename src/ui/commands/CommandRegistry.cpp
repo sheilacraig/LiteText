@@ -4,6 +4,7 @@
 #include "ui/theme/ThemeManager.h"
 
 #include <QAction>
+#include <QActionGroup>
 #include <QMenu>
 #include <QMenuBar>
 #include <QSignalBlocker>
@@ -57,6 +58,7 @@ QAction* CommandRegistry::action(CommandId id) const {
 
 void CommandRegistry::populateMenuBar(QMenuBar* menuBar) {
     auto* fileMenu = menuBar->addMenu(QStringLiteral("文件(&F)"));
+    fileMenu->setObjectName("fileMenu");
     fileMenu->addAction(action(CommandId::FileNew));
     fileMenu->addAction(action(CommandId::FileOpen));
     fileMenu->addAction(action(CommandId::FileSave));
@@ -66,6 +68,7 @@ void CommandRegistry::populateMenuBar(QMenuBar* menuBar) {
     fileMenu->addAction(action(CommandId::FileExit));
 
     auto* editMenu = menuBar->addMenu(QStringLiteral("编辑(&E)"));
+    editMenu->setObjectName("editMenu");
     editMenu->addAction(action(CommandId::EditUndo));
     editMenu->addAction(action(CommandId::EditRedo));
     editMenu->addSeparator();
@@ -76,19 +79,31 @@ void CommandRegistry::populateMenuBar(QMenuBar* menuBar) {
     editMenu->addAction(action(CommandId::EditSelectAll));
 
     auto* searchMenu = menuBar->addMenu(QStringLiteral("查找(&S)"));
+    searchMenu->setObjectName("searchMenu");
     searchMenu->addAction(action(CommandId::SearchFind));
     searchMenu->addAction(action(CommandId::SearchReplace));
     searchMenu->addAction(action(CommandId::SearchFindNext));
     searchMenu->addAction(action(CommandId::SearchFindPrev));
 
     auto* viewMenu = menuBar->addMenu(QStringLiteral("视图(&V)"));
+    viewMenu->setObjectName("viewMenu");
     viewMenu->addAction(action(CommandId::ViewWordWrap));
     viewMenu->addAction(action(CommandId::ViewReadOnly));
     viewMenu->addSeparator();
     viewMenu->addAction(action(CommandId::ViewAiSidebar));
     viewMenu->addAction(action(CommandId::ViewToolbarLabels));
+    viewMenu->addSeparator();
+    auto* themeMenu = viewMenu->addMenu(QStringLiteral("主题"));
+    themeMenu->setObjectName(QStringLiteral("themeMenu"));
+    auto* themes = new QActionGroup(this);
+    themes->setExclusive(true);
+    for (const auto id : {CommandId::ViewThemeSystem, CommandId::ViewThemeLight, CommandId::ViewThemeDark}) {
+        themes->addAction(action(id));
+        themeMenu->addAction(action(id));
+    }
 
     auto* aiMenu = menuBar->addMenu(QStringLiteral("AI(&A)"));
+    aiMenu->setObjectName("aiMenu");
     aiMenu->addAction(action(CommandId::AiToggleEnabled));
     aiMenu->addAction(action(CommandId::AiOpenChat));
     m_aiTemplatesMenu = aiMenu->addMenu(AppIcons::get(IconId::AiTemplates), QStringLiteral("选区命令"));
@@ -98,13 +113,27 @@ void CommandRegistry::populateMenuBar(QMenuBar* menuBar) {
     aiMenu->addAction(action(CommandId::AiOpenTemplates));
 
     auto* settingsMenu = menuBar->addMenu(QStringLiteral("设置(&T)"));
+    settingsMenu->setObjectName("settingsMenu");
     settingsMenu->addAction(action(CommandId::SettingsPreferences));
     settingsMenu->addSeparator();
     settingsMenu->addAction(action(CommandId::AiOpenSettings));
     settingsMenu->addAction(action(CommandId::AiOpenTemplates));
 
     auto* helpMenu = menuBar->addMenu(QStringLiteral("帮助(&H)"));
+    helpMenu->setObjectName("helpMenu");
     helpMenu->addAction(action(CommandId::HelpAbout));
+}
+
+void CommandRegistry::syncThemeState(const QString& themeId) {
+    const auto check = [this, &themeId](CommandId id, const QString& value) {
+        if (auto* item = action(id)) {
+            // 保留状态通知，让互斥组同步 checkedAction；这里只改变勾选，不触发菜单命令。
+            item->setChecked(themeId == value);
+        }
+    };
+    check(CommandId::ViewThemeSystem, QStringLiteral("system"));
+    check(CommandId::ViewThemeLight, QStringLiteral("light"));
+    check(CommandId::ViewThemeDark, QStringLiteral("dark"));
 }
 
 void CommandRegistry::populateMainToolBar(QToolBar* toolBar, bool showLabels) {

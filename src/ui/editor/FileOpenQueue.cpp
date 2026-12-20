@@ -2,9 +2,13 @@
 #include "ScintillaEditorView.h"
 #include "app/DocumentManager.h"
 #include "core/io/FileIO.h"
+#include "core/io/TextCodec.h"
 #include "ILoader.h"
 
 #include <QFileInfo>
+#include <QFontMetricsF>
+#include <QStringDecoder>
+#include <algorithm>
 #include <memory>
 
 namespace litetext {
@@ -38,11 +42,12 @@ void FileOpenQueue::startNext() {
         m_cancelled = false;
         const QString name = QFileInfo(req.path).fileName();
         emit progress(QStringLiteral("检查 %1").arg(name));
-        m_worker = std::thread([this, req, name]() {
+        const QFont font(m_docs->appSettings().fontFamily, m_docs->appSettings().fontSizePt);
+        m_worker = std::thread([this, req, name, font]() {
             PreflightResult pre;
             std::shared_ptr<Scintilla::ILoader> loader;
             try {
-                pre = FileIO::preflightCheck(req.path, req.limits, &m_cancelled);
+                pre = TextCodec::inspect(req.path, req.limits, &m_cancelled);
                 if (pre.error == OpenError::None && !m_cancelled) {
                     loader = ScintillaDocument::createLoader(pre.payloadBytes + 64);
                 }
@@ -54,8 +59,19 @@ void FileOpenQueue::startNext() {
                 QString error;
                 int64_t received = 0;
                 int nextPercent = 0;
-                const bool ok = FileIO::streamReadPayload(req.path, pre.encoding.hasBom,
+                const auto loadChunk =
                     [&](const char* bytes, int count) {
+                        if (received == 0 && pre.maxLineBytes > ScintillaDocument::kLongLineThreshold) {
+                            // 仅预热首块中的少量非 ASCII 字形，避免首次滚到稀有字符时同步查找回退字体。
+                            QStringDecoder decoder(QStringDecoder::Utf8);
+                            const QString prefix = decoder(QByteArrayView(bytes, std::min(count, 64 * 1024)));
+                            QString sample;
+                            for (QChar ch : prefix) {
+                                if (ch.unicode() >= 128) sample += ch;
+                                if (sample.size() >= 128 && !ch.isHighSurrogate()) break;
+                            }
+                            if (!sample.isEmpty()) (void)QFontMetricsF(font).horizontalAdvance(sample);
+                        }
                         received += count;
                         if (received > pre.payloadBytes || loader->AddData(bytes, count) != SC_STATUS_OK) return false;
                         const int percent = static_cast<int>(100 * received / pre.payloadBytes);
@@ -66,7 +82,10 @@ void FileOpenQueue::startNext() {
                             }, Qt::QueuedConnection);
                         }
                         return !m_cancelled;
-                    }, &error, &m_cancelled);
+                    };
+                const bool ok = pre.prepared
+                    ? (pre.initialUtf8.isEmpty() || loadChunk(pre.initialUtf8.constData(), int(pre.initialUtf8.size())))
+                    : FileIO::streamReadPayload(req.path, pre.encoding.hasBom, loadChunk, &error, &m_cancelled);
                 if (!ok || received != pre.payloadBytes || FileIO::queryDiskMeta(req.path) != pre.diskMeta) {
                     pre.error = OpenError::CannotOpen;
                     pre.errorMessage = error.isEmpty()

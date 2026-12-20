@@ -16,6 +16,7 @@ class QToolBar;
 class QPushButton;
 
 namespace litetext {
+class EditorTools;
 
 class AiController;
 class AiService;
@@ -58,6 +59,7 @@ public:
     ScintillaEditorView* scintillaViewAt(int index) const;
 
     // Facade accessors for controllers & components
+    EditorTools* editorTools() const { return m_tools; }
     DocumentManager* documentManager() const { return m_docs; }
     DraftSessionController* draftController() const { return m_drafts; }
     AiController* aiController() const { return m_ai; }
@@ -156,6 +158,7 @@ private:
     QSplitter* m_mainSplitter = nullptr;
     ExternalChangeBanner* m_extChangeBanner = nullptr;
     FindReplaceBar* m_findBar = nullptr;
+    EditorTools* m_tools = nullptr;
     QTabWidget* m_tabs = nullptr;
     AiSidebar* m_aiSidebar = nullptr;
 };

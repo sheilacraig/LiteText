@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/document/EolStyle.h"
+#include "core/io/PagedFile.h"
 #include "core/document/FileMetadata.h"
 #include "core/document/IDocument.h"
 #include "core/document/ISearchableDocument.h"
@@ -33,6 +34,7 @@ public:
     void attachPrimaryView(ScintillaEditBase* view);
     void detachView(ScintillaEditBase* view);
     intptr_t nativeDocPointer() const;
+    bool ensureStyleStorage();
     static std::shared_ptr<Scintilla::ILoader> createLoader(int64_t reserve);
 
     // IDocument
@@ -51,6 +53,24 @@ public:
     bool isReadOnly() const override;
     bool isApplyingReplacement() const override { return m_replacing; }
     bool usesLongLineMode() const override { return m_longLineMode; }
+    bool isPaged() const override { return bool(m_pages); }
+    void lockPagedSave(bool lock) override;
+    std::shared_ptr<const PagedFile> pagedSnapshot() const override;
+    qint64 pageStart() const { return m_pages ? m_pages->start : 0; }
+    int64_t lineOffset() const override { return m_pages ? m_pages->lineOffset : 0; }
+    bool startsMidLine() const { return m_pages && m_pages->startsMidLine; }
+    bool endsMidLine() const;
+    bool pageMoving() const { return m_pages && m_pages->moving; }
+    qint64 totalBytes() const override;
+    qint64 indexedLines() const override;
+    enum class PageAction { Jump, Previous, Line, Scroll, Horizontal, NextMatch, PreviousMatch };
+    void navigate(PageAction action, qint64 target, const QByteArray& needle = {},
+                  bool matchCase = true, qint64 lineStart = 0);
+    void cancelFileSearch();
+    bool saveDiff(const QString& path);
+    bool loadDiff(const QString& path);
+    void cancelPageTask();
+    bool changeFormat(const EncodingInfo& encoding);
     static constexpr int64_t kLongLineThreshold = 256 * 1024;
 
     int64_t byteLength() const override;
@@ -83,6 +103,7 @@ public:
     bool applyReplacementBlock(int64_t start, int64_t end, const QByteArray& text) override;
     bool rollbackReplacementSlice() override;
     void finishReplacement(bool commit, const SearchScope& scope) override;
+    void finishTextChange(bool commit, const SearchScope& scope, const EncodingInfo* format);
     ReplaceAllResult replaceAll(const QString& query, const QString& replacement, const SearchOptions& options) override;
 
     // Document lifecycle & persistence
@@ -122,6 +143,9 @@ public:
     void notifyExternalTextModified();
 
 signals:
+    void pageStatus(const QString& message);
+    void fileMatchReady(qint64 start, qint64 end);
+    void horizontalReady(qint64 position);
     void backingDocumentReset();
     void beforeContentMutated();
     void stateChanged();
@@ -130,6 +154,32 @@ signals:
     void longLineModeChanged();
 
 private:
+    struct Pages {
+        PagedFile file;
+        PagedFile::Index index;
+        QByteArray loaded;
+        qint64 start = 0;
+        qint64 lineOffset = 0, loadedLines = 1;
+        bool moving = false;
+        bool searching = false;
+        bool startsMidLine = false;
+        bool dirty = false, saving = false, readOnly = false;
+        QVector<PagedFile> undo, redo;
+        std::shared_ptr<std::atomic<bool>> stopIndex, stopTask;
+        ~Pages() {
+            if (stopIndex) *stopIndex = true;
+            if (stopTask) *stopTask = true;
+        }
+    };
+    std::unique_ptr<Pages> m_pages;
+    SerialTaskQueue m_indexTasks, m_pageTasks;
+    void buildIndex();
+    void setPageLineOffset(qint64 offset);
+    void updatePageLineOffset();
+    void showPage(const PagedFile::Page& page);
+    void pageUndo(bool redo);
+    void recordFormat(const EncodingInfo& format);
+    QVector<QPair<EncodingInfo, EncodingInfo>> m_formats;
     struct MetricsRequest {
         uint64_t version = 0;
         SelectionRange selection;

@@ -6,7 +6,31 @@
 #include <QNetworkRequest>
 #include <QUrl>
 
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <cmath>
+
 namespace litetext {
+
+void AiRequestSession::collectConfidence(const QByteArray& json) {
+    if (m_snapshot.confidenceThreshold<=0) return;
+    const auto choices=QJsonDocument::fromJson(json).object().value("choices").toArray();
+    if (choices.isEmpty()) return;
+    const auto tokens=choices.first().toObject().value("logprobs").toObject().value("content").toArray();
+    for (const auto& item:tokens) {
+        auto score=item.toObject().value("logprob");
+        if (score.isDouble() && score.toDouble()<=0) {
+            m_logSum+=score.toDouble();
+            ++m_tokenCount;
+        }
+    }
+}
+
+bool AiRequestSession::confidenceAccepted() const {
+    return m_snapshot.confidenceThreshold<=0 ||
+        (m_tokenCount>0 && std::exp(m_logSum/m_tokenCount)>=m_snapshot.confidenceThreshold);
+}
 
 AiRequestSession::AiRequestSession(uint64_t requestId,
                                    AiRequestSnapshot snapshot,
@@ -191,6 +215,7 @@ void AiRequestSession::processSseBuffer(bool flushTail) {
             emit completed();
             return;
         }
+        collectConfidence(data);
         if (parsed.isDoneMarker) {
             m_sawDoneMarker = true;
             continue;
@@ -307,6 +332,7 @@ void AiRequestSession::onReplyFinished() {
     QString nonStreamText;
     QString nonStreamFinishReason;
     QString nonStreamError;
+    collectConfidence(remainingRaw);
     if (m_provider->parseNonStreamBody(remainingRaw, nonStreamText, &nonStreamFinishReason, &nonStreamError)) {
         if (!nonStreamText.trimmed().isEmpty()) {
             emit deltaReceived(m_requestId, nonStreamText);

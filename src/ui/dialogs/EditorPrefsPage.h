@@ -3,6 +3,7 @@
 #include "IPreferencesPage.h"
 
 class QCheckBox;
+class QComboBox;
 class QFontComboBox;
 class QSpinBox;
 
@@ -29,6 +30,7 @@ private:
     QCheckBox* m_showLineNumsCheck = nullptr;
     QCheckBox* m_highlightLineCheck = nullptr;
     QCheckBox* m_toolbarLabelsCheck = nullptr;
+    QComboBox* m_themeCombo = nullptr;
 };
 
 } // namespace litetext

@@ -3,6 +3,7 @@
 #include "ui/theme/ThemeManager.h"
 
 #include <QLabel>
+#include <QLocale>
 #include <QStatusBar>
 #include <QToolButton>
 #include <QMenu>
@@ -13,6 +14,7 @@ namespace litetext {
 StatusBarController::StatusBarController(QStatusBar* statusBar, QObject* parent)
     : QObject(parent), m_statusBar(statusBar) {
     m_posStatus = new QLabel(QStringLiteral("行 1, 列 1"), statusBar);
+    m_posStatus->setObjectName("documentPosition");
     m_selStatus = new QLabel(statusBar);
     m_encStatus = new QLabel(QStringLiteral("UTF-8"), statusBar);
     m_eolStatus = new QLabel(QStringLiteral("CRLF"), statusBar);
@@ -89,9 +91,18 @@ void StatusBarController::updateDocumentState(const IEditorView* view,
         if (action->isCheckable()) action->setChecked(action->data().toInt() == static_cast<int>(doc->languageSelection()));
     }
 
-    m_posStatus->setText(sel.graphemeColumn < 0
-        ? tr("行 %1, 列正在统计…").arg(sel.line + 1)
-        : tr("行 %1, 列 %2").arg(sel.line + 1).arg(sel.graphemeColumn + 1));
+    const QLocale locale(QLocale::Chinese,QLocale::China);
+    const auto line=doc->lineOffset()+sel.line+1;
+    const auto total=doc->indexedLines();
+    const auto& disk=view->diskMeta();
+    const auto size=disk.exists && !doc->isModified()?disk.fileSize:doc->totalBytes();
+    const auto sizeText=locale.formattedDataSize(size,2,QLocale::DataSizeSIFormat);
+    const auto column=sel.graphemeColumn<0?tr("统计中"):locale.toString(qint64(sel.graphemeColumn+1));
+    const auto position=doc->lineOffset()<0?tr("正在定位…"):
+        tr("行 %1 / %2    列 %3").arg(locale.toString(qint64(line)),total?locale.toString(total):tr("索引中"),column);
+    m_posStatus->setText(position+"    "+sizeText);
+    m_posStatus->setToolTip(tr("光标行 / 总行数、列号、%1（%2 字节）").arg(
+        disk.exists && !doc->isModified()?tr("文件大小"):tr("当前 UTF-8 正文大小"),locale.toString(qint64(size))));
     if (sel.isEmpty()) {
         m_selStatus->clear();
     } else if (sel.selectedGraphemes < 0) {
@@ -113,7 +124,7 @@ void StatusBarController::updateDocumentState(const IEditorView* view,
                                 ? QStringLiteral("临时草稿·已暂存")
                                 : QStringLiteral("临时草稿·暂存中"));
     } else {
-        m_roStatus->setText(doc->usesLongLineMode() ? tr("可写 · 超长行") : QStringLiteral("可写"));
+        m_roStatus->setText(!doc->isPaged() && doc->usesLongLineMode() ? tr("可写 · 超长行") : QStringLiteral("可写"));
     }
 }
 

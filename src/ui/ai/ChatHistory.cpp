@@ -1,0 +1,156 @@
+#include "AiChatPane.h"
+#include <QCheckBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QDoubleSpinBox>
+#include <QFileDialog>
+#include <QFormLayout>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMessageBox>
+#include <QPlainTextEdit>
+#include <QPushButton>
+#include <QSaveFile>
+#include <QVBoxLayout>
+
+namespace litetext {
+AiChatPane::Conversation AiChatPane::conversation() const {
+    return {m_chatHistory,m_chatModel,m_temperature};
+}
+
+AiSettings AiChatPane::chatSettings() const {
+    auto settings=m_settings;
+    if (!m_chatModel.isEmpty()) settings.model=m_chatModel;
+    return settings;
+}
+
+void AiChatPane::restoreConversation(const Conversation& chat) {
+    m_chatHistory=chat.messages;
+    m_chatModel=chat.model;
+    m_temperature=chat.temperature;
+    m_attachSelectionCheck->setChecked(false);
+    m_lastSnapshot.reset();
+    m_lastSnapshotPreview.clear();
+    m_lastError.clear();
+    m_streamingReply.clear();
+}
+
+void AiChatPane::manageChats() {
+    if (isBusy()) {
+        QMessageBox::information(this,tr("会话"),tr("请先停止当前生成。"));
+        return;
+    }
+    auto chats=m_archive.value(m_activeEndpointKey);
+    chats.prepend(conversation());
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("当前服务的会话 · 仅本次运行保留"));
+    dlg.resize(600,445);
+    QVBoxLayout root(&dlg);
+    QLineEdit filter;
+    filter.setPlaceholderText(tr("搜索问题或回复"));
+    root.addWidget(&filter);
+    QListWidget list;
+    root.addWidget(&list);
+    QFormLayout options;
+    QLineEdit model;
+    model.setObjectName("chatModel");
+    model.setPlaceholderText(tr("使用全局模型  %1").arg(m_settings.model));
+    QDoubleSpinBox temperature;
+    temperature.setObjectName("chatTemperature");
+    temperature.setRange(-1,2);
+    temperature.setSpecialValueText(tr("服务默认值"));
+    temperature.setSingleStep(0.1);
+    options.addRow(tr("会话模型"),&model);
+    options.addRow(tr("温度（0 到 2）"),&temperature);
+    root.addLayout(&options);
+    auto search=[&] {
+        for (int i=0;i<chats.size();++i) {
+            bool hit=filter.text().isEmpty();
+            for (const auto& msg:chats.at(i).messages)
+                if (msg.content.contains(filter.text(),Qt::CaseInsensitive)) { hit=true; break; }
+            list.item(i)->setHidden(!hit);
+        }
+        if (list.currentItem() && list.currentItem()->isHidden()) list.setCurrentRow(-1);
+    };
+    auto refresh=[&] {
+        list.clear();
+        for (const auto& c:std::as_const(chats))
+            list.addItem(c.messages.isEmpty()?tr("空会话"):tr("%1 条   %2").arg(c.messages.size()).arg(c.messages.first().content.left(130).simplified()));
+        filter.clear();
+        list.setCurrentRow(0);
+    };
+    connect(&list,&QListWidget::currentRowChanged,&dlg,[&](int i){
+        if (i<0) return;
+        model.setText(chats.at(i).model);
+        temperature.setValue(chats.at(i).temperature);
+    });
+    connect(&filter,&QLineEdit::textChanged,&dlg,search);
+    refresh();
+    QDialogButtonBox box(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
+    box.button(QDialogButtonBox::Ok)->setText(tr("应用并切换"));
+    root.addWidget(&box);
+    connect(&box,&QDialogButtonBox::accepted,&dlg,&QDialog::accept);
+    connect(&box,&QDialogButtonBox::rejected,&dlg,&QDialog::reject);
+    auto action=[&](QString title,auto fn){
+        connect(box.addButton(title,QDialogButtonBox::ActionRole),&QPushButton::clicked,&dlg,fn);
+    };
+    action(tr("删除"),[&] {
+        if (list.currentRow()<0) return;
+        chats.removeAt(list.currentRow());
+        if (chats.isEmpty()) chats.append(Conversation{});
+        refresh();
+    });
+    action(tr("清空"),[&] {
+        if (QMessageBox::question(&dlg,tr("清空会话"),tr("清空这个服务的所有对话？"),QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes) return;
+        chats={Conversation{}};
+        refresh();
+    });
+    action(tr("导出"),[&] {
+        if (list.currentRow()<0) return;
+        const auto path=QFileDialog::getSaveFileName(&dlg,tr("导出对话正文（包括已发送的选区）"),"chat.json","JSON (*.json)");
+        if (path.isEmpty()) return;
+        QJsonArray rows;
+        for (const auto& m:chats.at(list.currentRow()).messages)
+            rows.append(QJsonObject{{"role",m.role},{"content",m.content}});
+        auto data=QJsonDocument(rows).toJson();
+        QSaveFile f(path);
+        if (!f.open(QIODevice::WriteOnly) || f.write(data)!=data.size() || !f.commit())
+            QMessageBox::warning(&dlg,tr("导出失败"),f.errorString());
+    });
+    action(tr("导入"),[&] {
+        const auto path=QFileDialog::getOpenFileName(&dlg,tr("导入对话正文"),{},"JSON (*.json)");
+        if (path.isEmpty()) return;
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly) || f.size()>16*1024*1024) {
+            QMessageBox::warning(&dlg,tr("导入失败"),tr("无法读取文件或超过 16 MiB。"));
+            return;
+        }
+        const auto rows=QJsonDocument::fromJson(f.readAll()).array();
+        Conversation c;
+        for (auto item:rows) {
+            auto o=item.toObject();
+            auto role=o.value("role").toString();
+            if ((role!="user" && role!="assistant") || !o.value("content").isString()) break;
+            c.messages.append({role,o.value("content").toString()});
+        }
+        if (rows.isEmpty() || rows.size()!=c.messages.size()) {
+            QMessageBox::warning(&dlg,tr("导入失败"),tr("仅接受包含 user 或 assistant 正文的 JSON 数组。"));
+            return;
+        }
+        chats.prepend(c);
+        refresh();
+    });
+    if (dlg.exec()!=QDialog::Accepted || list.currentRow()<0) return;
+    auto active=chats.takeAt(list.currentRow());
+    active.model=model.text().trimmed();
+    active.temperature=temperature.value()<0?-1:temperature.value();
+    chats.removeIf([](const Conversation& c){ return c.messages.isEmpty(); });
+    m_archive[m_activeEndpointKey]=chats;
+    restoreConversation(active);
+    renderChatHistory();
+    updateActionButtons();
+}
+} // namespace litetext

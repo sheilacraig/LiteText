@@ -30,6 +30,9 @@ TemplateManagerDialog::TemplateManagerDialog(const QVector<AiTemplate>& template
         this);
     hint->setWordWrap(true);
     hint->setStyleSheet(QStringLiteral("color: %1;").arg(ThemeManager::instance().palette().textMuted.name()));
+    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, hint, [hint]() {
+        hint->setStyleSheet(ThemeManager::instance().mutedHintStyle());
+    });
     root->addWidget(hint);
 
     auto* body = new QHBoxLayout();

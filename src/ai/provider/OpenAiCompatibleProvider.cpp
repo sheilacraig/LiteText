@@ -56,6 +56,8 @@ QByteArray OpenAiCompatibleProvider::serializeRequestBody(const AiRequestSnapsho
     QJsonObject root;
     root.insert(QStringLiteral("model"), snapshot.model);
     root.insert(QStringLiteral("stream"), stream);
+    if (snapshot.temperature>=0) root.insert("temperature",snapshot.temperature);
+    if (snapshot.confidenceThreshold>0) root.insert("logprobs",true);
 
     QJsonArray msgArr;
     for (const auto& m : snapshot.messages) {

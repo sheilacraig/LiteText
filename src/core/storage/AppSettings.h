@@ -22,7 +22,8 @@ struct AppSettings {
     bool showLineNumbers = true;
     bool highlightCurrentLine = true;
     bool showToolbarLabels = false;
-    QString themeId = QStringLiteral("light"); // Ready for Phase 5 Light/Dark/Ultra-Dark themes
+    QString themeId = QStringLiteral("system"); // 跟随系统，也可固定为 light 或 dark。
+    static QString normalizeThemeId(const QString& themeId);
 
     // Resolved paths (falls back to sensible defaults when left empty)
     QString effectiveDefaultSaveDir() const;

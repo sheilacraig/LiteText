@@ -2,6 +2,7 @@
 #include "ui/icons/AppIcons.h"
 
 #include <QCheckBox>
+#include <QComboBox>
 #include <QFont>
 #include <QFontComboBox>
 #include <QFormLayout>
@@ -39,6 +40,14 @@ EditorPrefsPage::EditorPrefsPage(QWidget* parent)
 
     auto* viewBox = new QGroupBox(QStringLiteral("界面与显示"), this);
     auto* viewL = new QVBoxLayout(viewBox);
+    m_themeCombo = new QComboBox(viewBox);
+    m_themeCombo->setObjectName(QStringLiteral("themeModeCombo"));
+    m_themeCombo->addItem(tr("跟随系统"), QStringLiteral("system"));
+    m_themeCombo->addItem(tr("浅色"), QStringLiteral("light"));
+    m_themeCombo->addItem(tr("深色"), QStringLiteral("dark"));
+    auto* themeForm = new QFormLayout();
+    themeForm->addRow(tr("主题："), m_themeCombo);
+    viewL->addLayout(themeForm);
     m_defaultWrapCheck = new QCheckBox(QStringLiteral("新建标签默认开启自动换行（不修改原换行符）"), viewBox);
     m_showLineNumsCheck = new QCheckBox(QStringLiteral("编辑区左侧显示行号"), viewBox);
     m_highlightLineCheck = new QCheckBox(QStringLiteral("高亮光标所在当前行"), viewBox);
@@ -64,6 +73,7 @@ void EditorPrefsPage::loadFromSettings(const AppSettings& s) {
     m_showLineNumsCheck->setChecked(s.showLineNumbers);
     m_highlightLineCheck->setChecked(s.highlightCurrentLine);
     m_toolbarLabelsCheck->setChecked(s.showToolbarLabels);
+    m_themeCombo->setCurrentIndex(m_themeCombo->findData(AppSettings::normalizeThemeId(s.themeId)));
 }
 
 void EditorPrefsPage::applyToSettings(AppSettings& s) const {
@@ -75,6 +85,7 @@ void EditorPrefsPage::applyToSettings(AppSettings& s) const {
     s.showLineNumbers = m_showLineNumsCheck->isChecked();
     s.highlightCurrentLine = m_highlightLineCheck->isChecked();
     s.showToolbarLabels = m_toolbarLabelsCheck->isChecked();
+    s.themeId = m_themeCombo->currentData().toString();
 }
 
 } // namespace litetext

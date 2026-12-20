@@ -1,4 +1,5 @@
 #include "tests/MockAiServer.h"
+#include "ScrollBench.h"
 #include "app/DocumentManager.h"
 #include "core/io/FileIO.h"
 #include "core/platform/ProcessMetrics.h"
@@ -191,6 +192,7 @@ bool generateHighHitSample(const QString& path, int lineCount) {
 
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
+    if (app.arguments().contains(QStringLiteral("--scroll-file"))) return runScrollBenchmark(app.arguments());
 
     // Defaults conform strictly to Phase 1 Acceptance Spec (60s idle, 20 cycles x 10s wait).
     // Use --quick for rapid developer smoke runs.
@@ -731,6 +733,7 @@ int main(int argc, char* argv[]) {
         bar->setMatchCase(true);
         bar->setQueryText(QStringLiteral("KWD"));
 
+        bar->countMatchesAction();
         const bool countReady = waitUntil([bar]() {
             return !bar->isCountingInBackground() && bar->cachedMatchCount() == 1'000'000;
         }, 5000);

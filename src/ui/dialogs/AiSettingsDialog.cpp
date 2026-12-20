@@ -99,6 +99,9 @@ AiSettingsDialog::AiSettingsDialog(const AiSettings& current, QWidget* parent)
     m_inlineAuthHint = new QLabel(inlineBox);
     m_inlineAuthHint->setWordWrap(true);
     m_inlineAuthHint->setStyleSheet(ThemeManager::instance().mutedHintStyle());
+    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() {
+        m_inlineAuthHint->setStyleSheet(ThemeManager::instance().mutedHintStyle());
+    });
 
     inlineForm->addRow(QStringLiteral("触发快捷键："), m_shortcutEdit);
     inlineForm->addRow(QStringLiteral("截取范围："), rangeRow);

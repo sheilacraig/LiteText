@@ -1,4 +1,5 @@
 #include "FindReplaceBar.h"
+#include "ui/editor/ScintillaDocument.h"
 #include "core/document/IEditorView.h"
 #include "ui/icons/AppIcons.h"
 #include "ui/theme/ThemeManager.h"
@@ -17,7 +18,7 @@
 namespace litetext {
 
 namespace {
-constexpr int64_t kSyncCountMaxBytes = 256 * 1024; // <= 256 KB counts synchronously (< 0.5 ms); larger runs async
+constexpr int64_t kSyncReplaceMaxBytes = 256 * 1024;
 } // namespace
 
 FindReplaceBar::FindReplaceBar(QWidget* parent)
@@ -40,10 +41,14 @@ FindReplaceBar::FindReplaceBar(QWidget* parent)
 
     m_prevBtn = new QPushButton(AppIcons::get(IconId::FindPrev), tr("上一个"), this);
     m_nextBtn = new QPushButton(AppIcons::get(IconId::FindNext), tr("下一个"), this);
+    m_countBtn = new QPushButton(tr("计数"), this);
+    m_countBtn->setObjectName(QStringLiteral("findCountButton"));
+    m_countBtn->setToolTip(tr("统计匹配总数；统计期间再次点击可取消"));
     m_caseCheck = new QCheckBox(tr("区分大小写"), this);
     m_selectionOnlyCheck = new QCheckBox(tr("仅选区"), this);
 
-    m_matchCountLabel = new QLabel(tr("0 处命中"), this);
+    m_matchCountLabel = new QLabel(this);
+    m_matchCountLabel->hide();
     m_closeBtn = new QPushButton(AppIcons::get(IconId::CloseTab), QString(), this);
     m_closeBtn->setFixedWidth(28);
     m_closeBtn->setToolTip(tr("关闭查找栏 (Esc)"));
@@ -52,9 +57,9 @@ FindReplaceBar::FindReplaceBar(QWidget* parent)
     findRow->addWidget(m_findEdit, 1);
     findRow->addWidget(m_prevBtn);
     findRow->addWidget(m_nextBtn);
+    findRow->addWidget(m_countBtn);
     findRow->addWidget(m_caseCheck);
     findRow->addWidget(m_selectionOnlyCheck);
-    findRow->addWidget(m_matchCountLabel);
     findRow->addWidget(m_closeBtn);
     mainLayout->addLayout(findRow);
 
@@ -80,33 +85,28 @@ FindReplaceBar::FindReplaceBar(QWidget* parent)
     repLayout->addWidget(m_replaceAllBtn);
     repLayout->addWidget(m_previewLabel, 1);
     mainLayout->addWidget(m_replaceRow);
+    mainLayout->addWidget(m_matchCountLabel);
 
     applyTheme();
     connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, &FindReplaceBar::applyTheme);
 
-    m_editTimer.setSingleShot(true);
-    m_editTimer.setInterval(75);
-    connect(&m_editTimer, &QTimer::timeout, this, &FindReplaceBar::refreshMatchStatus);
-    m_debounceTimer.setSingleShot(true);
-    m_debounceTimer.setInterval(50);
-    connect(&m_debounceTimer, &QTimer::timeout, this, [this]() { dispatchMatchCount(); });
     connect(&m_orchestrator, &ReplaceOrchestrator::countFinished, this, &FindReplaceBar::onAsyncCountFinished);
     connect(&m_orchestrator, &ReplaceOrchestrator::phaseChanged, this, [this]() {
         setReplacing(isReplacing());
         if (m_orchestrator.phase() == ReplaceOrchestrator::Phase::RollingBack) m_replaceAllBtn->setEnabled(false);
     });
-    connect(&m_orchestrator, &ReplaceOrchestrator::statusChanged, m_matchCountLabel, &QLabel::setText);
+    connect(&m_orchestrator, &ReplaceOrchestrator::statusChanged, this, &FindReplaceBar::setStatusMessage);
     connect(&m_orchestrator, &ReplaceOrchestrator::progressChanged, this, [this](int percent) {
-        m_matchCountLabel->setText(tr("正在替换 %1%").arg(percent));
+        setStatusMessage(tr("正在替换 %1%").arg(percent));
     });
     connect(&m_orchestrator, &ReplaceOrchestrator::replacementFinished, this,
             [this](bool committed, int64_t count, int64_t growth, const QString& message) {
         if (committed && selectionOnly()) m_scopeEnd += growth;
         m_lastReplacementCount = count;
         invalidateCache();
-        m_matchCountLabel->setText(message);
         m_previewLabel->clear();
-        if (committed && !isHidden()) m_editTimer.start();
+        if (!isHidden()) refreshMatchStatus();
+        setStatusMessage(message);
     });
 
     // Strictly separate find-criteria changes from replace-text edits (editing replace text NEVER rescans document!)
@@ -118,6 +118,7 @@ FindReplaceBar::FindReplaceBar(QWidget* parent)
     connect(m_selectionOnlyCheck, &QCheckBox::toggled, this, &FindReplaceBar::onSelectionOnlyToggled);
     connect(m_prevBtn, &QPushButton::clicked, this, &FindReplaceBar::findPreviousAction);
     connect(m_nextBtn, &QPushButton::clicked, this, &FindReplaceBar::findNextAction);
+    connect(m_countBtn, &QPushButton::clicked, this, &FindReplaceBar::countMatchesAction);
     connect(m_replaceBtn, &QPushButton::clicked, this, &FindReplaceBar::onReplaceOneClicked);
     connect(m_replaceAllBtn, &QPushButton::clicked, this, &FindReplaceBar::onReplaceAllClicked);
     connect(m_closeBtn, &QPushButton::clicked, this, [this]() {
@@ -130,14 +131,14 @@ FindReplaceBar::FindReplaceBar(QWidget* parent)
 }
 
 FindReplaceBar::~FindReplaceBar() {
-    m_debounceTimer.stop();
+    if (m_stopCount) *m_stopCount=true;
     m_orchestrator.cancel();
 }
 
 void FindReplaceBar::applyTheme() {
     const auto& tm = ThemeManager::instance();
     setStyleSheet(tm.findBarStyle());
-    m_matchCountLabel->setStyleSheet(QStringLiteral("color: %1; min-width: 90px;").arg(tm.palette().textMuted.name()));
+    m_matchCountLabel->setStyleSheet(QStringLiteral("color: %1;").arg(tm.palette().textMuted.name()));
     m_previewLabel->setStyleSheet(QStringLiteral("color: %1;").arg(tm.palette().accent.name()));
 }
 
@@ -167,19 +168,33 @@ FindReplaceBar::MatchCacheKey FindReplaceBar::buildCacheKey() const {
 }
 
 void FindReplaceBar::invalidateCache() {
-    m_editTimer.stop();
-    m_debounceTimer.stop();
+    if (m_stopCount) *m_stopCount=true;
+    m_stopCount.reset();
     m_orchestrator.cancel();
     m_cacheValid = false;
     m_countingInBackground = false;
-    m_cachedTotalMatches = 0;
-    m_cachedCurrentIndex = 0;
+    m_cachedTotalMatches = -1;
+    updateMatchLabels();
+}
+
+void FindReplaceBar::setStatusMessage(const QString& message) {
+    m_matchCountLabel->setText(message);
+    m_matchCountLabel->setVisible(!message.isEmpty());
 }
 
 void FindReplaceBar::setTargetView(IEditorView* view) {
     if (m_view == view) return;
     cancelReplacement();
+    if (m_view) m_view->setSearchHighlights({}, {});
+    if (m_editor) m_editor->cancelFileSearch();
+    disconnect(m_matchConnection);
     m_view = view;
+    m_editor=view?dynamic_cast<ScintillaDocument*>(view->document()):nullptr;
+    if (m_editor) {
+        m_matchConnection=connect(m_editor,&ScintillaDocument::fileMatchReady,this,[this](qint64 a,qint64 b) {
+            if (m_view && !isHidden()) m_view->setCurrentSearchMatch(a,b);
+        });
+    }
     m_viewVersion = view && view->document() ? view->document()->contentVersion() : 0;
     m_hasSplice = false;
     m_scopeStart = -1;
@@ -217,23 +232,10 @@ void FindReplaceBar::onDocumentChanged(IEditorView* view) {
     m_viewVersion = version;
     if (m_editing || m_orchestrator.isApplying()) return;
     cancelReplacement();
-    if (selectionOnly() && !m_hasSplice) {
-        // 重新加载等整篇变更无法跟踪旧边界，空范围禁止误替换。
-        m_scopeStart = m_scopeEnd = 0;
-    }
+    if (selectionOnly() && !m_hasSplice) m_scopeStart = m_scopeEnd = 0;
     m_hasSplice = false;
     invalidateCache();
-    if (isHidden() || m_findEdit->text().isEmpty()) return;
-    if (selectionOnly() && m_scopeEnd <= m_scopeStart) {
-        m_matchCountLabel->setText(tr("请重新选择范围"));
-        updatePreviewLabel();
-        return;
-    }
-    m_countingInBackground = true;
-    m_cachedTotalMatches = -1;
-    updateMatchLabels();
-    updatePreviewLabel();
-    m_editTimer.start();
+    if (!isHidden()) refreshMatchStatus();
 }
 
 void FindReplaceBar::openFind(const QString& initialQuery) {
@@ -301,9 +303,10 @@ void FindReplaceBar::onSelectionOnlyToggled(bool checked) {
 }
 
 void FindReplaceBar::onFindCriteriaChanged() {
+    if (m_editor) m_editor->cancelFileSearch();
     cancelReplacement();
+    invalidateCache();
     if (isHidden()) {
-        invalidateCache();
         return;
     }
     refreshMatchStatus();
@@ -317,65 +320,42 @@ void FindReplaceBar::onReplaceTextChanged() {
 
 void FindReplaceBar::refreshMatchStatus() {
     if (isReplacing()) return;
-    m_editTimer.stop();
-    auto* doc = m_view ? m_view->document() : nullptr;
-    auto* searchable = m_view ? m_view->searchableDocument() : nullptr;
-    if (!doc || !searchable || m_findEdit->text().isEmpty()) {
+    if (!m_view || !m_view->document()) {
         invalidateCache();
-        m_matchCountLabel->setText(tr("0 处命中"));
         updatePreviewLabel();
         return;
     }
-
-    const MatchCacheKey key = buildCacheKey();
-    if (m_cacheValid && m_cacheKey == key && !m_countingInBackground) {
-        // Cache hit: zero rescan!
-        updateMatchLabels();
-        updatePreviewLabel();
-        return;
-    }
-
-    invalidateCache();
-    // Calculate effective search byte range
-    const int64_t totalLen = doc->byteLength();
-    int64_t rangeStart = 0;
-    int64_t rangeEnd = totalLen;
-    if (key.selectionOnly) {
-        rangeStart = std::clamp<int64_t>(m_scopeStart >= 0 ? m_scopeStart : 0, 0, totalLen);
-        rangeEnd = std::clamp<int64_t>(m_scopeEnd >= 0 ? m_scopeEnd : 0, rangeStart, totalLen);
-    }
-    const int64_t scanBytes = rangeEnd - rangeStart;
-
-    if (scanBytes <= kSyncCountMaxBytes) {
-        m_debounceTimer.stop();
-        m_orchestrator.cancel();
-        m_countingInBackground = false;
-        ++m_scanDispatchCount;
-
-        SearchOptions opts;
-        opts.matchCase = key.matchCase;
-        opts.scope = {key.selectionOnly, m_scopeStart, m_scopeEnd};
-        const FindResult fr = searchable->countMatches(key.query, opts);
-
-        m_cacheKey = key;
-        m_cacheValid = true;
-        m_cachedTotalMatches = fr.totalMatches;
-        m_cachedCurrentIndex = fr.currentIndex;
-        updateMatchLabels();
-        updatePreviewLabel();
-        return;
-    }
-
-    // Large document: cancel previous background count, display immediate responsive state, debounce async count
-    m_orchestrator.cancel();
-    m_cacheKey = key;
-    m_cacheValid = false;
-    m_countingInBackground = true;
-    m_cachedTotalMatches = -1;
-    m_cachedCurrentIndex = 0;
-    m_matchCountLabel->setText(tr("正在统计..."));
+    const auto key = buildCacheKey();
+    if ((m_cacheValid || m_countingInBackground) && !(key == m_cacheKey)) invalidateCache();
+    SearchOptions options;
+    options.matchCase = key.matchCase;
+    options.scope = {key.selectionOnly, m_scopeStart, m_scopeEnd};
+    m_view->setSearchHighlights(isHidden() ? QString() : key.query, options);
+    setStatusMessage(key.selectionOnly && m_scopeEnd <= m_scopeStart ? tr("请重新选择范围") : QString());
+    updateMatchLabels();
     updatePreviewLabel();
-    m_debounceTimer.start();
+}
+
+void FindReplaceBar::countMatchesAction() {
+    if (isReplacing()) return;
+    if (m_countingInBackground) {
+        invalidateCache();
+        updatePreviewLabel();
+        return;
+    }
+    if (!m_view || queryText().isEmpty()) {
+        setStatusMessage(tr("请输入查找文本"));
+        return;
+    }
+    if (selectionOnly() && m_scopeEnd <= m_scopeStart) {
+        setStatusMessage(tr("请重新选择范围"));
+        return;
+    }
+    invalidateCache();
+    setStatusMessage({});
+    dispatchMatchCount();
+    updateMatchLabels();
+    updatePreviewLabel();
 }
 
 void FindReplaceBar::dispatchMatchCount(bool replacing) {
@@ -407,7 +387,25 @@ void FindReplaceBar::dispatchMatchCount(bool replacing) {
 
     m_cacheKey = key;
     ++m_scanDispatchCount;
-    m_countingInBackground = true;
+    m_countingInBackground = !replacing;
+    m_cacheValid = false;
+    if (!replacing && doc->isPaged() && !key.selectionOnly) {
+        const auto file=doc->pagedSnapshot();
+        auto stop=m_stopCount=std::make_shared<std::atomic<bool>>(false);
+        auto count=std::make_shared<qint64>(-1);
+        m_fileCounts.submit([file,stop,count,key] {
+            if (file) *count=file->search(key.query.toUtf8(),0,true,key.matchCase,true,*stop).count;
+        },[this,stop,count,key](bool ok) {
+            if (*stop || !(key==buildCacheKey())) return;
+            m_countingInBackground=false;
+            m_cacheValid=ok && *count>=0;
+            m_cachedTotalMatches=*count;
+            if (!m_cacheValid) setStatusMessage(tr("文件读取失败，无法完成统计"));
+            updateMatchLabels();
+            updatePreviewLabel();
+        });
+        return;
+    }
     m_orchestrator.start(doc, m_view->searchableDocument(), std::move(req), rangeEnd, key.selectionOnly);
 }
 
@@ -418,9 +416,11 @@ void FindReplaceBar::setReplacing(bool active) {
     m_selectionOnlyCheck->setEnabled(!active);
     m_prevBtn->setEnabled(!active);
     m_nextBtn->setEnabled(!active);
+    m_countBtn->setEnabled(!active);
     m_replaceBtn->setEnabled(!active);
     m_replaceAllBtn->setEnabled(true);
-    m_replaceAllBtn->setText(active ? tr("取消替换") : tr("全部替换"));
+    m_replaceAllBtn->setText(active ? tr("取消替换") :
+        m_editor && m_editor->isPaged() && !selectionOnly()?tr("替换本段"):tr("全部替换"));
 }
 
 void FindReplaceBar::requestCancellation() { m_orchestrator.requestCancellation(); }
@@ -431,40 +431,34 @@ void FindReplaceBar::cancelReplacement() {
 
 void FindReplaceBar::onAsyncCountFinished(const MatchCountResult& result) {
     auto* doc = m_view ? m_view->document() : nullptr;
-    if (!doc || doc->docId() != result.docId || doc->contentVersion() != result.docVersion) {
-        invalidateCache();
-        if (doc && !isHidden()) m_editTimer.start();
-        return;
-    }
+    if (!m_countingInBackground || !(m_cacheKey == buildCacheKey()) || !doc ||
+        doc->docId() != result.docId || doc->contentVersion() != result.docVersion) return;
     m_countingInBackground = false;
     if (!result.error.isEmpty()) {
         invalidateCache();
-        m_matchCountLabel->setText(result.error);
+        setStatusMessage(result.error);
         return;
     }
     m_cacheValid = true;
     m_cachedTotalMatches = result.totalMatches;
-    m_cachedCurrentIndex = result.currentIndex;
     updateMatchLabels();
     updatePreviewLabel();
 }
 
 void FindReplaceBar::updateMatchLabels() {
-    if (m_countingInBackground) {
-        m_matchCountLabel->setText(tr("正在统计..."));
-    } else if (m_cachedTotalMatches == 0) {
-        m_matchCountLabel->setText(tr("无命中"));
-    } else if (m_cachedCurrentIndex > 0) {
-        m_matchCountLabel->setText(
-            tr("第 %1 / %2 处").arg(m_cachedCurrentIndex).arg(m_cachedTotalMatches));
-    } else {
-        m_matchCountLabel->setText(tr("共 %1 处命中").arg(m_cachedTotalMatches));
-    }
+    m_countBtn->setText(m_countingInBackground ? tr("取消计数")
+        : m_cacheValid ? tr("计数：%1").arg(m_cachedTotalMatches) : tr("计数"));
 }
 
 void FindReplaceBar::updatePreviewLabel() {
+    const bool paged=m_editor && m_editor->isPaged() && !selectionOnly();
+    if (!isReplacing()) m_replaceAllBtn->setText(paged?tr("替换本段"):tr("全部替换"));
     if (m_replaceRow->isHidden() || m_findEdit->text().isEmpty()) {
         m_previewLabel->clear();
+        return;
+    }
+    if (paged) {
+        m_previewLabel->setText(tr("查找和计数覆盖全文，批量替换仅作用于当前加载的内容"));
         return;
     }
     const QString scopeText = m_selectionOnlyCheck->isChecked() ? tr("选区内") : tr("全文");
@@ -472,7 +466,10 @@ void FindReplaceBar::updatePreviewLabel() {
         m_previewLabel->setText(tr("预览：正在后台统计%1匹配数...").arg(scopeText));
         return;
     }
-    if (m_cachedTotalMatches <= 0) {
+    if (!m_cacheValid) {
+        m_previewLabel->setText(tr("预览：%1「%2」→「%3」（点击计数查看匹配数）")
+            .arg(scopeText, queryText().left(16), replaceText().left(16)));
+    } else if (m_cachedTotalMatches <= 0) {
         m_previewLabel->setText(tr("预览：%1无匹配项").arg(scopeText));
     } else {
         const QString src = m_findEdit->text().left(16);
@@ -483,68 +480,28 @@ void FindReplaceBar::updatePreviewLabel() {
     }
 }
 
-void FindReplaceBar::findNextAction() {
-    if (isReplacing()) return;
-    auto* searchable = m_view ? m_view->searchableDocument() : nullptr;
-    auto* doc = m_view ? m_view->document() : nullptr;
-    if (!searchable || !doc || m_findEdit->text().isEmpty()) return;
+void FindReplaceBar::findNextAction() { navigate(true); }
 
-    SearchOptions opts;
-    opts.matchCase = m_caseCheck->isChecked();
-    opts.scope = {m_selectionOnlyCheck->isChecked(), m_scopeStart, m_scopeEnd};
-    const FindResult hit = searchable->findNext(m_findEdit->text(), true, opts);
+void FindReplaceBar::findPreviousAction() { navigate(false); }
 
-    if (doc->byteLength() <= kSyncCountMaxBytes) {
-        // Small document: update exact current index instantaneously
-        invalidateCache();
-        refreshMatchStatus();
-    } else {
-        // Large document: show immediate hit confirmation without blocking for a full recount!
-        if (!hit.found) {
-            m_cachedTotalMatches = 0;
-            m_cachedCurrentIndex = 0;
-            m_cacheValid = true;
-            m_countingInBackground = false;
-            m_matchCountLabel->setText(tr("无命中"));
-        } else if (!m_cacheValid && !m_countingInBackground) {
-            refreshMatchStatus();
-        } else if (m_cacheValid) {
-            m_cachedCurrentIndex = 0;
-            updateMatchLabels();
-        }
-        updatePreviewLabel();
+void FindReplaceBar::navigate(bool forward) {
+    if (isReplacing() || !m_view || queryText().isEmpty()) return;
+    auto* searchable = m_view->searchableDocument();
+    if (!searchable) return;
+    SearchOptions options;
+    options.matchCase = matchCase();
+    options.scope = {selectionOnly(), m_scopeStart, m_scopeEnd};
+    if (m_editor && m_editor->isPaged() && !selectionOnly()) {
+        const auto sel=m_editor->selection();
+        using Action=ScintillaDocument::PageAction;
+        const auto origin=m_editor->pageStart()+(forward?sel.endByte:sel.startByte);
+        setStatusMessage({});
+        m_editor->navigate(forward?Action::NextMatch:Action::PreviousMatch,origin,queryText().toUtf8(),matchCase());
+        return;
     }
-}
-
-void FindReplaceBar::findPreviousAction() {
-    if (isReplacing()) return;
-    auto* searchable = m_view ? m_view->searchableDocument() : nullptr;
-    auto* doc = m_view ? m_view->document() : nullptr;
-    if (!searchable || !doc || m_findEdit->text().isEmpty()) return;
-
-    SearchOptions opts;
-    opts.matchCase = m_caseCheck->isChecked();
-    opts.scope = {m_selectionOnlyCheck->isChecked(), m_scopeStart, m_scopeEnd};
-    const FindResult hit = searchable->findNext(m_findEdit->text(), false, opts);
-
-    if (doc->byteLength() <= kSyncCountMaxBytes) {
-        invalidateCache();
-        refreshMatchStatus();
-    } else {
-        if (!hit.found) {
-            m_cachedTotalMatches = 0;
-            m_cachedCurrentIndex = 0;
-            m_cacheValid = true;
-            m_countingInBackground = false;
-            m_matchCountLabel->setText(tr("无命中"));
-        } else if (!m_cacheValid && !m_countingInBackground) {
-            refreshMatchStatus();
-        } else if (m_cacheValid) {
-            m_cachedCurrentIndex = 0;
-            updateMatchLabels();
-        }
-        updatePreviewLabel();
-    }
+    const auto hit = searchable->findNext(queryText(), forward, options);
+    m_view->setCurrentSearchMatch(hit.matchStart, hit.matchEnd);
+    setStatusMessage(hit.found ? QString() : tr("未找到匹配文本"));
 }
 
 void FindReplaceBar::replaceOneAction() {
@@ -568,17 +525,9 @@ void FindReplaceBar::onReplaceOneClicked() {
     const ReplaceOneResult rep = searchable->replaceCurrentSelection(
         m_findEdit->text(), m_replaceEdit->text(), opts);
 
-    if (!rep.replaced) {
-        // Current selection didn't match OR was outside locked selection scope -> jump to next valid hit inside scope
-        searchable->findNext(m_findEdit->text(), true, opts);
-    } else {
-        if (m_selectionOnlyCheck->isChecked() && m_scopeEnd >= m_scopeStart) {
-            // Adjust locked scope using ACTUAL matched byte length (handles Unicode case-folding like K -> x)
-            m_scopeEnd += (rep.insertedBytes - rep.matchedBytes);
-            opts.scope.endByte = m_scopeEnd;
-        }
-        searchable->findNext(m_findEdit->text(), true, opts);
-    }
+    if (rep.replaced && selectionOnly() && m_scopeEnd>=m_scopeStart)
+        m_scopeEnd+=rep.insertedBytes-rep.matchedBytes;
+    navigate(true);
     invalidateCache();
     refreshMatchStatus();
 }
@@ -598,7 +547,7 @@ void FindReplaceBar::onReplaceAllClicked() {
 
     const auto span = selectionOnly() ? (m_scopeEnd - m_scopeStart) : m_view->document()->byteLength();
     // 短选区也可能被扩展为超大正文，按每个字节均命中的上限判断。
-    if (!isHidden() && (span > 64 * 1024 || span * replaceText().toUtf8().size() > kSyncCountMaxBytes)) {
+    if (!isHidden() && (span > 64 * 1024 || span * replaceText().toUtf8().size() > kSyncReplaceMaxBytes)) {
         invalidateCache();
         m_lastReplacementCount = 0;
         m_previewLabel->clear();
@@ -628,6 +577,8 @@ void FindReplaceBar::keyPressEvent(QKeyEvent* event) {
 }
 
 void FindReplaceBar::hideEvent(QHideEvent* event) {
+    if (m_editor) m_editor->cancelFileSearch();
+    if (m_view) m_view->setSearchHighlights({}, {});
     if (isReplacing()) requestCancellation();
     else invalidateCache();
     QWidget::hideEvent(event);

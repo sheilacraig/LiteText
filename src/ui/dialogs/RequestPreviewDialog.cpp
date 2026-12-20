@@ -64,6 +64,9 @@ RequestPreviewDialog::RequestPreviewDialog(const AiSettings& settings,
 
         auto* tip = new QLabel(QStringLiteral("未勾选的字段将被移除，不会随本次请求发送。"), consentBox);
         tip->setStyleSheet(ThemeManager::instance().mutedHintStyle());
+        connect(&ThemeManager::instance(), &ThemeManager::themeChanged, tip, [tip]() {
+            tip->setStyleSheet(ThemeManager::instance().mutedHintStyle());
+        });
         cl->addWidget(tip);
         root->addWidget(consentBox);
     }
@@ -71,6 +74,9 @@ RequestPreviewDialog::RequestPreviewDialog(const AiSettings& settings,
     m_previewEdit = new QPlainTextEdit(this);
     m_previewEdit->setReadOnly(true);
     m_previewEdit->setStyleSheet(ThemeManager::instance().previewBoxStyle());
+    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() {
+        m_previewEdit->setStyleSheet(ThemeManager::instance().previewBoxStyle());
+    });
     root->addWidget(m_previewEdit, 1);
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);

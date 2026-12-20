@@ -3,6 +3,7 @@
 #include "EolStyle.h"
 
 #include <QString>
+#include <QByteArray>
 #include <cstdint>
 
 namespace litetext {
@@ -17,9 +18,10 @@ struct FileDiskMeta {
 };
 
 struct FileLimits {
-    // Decimal MB per product spec Section 8.1 & 8.3
-    int64_t maxFileBytes = 100'000'000;
+    static constexpr int64_t regularBytes = 100'000'000;
+    int64_t maxFileBytes = 0; // 调用方可指定硬上限，默认超过常规阈值时切换为分段模式。
     int64_t maxSingleLineBytes = 0; // 默认不限制单行长度；调用方仍可显式设置上限。
+    QString requestedEncoding;
 };
 
 enum class OpenError {
@@ -40,6 +42,9 @@ struct PreflightResult {
     int64_t payloadBytes = 0;     // File size minus UTF-8 BOM if present
     int64_t maxLineBytes = 0;
     int64_t lineCount = 0;
+    bool paged = false;
+    bool prepared = false;
+    QByteArray initialUtf8;
     int64_t firstInvalidOffset = -1;
 };
 

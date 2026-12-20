@@ -65,6 +65,19 @@ struct AiSettings {
     QString inlineShortcut = QStringLiteral("Ctrl+Space");
 
     // Independent authorization for manual inline completion cursor context
+    bool autoInline = false;
+    int inlineDelayMs = 650;
+    double inlineConfidence = 0.0;
+    QString inlineSkip = QStringLiteral("。！？；");
+    QString inlineSuffixes = QStringLiteral("txt,md");
+    QString automaticEndpoint = QString();
+    int automaticBefore = 0;
+    int automaticAfter = 0;
+    bool automaticAllowed() const {
+        return autoInline && enabled && isInlineContextAuthorizationValid() &&
+            normalizeEndpointKey(endpointUrl)==automaticEndpoint &&
+            inlineContextBeforeChars<=automaticBefore && inlineContextAfterChars<=automaticAfter;
+    }
     bool inlineContextAuthorized = false;
     int inlineContextBeforeChars = 400;
     int inlineContextAfterChars = 200;
@@ -142,6 +155,8 @@ struct AiSettings {
     }
 
     void revokeInlineContextAuthorization() {
+        autoInline = false;
+        automaticEndpoint.clear();
         inlineContextAuthorized = false;
         inlineAuthorizedEndpoint.clear();
         inlineAuthorizedBeforeChars = 0;
@@ -150,6 +165,8 @@ struct AiSettings {
 };
 
 struct AiRequestSnapshot {
+    double temperature = -1;
+    double confidenceThreshold = 0;
     uint64_t snapshotId = 0;
     AiRequestKind kind = AiRequestKind::Chat;
 

@@ -88,6 +88,10 @@ void AiController::setSettings(const AiSettings& settings, bool persist) {
         next.setApiKeyForEndpoint(next.endpointUrl, next.apiKey);
     }
 
+    if (endpointChanged || !next.isInlineContextAuthorizationValid() ||
+        next.inlineContextBeforeChars>next.automaticBefore || next.inlineContextAfterChars>next.automaticAfter)
+        next.autoInline=false;
+    cancelInlineCompletion();
     m_settings = std::move(next);
     if (!m_settings.enabled || endpointChanged) {
         cancelAllRequests();
@@ -184,7 +188,7 @@ bool AiController::invokeSelectionTemplate(const AiTemplate& tpl,
     return true;
 }
 
-bool AiController::triggerManualInlineCompletion(bool interactive) {
+bool AiController::triggerManualInlineCompletion(bool interactive, bool retry) {
     if (!m_settings.enabled) {
         if (interactive) {
             emit transientMessage(QStringLiteral("AI 功能已关闭，请先在 AI 设置中启用。"), 3000);
@@ -221,7 +225,9 @@ bool AiController::triggerManualInlineCompletion(bool interactive) {
     cancelInlineCompletion();
 
     const SelectionRange sel = doc->selection();
-    const AiRequestSnapshot snap = AiRequestBuilder::buildInlineCompletionSnapshot(m_settings, *doc);
+    auto snap = AiRequestBuilder::buildInlineCompletionSnapshot(m_settings, *doc);
+    snap.confidenceThreshold=m_settings.inlineConfidence;
+    if (retry) snap.temperature=1.1;
 
     m_inlineDocId = doc->docId();
     m_inlineDocVersion = doc->contentVersion();
@@ -291,6 +297,7 @@ void AiController::onActiveTabChanged() {
 
 void AiController::onInlineFinished(uint64_t reqId, const QString& fullText) {
     if (!m_inlineSession || m_inlineSession->requestId() != reqId) return;
+    const bool accepted=m_inlineSession->confidenceAccepted();
     m_inlineSession.clear();
     emit statusTextChanged(formattedStatusText());
 
@@ -303,6 +310,10 @@ void AiController::onInlineFinished(uint64_t reqId, const QString& fullText) {
         return;
     }
 
+    if (!accepted) {
+        emit transientMessage(QStringLiteral("候选置信度不足，或服务未返回词元概率"),3000);
+        return;
+    }
     const QString cleaned = fullText.trimmed();
     if (!cleaned.isEmpty()) {
         active->setGhostSuggestion(cleaned, m_inlineDocVersion, m_inlineCaretByte);

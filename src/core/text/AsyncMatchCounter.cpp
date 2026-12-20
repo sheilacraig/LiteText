@@ -14,7 +14,7 @@ bool appendReplacement(const MatchCountRequest& req, MatchCountResult& out, int6
     constexpr int64_t maxGap = 256;
     constexpr int64_t blockSize = 128 * 1024;
     out.growth += req.replacement->size() - (end - start);
-    if (out.growth > FileLimits{}.maxFileBytes) {
+    if (out.growth > FileLimits::regularBytes) {
         out.error = QCoreApplication::translate("AsyncMatchCounter", "单次替换增加的内容超过 100 MB，请缩小替换范围。");
         out.blocks.clear();
         return false;

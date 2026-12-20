@@ -1161,6 +1161,8 @@ private slots:
         bar->setMatchCase(true);
         bar->setQueryText(QStringLiteral("KWD"));
 
+        QCOMPARE(bar->cachedMatchCount(), -1LL);
+        bar->countMatchesAction();
         QTRY_VERIFY_WITH_TIMEOUT(!bar->isCountingInBackground() && bar->cachedMatchCount() == 60000, 3000);
 
         const uint64_t scansBefore = bar->matchScanDispatchCount();
@@ -1582,17 +1584,24 @@ private slots:
         QCOMPARE(ed->document()->allBytes(), QByteArray("xxxxa b Z"));
         ed->document()->undo();
         bar->setSelectionOnly(false);
+        bar->countMatchesAction();
         QTRY_COMPARE_WITH_TIMEOUT(bar->cachedMatchCount(), 2LL, 2000);
         ed->setByteSelection(0, 0);
         ed->insertUtf8AtCaret("a ");
+        QCOMPARE(bar->cachedMatchCount(), -1LL);
+        bar->countMatchesAction();
         QTRY_COMPARE_WITH_TIMEOUT(bar->cachedMatchCount(), 3LL, 2000);
         const auto scans = bar->matchScanDispatchCount();
         bar->setReplaceText("Y");
         QCOMPARE(bar->matchScanDispatchCount(), scans);
         ed->setInitialContent(QByteArray("a\n").repeated(200000), true);
+        QCOMPARE(bar->cachedMatchCount(), -1LL);
+        bar->countMatchesAction();
         QTRY_COMPARE_WITH_TIMEOUT(bar->cachedMatchCount(), 200000LL, 3000);
         ed->setByteSelection(0, 0);
         ed->insertUtf8AtCaret("a ");
+        QCOMPARE(bar->cachedMatchCount(), -1LL);
+        bar->countMatchesAction();
         QTRY_COMPARE_WITH_TIMEOUT(bar->cachedMatchCount(), 200001LL, 3000);
     }
 

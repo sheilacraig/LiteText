@@ -42,7 +42,7 @@ public:
                                  const AiRequestSnapshot* prebuiltSnapshot = nullptr);
     bool invokeTemplateById(const QString& tplId, bool interactive = true);
 
-    bool triggerManualInlineCompletion(bool interactive = true);
+    bool triggerManualInlineCompletion(bool interactive = true, bool retry = false);
     void cancelInlineCompletion();
     void cancelAllRequests();
 
