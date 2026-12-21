@@ -28,6 +28,10 @@ include(cmake/lexilla.cmake)
 # Layer 1: litetext_core (Pure core: Qt6::Core + Win32 only — ZERO Gui/Network)
 # ============================================================================
 add_library(litetext_core STATIC
+    src/core/data/Table.cpp
+    src/core/data/TableExport.cpp
+    src/core/data/Query.cpp
+    src/core/data/Structured.cpp
     src/core/async/SerialTaskQueue.h
     src/core/async/SerialTaskQueue.cpp
     include/litetext/PluginApi.h
@@ -147,6 +151,10 @@ endif()
 # Layer 4: litetext_ui (Theme, Icons, Scintilla View/Doc, Modular Widgets & Dialogs)
 # ============================================================================
 add_library(litetext_ui STATIC
+    src/ui/data/TableWindow.cpp
+    src/ui/data/DataTools.cpp
+    src/ui/data/SearchPanel.cpp
+    src/ui/data/Assistant.cpp
     src/ui/theme/ThemePalette.h
     src/ui/theme/ThemeManager.h
     src/ui/theme/ThemeManager.cpp
@@ -250,6 +258,7 @@ add_executable(LiteText_tests
     tests/LanguageTests.h
     tests/LongLineTests.h
     tests/PhaseTwoTests.h
+    tests/PhaseThreeTests.h
     tests/FindBarTests.h
     tests/ThemeTests.h
     tests/TestMain.cpp
@@ -268,6 +277,9 @@ set_tests_properties(AllTests PROPERTIES
 # ============================================================================
 # Standalone Performance Benchmark Suite (P01-P07)
 # ============================================================================
+add_executable(LiteText_data_bench bench/DataBench.cpp)
+target_link_libraries(LiteText_data_bench PRIVATE litetext_ui)
+
 add_executable(LiteText_bench
     tests/MockAiServer.h
     tests/MockAiServer.cpp

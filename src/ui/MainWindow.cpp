@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "data/DataTools.h"
 #include "app/AiController.h"
 #include "app/DocumentManager.h"
 #include "app/DraftSessionController.h"
@@ -106,6 +107,7 @@ MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent, DraftSession
     m_statusBar->updateAiStatus(m_ai->formattedStatusText());
 
     m_tools = new EditorTools(this, leftLayout, m_tabs);
+    data::install(this);
     applyTheme();
     connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, &MainWindow::applyTheme);
     connect(&ThemeManager::instance(), &ThemeManager::themePreferenceChanged, this, [this](const QString& themeId) {

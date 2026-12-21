@@ -165,6 +165,9 @@ struct AiSettings {
 };
 
 struct AiRequestSnapshot {
+    bool webSearch = false;
+    QString attachmentName;
+    QByteArray attachmentUtf8;
     double temperature = -1;
     double confidenceThreshold = 0;
     uint64_t snapshotId = 0;

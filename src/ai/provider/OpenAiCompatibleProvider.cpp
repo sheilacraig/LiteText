@@ -56,6 +56,7 @@ QByteArray OpenAiCompatibleProvider::serializeRequestBody(const AiRequestSnapsho
     QJsonObject root;
     root.insert(QStringLiteral("model"), snapshot.model);
     root.insert(QStringLiteral("stream"), stream);
+    if (snapshot.webSearch) root.insert("web_search_options", QJsonObject{});
     if (snapshot.temperature>=0) root.insert("temperature",snapshot.temperature);
     if (snapshot.confidenceThreshold>0) root.insert("logprobs",true);
 
@@ -63,7 +64,14 @@ QByteArray OpenAiCompatibleProvider::serializeRequestBody(const AiRequestSnapsho
     for (const auto& m : snapshot.messages) {
         QJsonObject mo;
         mo.insert(QStringLiteral("role"), m.role);
-        mo.insert(QStringLiteral("content"), m.content);
+        if (!snapshot.attachmentName.isEmpty() && &m == &snapshot.messages.constLast() && m.role == "user") {
+            const auto data = QString::fromLatin1("data:text/plain;base64," + snapshot.attachmentUtf8.toBase64());
+            QJsonObject file{{"filename", snapshot.attachmentName}, {"file_data", data}};
+            mo.insert("content", QJsonArray{QJsonObject{{"type", "text"}, {"text", m.content}},
+                                            QJsonObject{{"type", "file"}, {"file", file}}});
+        } else {
+            mo.insert(QStringLiteral("content"), m.content);
+        }
         msgArr.append(mo);
     }
     root.insert(QStringLiteral("messages"), msgArr);

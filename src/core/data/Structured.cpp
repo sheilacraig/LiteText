@@ -1,0 +1,144 @@
+#include "Query.h"
+#include <QJsonDocument>
+#include <QJsonArray>
+#include <QXmlStreamReader>
+
+namespace litetext::data {
+static QString json(const QString& input, QString& error) {
+    auto bytes = input.toUtf8();
+    QJsonParseError parse;
+    auto check = QJsonDocument::fromJson("[" + bytes + "]", &parse);
+    if (parse.error != QJsonParseError::NoError || check.array().size() != 1) {
+        error = QString("JSON 字节 %1 · %2")
+                    .arg(std::max(0, parse.offset - 1))
+                    .arg(parse.error == QJsonParseError::NoError ? "需要一个根值" : parse.errorString());
+        return {};
+    }
+    // 仅排版，不对数字、转义形式、重复键或键顺序做反序列化再输出。
+    QString out;
+    int depth = 0;
+    bool quoted = false, escape = false;
+    auto newline = [&] {
+        out += '\n';
+        out += QString(2 * depth, ' ');
+    };
+    QChar last;
+    for (auto c : input) {
+        if (quoted) {
+            out += c;
+            if (escape)
+                escape = false;
+            else if (c == '\\')
+                escape = true;
+            else if (c == '"')
+                quoted = false;
+            continue;
+        }
+        if (c.isSpace())
+            continue;
+        bool close = c == '}' || c == ']', open = last == '{' || last == '[';
+        if (close)
+            --depth;
+        if ((open && !close) || (!open && close) || last == ',')
+            newline();
+        if (c == '{' || c == '[')
+            ++depth;
+        if (c == '"')
+            quoted = true;
+        out += c;
+        if (c == ':')
+            out += ' ';
+        last = c;
+    }
+    return out;
+}
+QString formatText(const QString& input, bool xml, QString& error) {
+    error.clear();
+    if (!xml)
+        return json(input, error);
+    QXmlStreamReader reader(input);
+    // 混合内容和显式保留空白的文档只校验，不改变文本节点。
+    bool mixed = false;
+    QVector<int> kinds;
+    while (!reader.atEnd()) {
+        reader.readNext();
+        if (reader.isDTD()) {
+            error = "不处理含 DTD 的 XML";
+            return {};
+        }
+        if (reader.isStartElement()) {
+            if (reader.attributes().value("xml:space") == "preserve")
+                mixed = true;
+            if (!kinds.isEmpty())
+                kinds.last() |= 2;
+            kinds.append(0);
+        } else if (reader.isCharacters() && !reader.isWhitespace() && !kinds.isEmpty())
+            kinds.last() |= 1;
+        else if (reader.isEndElement() && !kinds.isEmpty() && kinds.takeLast() == 3)
+            mixed = true;
+        if (reader.isCDATA())
+            mixed = true;
+    }
+    if (reader.hasError()) {
+        error = QString("XML 第 %1 行，第 %2 列 · %3")
+                    .arg(reader.lineNumber())
+                    .arg(reader.columnNumber())
+                    .arg(reader.errorString());
+        return {};
+    }
+    if (mixed)
+        return input;
+    QString out;
+    int depth = 0;
+    bool previousEnd = false;
+    for (qsizetype i = 0; i < input.size();) {
+        if (input[i] != '<') {
+            auto next = input.indexOf('<', i);
+            if (next < 0)
+                next = input.size();
+            auto part = input.mid(i, next - i);
+            if (!part.trimmed().isEmpty()) {
+                if (next < input.size() && input.mid(next, 2) != "</")
+                    return input;
+                out += part;
+            } else if (out.endsWith('>') && input.mid(next, 2) == "</" && !out.endsWith("/>"))
+                out += part;
+            i = next;
+            continue;
+        }
+        qsizetype end = i + 1;
+        QChar quote;
+        if (input.mid(i, 4) == "<!--")
+            end = input.indexOf("-->", i + 4) + 2;
+        else if (input.mid(i, 2) == "<?")
+            end = input.indexOf("?>", i + 2) + 1;
+        else
+            for (; end < input.size(); ++end) {
+                auto c = input[end];
+                if (!quote.isNull()) {
+                    if (c == quote)
+                        quote = {};
+                } else if (c == '"' || c == '\'')
+                    quote = c;
+                else if (c == '>')
+                    break;
+            }
+        if (end < i || end >= input.size())
+            return input;
+        auto tag = input.mid(i, end - i + 1);
+        const bool closing = tag.startsWith("</");
+        if (closing)
+            --depth;
+        if (!out.isEmpty() && (!closing || (out.endsWith('>') && previousEnd))) {
+            out += '\n';
+            out += QString(depth * 2, ' ');
+        }
+        out += tag;
+        previousEnd = closing || tag.endsWith("/>") || tag.startsWith("<!") || tag.startsWith("<?");
+        if (!closing && !tag.startsWith("<?") && !tag.startsWith("<!") && !tag.endsWith("/>"))
+            ++depth;
+        i = end + 1;
+    }
+    return out;
+}
+} // namespace litetext::data

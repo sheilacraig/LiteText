@@ -1,0 +1,52 @@
+#pragma once
+#include "core/document/FileMetadata.h"
+#include <QRegularExpression>
+#include <QSet>
+#include <atomic>
+#include <functional>
+namespace litetext::data {
+enum class Mode { Regex, Rules, Filter, Fuzzy, Frequency, Convert, Extract };
+struct Query {
+    Mode mode = Mode::Regex;
+    QString pattern, replacement, encoding;
+    bool sensitive = true, exclude = false, any = false;
+    int distance = 1;
+};
+struct Hit {
+    qsizetype pos = 0, len = 0, line = 1;
+    QString before, after;
+};
+struct Edit {
+    qint64 start, end;
+    QByteArray bytes;
+};
+struct RegexPreview {
+    QVector<Edit> edits;
+    std::function<void(Hit)> first;
+};
+struct Result {
+    QString error, output;
+    QVector<Hit> hits;
+    qint64 count = 0;
+    bool changed = false;
+};
+struct Source {
+    QString text, error;
+    EncodingInfo encoding;
+    FileDiskMeta disk;
+};
+Source loadText(const QString& path, const std::atomic<bool>& stop);
+Result analyze(const QString& text, const Query& query, const std::atomic<bool>& stop, int limit = 5000,
+               const QSet<int>& skipped = {}, RegexPreview* preview = nullptr);
+QString formatText(const QString& text, bool xml, QString& error);
+struct FilePreview {
+    QString path, error, encoding;
+    FileDiskMeta disk;
+    QVector<Hit> hits;
+    qint64 count = 0;
+    bool changed = false;
+};
+void scanDirectory(const QString& dir, const QStringList& masks, const QStringList& exclude, const Query& query,
+                   const std::atomic<bool>& stop, const std::function<void(FilePreview)>& publish);
+QString applyFile(const FilePreview& file, const Query& query, const QSet<int>& skipped, const std::atomic<bool>& stop);
+} // namespace litetext::data

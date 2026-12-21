@@ -5,6 +5,7 @@
 #include "LanguageTests.h"
 #include "LongLineTests.h"
 #include "PhaseTwoTests.h"
+#include "PhaseThreeTests.h"
 #include "FindBarTests.h"
 #include "ThemeTests.h"
 
@@ -63,6 +64,10 @@ int main(int argc, char* argv[]) {
     if (onlySuite.isEmpty() || onlySuite == QStringLiteral("phase2")) {
         litetext::PhaseTwoTests phaseTwoSuite;
         status |= QTest::qExec(&phaseTwoSuite, qtArgs);
+    }
+    if (onlySuite.isEmpty() || onlySuite == QStringLiteral("phase3")) {
+        litetext::data::PhaseThreeTests phaseThreeSuite;
+        status |= QTest::qExec(&phaseThreeSuite, qtArgs);
     }
     return status;
 }
