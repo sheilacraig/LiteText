@@ -85,20 +85,32 @@ if ($Toolchain -eq "MinGW" -and (-not $CompilerDir -or -not (Test-Path -LiteralP
     throw "找不到 MinGW 编译器，请通过 -CompilerDir 指定 bin 目录。"
 }
 
+# 同一构建目录不能并发构建：ninja 的 .ninja_deps/.ninja_log 与产物会被互相破坏，
+# 一处清理还会删掉另一处正在链接用的临时文件。
+$LockPath = Join-Path $BuildRoot ".build.lock"
+if (Test-Path -LiteralPath $LockPath) {
+    $LockText = (Get-Content -LiteralPath $LockPath -TotalCount 1 -ErrorAction SilentlyContinue)
+    $LockOwner = 0
+    if ($LockText -and $LockText.Trim() -match '^\d+$') { $LockOwner = [int]$LockText.Trim() }
+    # 进程已退出或 PID 被其它程序复用时视为过期锁，直接接管。
+    $OwnerProcess = if ($LockOwner -gt 0) { Get-Process -Id $LockOwner -ErrorAction SilentlyContinue } else { $null }
+    if ($OwnerProcess -and $OwnerProcess.Name -match '^(pwsh|powershell|cmd)$') {
+        throw "构建目录正被占用：另一个构建仍在运行（PID $LockOwner）。请等待其结束，或先结束该进程再重试。"
+    }
+}
+Set-Content -LiteralPath $LockPath -Value "$PID" -Encoding ascii
+
 # 删除前已校验最终绝对路径；只清理本次明确选中的构建子目录。
 if ($Clean -and (Test-Path -LiteralPath $BuildDir)) { Remove-Item -LiteralPath $BuildDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
-# windeployqt 会把子进程输出重定向到临时文件；部分机器的系统临时目录会让子进程日志写入失败，
-# 统一改用构建目录内的临时目录，避免依赖系统 Temp 的状态。
-$BuildTempDir = Join-Path $BuildDir "_tmp"
-New-Item -ItemType Directory -Force -Path $BuildTempDir | Out-Null
+# windeployqt 需要为子进程输出创建临时文件，Qt 测试的 QTemporaryDir 也依赖临时目录；
+# 部分机器的系统临时目录会让这两步失败。只在这两步改用构建目录内的独立子目录——
+# 编译与链接必须保持系统临时目录：link.exe 也把 TMP 当工作目录，挪走会引入 LNK1104。
+$TempRoot = Join-Path $BuildDir "_tmp"
+$BuildTempDir = Join-Path $TempRoot "$PID"
 $PreviousPath = $env:PATH
 $PreviousPlatform = $env:QT_QPA_PLATFORM
-$PreviousTemp = $env:TEMP
-$PreviousTmp = $env:TMP
 try {
-    $env:TEMP = $BuildTempDir
-    $env:TMP = $BuildTempDir
     $env:PATH = "$(Join-Path $QtDir 'bin');$CompilerDir;$PreviousPath"
     if ($Toolchain -eq "MSVC") {
         $BatPath = Join-Path $BuildDir "_run_build.cmd"
@@ -127,7 +139,18 @@ exit /b %errorlevel%
         $Windeployqt = Join-Path $QtDir "bin/windeployqt.exe"
         if (-not (Test-Path -LiteralPath $Windeployqt)) { throw "找不到 Qt 部署工具：$Windeployqt" }
         $DeployConfig = if ($Config -eq "Debug") { "--debug" } else { "--release" }
-        & $Windeployqt --no-translations --no-system-d3d-compiler --no-opengl-sw $DeployConfig (Join-Path $BuildDir "LiteText.exe")
+        # 本进程独立的临时目录：并发构建或清理都不会影响这里的部署过程。
+        New-Item -ItemType Directory -Force -Path $BuildTempDir | Out-Null
+        $SavedTemp = $env:TEMP
+        $SavedTmp = $env:TMP
+        $env:TEMP = $BuildTempDir
+        $env:TMP = $BuildTempDir
+        try {
+            & $Windeployqt --no-translations --no-system-d3d-compiler --no-opengl-sw $DeployConfig (Join-Path $BuildDir "LiteText.exe")
+        } finally {
+            $env:TEMP = $SavedTemp
+            $env:TMP = $SavedTmp
+        }
         if ($LASTEXITCODE -ne 0) { throw "Qt 部署失败，退出码：$LASTEXITCODE" }
         $TestDll = if ($Config -eq "Debug") { "Qt6Testd.dll" } else { "Qt6Test.dll" }
         Copy-Item -LiteralPath (Join-Path $QtDir "bin/$TestDll") -Destination $BuildDir -Force
@@ -137,7 +160,17 @@ exit /b %errorlevel%
     }
     if ($RunTests) {
         if (-not $env:QT_QPA_PLATFORM) { $env:QT_QPA_PLATFORM = "offscreen" }
-        & $CMake -E env "QT_QPA_PLATFORM=$env:QT_QPA_PLATFORM" (Join-Path (Split-Path $CMake) "ctest.exe") --test-dir $BuildDir --output-on-failure
+        New-Item -ItemType Directory -Force -Path $BuildTempDir | Out-Null
+        $SavedTemp = $env:TEMP
+        $SavedTmp = $env:TMP
+        $env:TEMP = $BuildTempDir
+        $env:TMP = $BuildTempDir
+        try {
+            & $CMake -E env "QT_QPA_PLATFORM=$env:QT_QPA_PLATFORM" (Join-Path (Split-Path $CMake) "ctest.exe") --test-dir $BuildDir --output-on-failure
+        } finally {
+            $env:TEMP = $SavedTemp
+            $env:TMP = $SavedTmp
+        }
         if ($LASTEXITCODE -ne 0) { throw "回归测试失败，退出码：$LASTEXITCODE" }
     }
     if ($RunBench) {
@@ -147,12 +180,11 @@ exit /b %errorlevel%
 } finally {
     $env:PATH = $PreviousPath
     $env:QT_QPA_PLATFORM = $PreviousPlatform
-    $env:TEMP = $PreviousTemp
-    $env:TMP = $PreviousTmp
-    # 临时目录只服务于本次构建；为空时移除，避免交付目录里残留空文件夹。
-    if (Test-Path -LiteralPath $BuildTempDir) {
-        if (-not (Get-ChildItem -LiteralPath $BuildTempDir -Force -ErrorAction SilentlyContinue)) {
-            Remove-Item -LiteralPath $BuildTempDir -Force -ErrorAction SilentlyContinue
-        }
+    # 只清理本进程自己的临时目录与锁，不碰其它并发构建的状态。
+    Remove-Item -LiteralPath $BuildTempDir -Recurse -Force -ErrorAction SilentlyContinue
+    if ((Test-Path -LiteralPath $TempRoot) -and -not (Get-ChildItem -LiteralPath $TempRoot -Force -ErrorAction SilentlyContinue)) {
+        Remove-Item -LiteralPath $TempRoot -Force -ErrorAction SilentlyContinue
     }
+    $LockText = (Get-Content -LiteralPath $LockPath -TotalCount 1 -ErrorAction SilentlyContinue)
+    if ($LockText -and $LockText.Trim() -eq "$PID") { Remove-Item -LiteralPath $LockPath -Force -ErrorAction SilentlyContinue }
 }
