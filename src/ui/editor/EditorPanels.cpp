@@ -79,6 +79,7 @@ void EditorTools::split(Qt::Orientation orientation,int tab) {
         v->send(SCI_STYLEGETFONT,style,reinterpret_cast<sptr_t>(font));
         m_second->send(SCI_STYLESETFONT,style,reinterpret_cast<sptr_t>(font));
     }
+    v->configureMarks(*m_second);
     m_second->send(SCI_SETCARETFORE,v->send(SCI_GETCARETFORE));
     m_second->send(SCI_SETMARGINWIDTHN,0,v->send(SCI_GETMARGINWIDTHN,0));
     m_split->setSizes({500,500});

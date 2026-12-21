@@ -1,0 +1,44 @@
+#pragma once
+
+#include <QMap>
+#include <QString>
+#include <QVector>
+
+namespace litetext {
+
+// 坐标以解码后的全文 UTF-8 字节为单位，左闭右开。颜色采用 Scintilla 的 BGR 整数。
+class TextMarks {
+public:
+    enum Attribute { Foreground, Background, Bold=2, Italic=4, Underline=8, Strike=16, Clear=32 };
+    struct Style {
+        int fore=-1, back=-1, flags=0;
+        bool operator==(const Style&) const = default;
+    };
+    struct Span {
+        qint64 start, end;
+        Style style;
+        bool operator==(const Span&) const = default;
+    };
+    using Spans=QVector<Span>;
+    using Range=QPair<qint64,qint64>;
+
+    const Spans& spans() const { return m_spans; }
+    bool covers(const QVector<Range>& ranges, Attribute flag) const;
+    bool apply(QVector<Range> ranges, Attribute attribute, int color, int step);
+    void splice(qint64 start, qint64 length, bool insertion, int step, bool undo, bool redo);
+    bool hasHistory() const { return !m_deleted.isEmpty() || !m_undo.isEmpty() || !m_redo.isEmpty(); }
+    bool canStep(int step, bool redo) const;
+    void move(int step, bool redo);
+    void resetHistory();
+    void reset(Spans spans={});
+    static QString storagePath(const QString& key);
+    static bool write(const QString& key, const QString& revision, const Spans& spans);
+    static bool read(const QString& key, const QString& revision, qint64 length, Spans& spans);
+private:
+    struct Change { int step; Spans before, after; };
+    Spans m_spans;
+    QVector<Change> m_undo,m_redo;
+    QMap<int,Spans> m_deleted;
+};
+
+} // namespace litetext

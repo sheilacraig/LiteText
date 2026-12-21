@@ -263,6 +263,38 @@ std::shared_ptr<LineLayout> LineLayoutCache::Retrieve(Sci::Line lineNumber, Sci:
 
 ]=])
     elseif(name STREQUAL "EditView.cxx")
+        # 只在排版副本上叠加字形，词法器的原始样式字节始终不变。
+        # 与 TextAnnotations.cpp 的指示器 13、字形样式区 160..243 对应。
+        _litetext_scintilla_replace(content
+            "model.pdoc->GetStyleRange(ll->styles.get(), posLineStart, lineLength);"
+            [=[
+model.pdoc->GetStyleRange(ll->styles.get(), posLineStart, lineLength);
+		for (const auto *mark : model.pdoc->decorations->View()) {
+			if (mark->Indicator() != 13) continue;
+			for (auto at = posLineStart; at < posLineEnd;) {
+				const auto end = std::min(posLineEnd, mark->EndRun(at));
+				if (end <= at) break;
+				const int flags = mark->ValueAt(at);
+				if (flags > 0 && flags <= 7) {
+					const int base = 160 + (flags - 1) * 12;
+					for (auto i = at - posLineStart; i < end - posLineStart;) {
+						const auto original = ll->styles[i];
+						int variant = base;
+						for (int k = 0; k < 12; ++k) {
+							if (vstyle.styles[base+k].fore == vstyle.styles[original].fore) {
+								variant = base+k;
+								break;
+							}
+						}
+						do {
+							ll->styles[i++] = static_cast<unsigned char>(variant);
+						} while (i < end - posLineStart && ll->styles[i] == original);
+					}
+				}
+				at = end;
+			}
+			break;
+		}]=])
         _litetext_scintilla_replace(content
             "\t\tll->ClearPositions();"
             [=[

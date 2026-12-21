@@ -162,6 +162,7 @@ void ScintillaEditorView::applyVisualStyling() {
     send(SCI_SETSELBACK, 1, toSciColor(m_palette.editorSelectionBg));
     send(SCI_SETCARETFORE, toSciColor(m_palette.editorCaretFg));
     SyntaxHighlighter::applyColors(*this, m_doc->effectiveLanguage(), m_palette);
+    configureMarks(*this);
     for (const auto indicator : {kSearchMatchIndicator, kCurrentSearchMatchIndicator}) {
         send(SCI_INDICSETSTYLE, indicator, INDIC_ROUNDBOX);
         send(SCI_INDICSETUNDER, indicator, 1);

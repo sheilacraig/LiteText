@@ -194,6 +194,9 @@ void CommandRegistry::execEditorContextMenu(const QPoint& globalPos,
     menu.addAction(action(CommandId::EditCopy));
     menu.addAction(action(CommandId::EditPaste));
     menu.addAction(action(CommandId::EditSelectAll));
+    if (parentWidget) {
+        if (auto* styles=parentWidget->findChild<QMenu*>("textStylesMenu")) menu.addMenu(styles);
+    }
     menu.addSeparator();
 
     const bool hasSel = !view->document()->selection().isEmpty();

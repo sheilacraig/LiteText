@@ -68,6 +68,7 @@ void SaveController::advanceSnapshot() {
         m_timer.start(0);
         return;
     }
+    doc->captureSaveMetadata();
     auto snapshot = std::exchange(m_snapshot, {});
     m_document = {};
     m_writing = true;

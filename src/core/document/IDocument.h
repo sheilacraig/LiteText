@@ -45,6 +45,7 @@ public:
     virtual bool isReadOnly() const = 0;
     virtual bool isApplyingReplacement() const { return false; }
     virtual void lockPagedSave(bool) {}
+    virtual void captureSaveMetadata() {}
     virtual bool isPaged() const { return false; }
     virtual int64_t lineOffset() const { return 0; }
     virtual std::shared_ptr<const PagedFile> pagedSnapshot() const { return {}; }

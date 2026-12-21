@@ -28,6 +28,8 @@ public:
 
     std::shared_ptr<ScintillaDocument> scintillaDocument() const { return m_doc; }
 
+    void configureMarks(ScintillaEditBase& view) const;
+
     // IEditorView
     IDocument* document() const override { return m_doc.get(); }
     ISearchableDocument* searchableDocument() const override { return m_doc.get(); }

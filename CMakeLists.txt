@@ -52,6 +52,7 @@ add_library(litetext_core STATIC
     src/core/io/FileIO.cpp
     src/core/storage/AppPaths.h
     src/core/storage/AppPaths.cpp
+    src/core/storage/TextMarks.cpp
     src/core/storage/JsonConfigStore.h
     src/core/storage/JsonConfigStore.cpp
     src/core/storage/AppSettings.h
@@ -173,6 +174,7 @@ add_library(litetext_ui STATIC
     src/ui/editor/TextTools.cpp
     src/ui/editor/ScintillaDocument.h
     src/ui/editor/ScintillaDocument.cpp
+    src/ui/editor/TextAnnotations.cpp
     src/ui/editor/SyntaxHighlighter.h
     src/ui/editor/SyntaxHighlighter.cpp
     src/ui/editor/FileOpenQueue.h

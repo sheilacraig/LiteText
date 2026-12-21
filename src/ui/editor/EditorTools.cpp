@@ -40,6 +40,11 @@ ScintillaEditorView* EditorTools::current() const { return m_window->currentScin
 void EditorTools::message(const QString& text) { m_window->statusBar()->showMessage(text, 5000); }
 
 void EditorTools::bind(ScintillaEditorView* v) {
+    // 限定样式快捷键只在文本编辑区生效，避免占用查找框、表格和 AI 输入框。
+    if (auto* styles=m_window->findChild<QMenu*>("textStylesMenu")) {
+        for (auto* action:styles->actions())
+            if (!action->shortcut().isEmpty()) v->addAction(action);
+    }
     auto* d = v->scintillaDocument().get();
     connect(d, &ScintillaDocument::pageStatus, this, [this, v](const QString& msg) {
         if (v == current()) message(msg);
@@ -100,6 +105,7 @@ void EditorTools::goLine() {
 
 void EditorTools::installEditing(QMenu* edit, QMenu* search, QMenu* view) {
     edit->addSeparator();
+    installMarks(edit);
     auto* cursors = edit->addMenu(tr("多光标与列编辑"));
     auto send = [this](int code, int arg=0) {
         return [this,code,arg] { if (auto* v = current()) v->send(code,arg); };

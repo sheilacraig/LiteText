@@ -33,6 +33,7 @@ public:
 private:
     ScintillaEditorView* current() const;
     void message(const QString& text);
+    void installMarks(QMenu* edit);
     void installEditing(QMenu* edit, QMenu* search, QMenu* view);
     void installText(QMenu* file, QMenu* menu);
     void installPanels(QMenu* edit, QMenu* view);

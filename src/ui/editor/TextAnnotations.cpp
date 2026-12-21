@@ -1,0 +1,271 @@
+#include "ScintillaEditorView.h"
+#include "EditorTools.h"
+#include "ui/MainWindow.h"
+#include "core/io/FileIO.h"
+
+#include <QColorDialog>
+#include <QCryptographicHash>
+#include <QFile>
+#include <QMenu>
+#include <QPixmap>
+#include <algorithm>
+
+namespace litetext {
+namespace {
+// 标注与查找、多词着色使用不同的指示器。字形指示器只参与排版。
+constexpr int foreground=10,background=11,strike=12,fontMask=13;
+constexpr int firstVariant=160,variantStride=12;
+
+int bgr(const QColor& color) {
+    return color.red() | (color.green()<<8) | (color.blue()<<16);
+}
+
+QString keyFor(const ScintillaDocument& doc) {
+    if (!doc.filePath().isEmpty()) return "file:"+FileIO::canonicalPathKey(doc.filePath());
+    return doc.draftId().isEmpty()?QString{}:"draft:"+doc.draftId();
+}
+
+QString revisionFor(const ScintillaDocument& doc) {
+    if (doc.filePath().isEmpty()) {
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        doc.streamAllBytes([&](const char* data,int length) {
+            hash.addData(QByteArrayView(data,length));
+            return true;
+        });
+        return QString::fromLatin1(hash.result().toHex());
+    }
+    const auto& disk=doc.diskMeta();
+    return QStringLiteral("%1/%2/%3/%4").arg(disk.fileSize).arg(disk.mtimeMsUtc)
+        .arg(disk.mtime100ns).arg(doc.encoding().name);
+}
+}
+
+void ScintillaDocument::loadMarks() {
+    m_markTimer.stop();
+    m_markDirty=false;
+    m_savingMarks.clear();
+    TextMarks::Spans spans;
+    const auto key=keyFor(*this);
+    if (!key.isEmpty() && QFile::exists(TextMarks::storagePath(key)) &&
+        !TextMarks::read(key,revisionFor(*this),totalBytes(),spans))
+        emit pageStatus(tr("文件已变化或标注数据无效，未应用旧标注。"));
+    m_marks.reset(std::move(spans));
+    renderMarks();
+}
+
+void ScintillaDocument::writeMarks(const TextMarks::Spans& spans) {
+    // 普通文档保存不需要解析标注路径或访问本地数据目录。
+    if (!m_markDirty && spans.isEmpty()) return;
+    const auto key=keyFor(*this);
+    if (key.isEmpty()) return;
+    if (spans.isEmpty() && !QFile::exists(TextMarks::storagePath(key))) {
+        m_markDirty=false;
+        return;
+    }
+    if (!m_filePath.isEmpty() && hasExternalModification()) {
+        emit pageStatus(tr("原文件已变化，未覆盖本地标注。"));
+        return;
+    }
+    if (!TextMarks::write(key,spans.isEmpty()?QString{}:revisionFor(*this),spans)) {
+        emit pageStatus(tr("未能保存本地标注，请检查数据目录的权限和剩余空间。"));
+        return;
+    }
+    m_markDirty=false;
+}
+
+void ScintillaDocument::persistMarks() {
+    if (!m_markDirty || !m_view || m_batchEditing) return;
+    if (m_filePath.isEmpty()? !isDraftSynced() : isModified()) return;
+    writeMarks(m_marks.spans());
+}
+
+void ScintillaDocument::markDraftPersisted(uint64_t version) {
+    m_lastSavedDraftVersion=version;
+    persistMarks();
+}
+
+void ScintillaDocument::captureSaveMetadata() {
+    m_savingMarks=m_marks.spans();
+}
+
+int ScintillaDocument::undoStep() const {
+    return m_view?int(m_view->send(SCI_GETUNDOCURRENT)):0;
+}
+
+void ScintillaDocument::trackSplice(int type,qint64 pos,qint64 length) {
+    if (m_resettingText || !m_view || length<=0) return;
+    if (m_pages && !m_pages->capturedMarks) {
+        m_pages->previousMarks=m_marks.spans();
+        m_pages->capturedMarks=true;
+    }
+    if (m_marks.spans().isEmpty() && !m_markDirty && !m_marks.hasHistory()) return;
+    const bool undo=type & SC_PERFORMED_UNDO;
+    m_marks.splice(pageStart()+pos,length,type & SC_MOD_INSERTTEXT,undoStep()-(undo?0:1),
+                   undo,type & SC_PERFORMED_REDO);
+    m_markDirty=true;
+    if (!m_markTimer.isActive()) m_markTimer.start(0);
+}
+
+QVector<TextMarks::Range> ScintillaDocument::markSelection() const {
+    QVector<TextMarks::Range> ranges;
+    if (!m_view) return ranges;
+    const auto count=m_view->send(SCI_GETSELECTIONS);
+    for (int i=0;i<count;++i) {
+        const auto a=m_view->send(SCI_GETSELECTIONNSTART,i);
+        const auto b=m_view->send(SCI_GETSELECTIONNEND,i);
+        if (b>a) ranges.append({pageStart()+a,pageStart()+b});
+    }
+    return ranges;
+}
+
+bool ScintillaDocument::hasMark(TextMarks::Attribute attribute) const {
+    return m_marks.covers(markSelection(),attribute);
+}
+
+void ScintillaDocument::applyMark(TextMarks::Attribute attribute,int color) {
+    if (!m_view || m_batchEditing || pageMoving()) return;
+    const auto ranges=markSelection();
+    if (ranges.isEmpty()) {
+        emit pageStatus(tr("请先选中要标注的文字。"));
+        return;
+    }
+    if (!m_marks.apply(ranges,attribute,color,undoStep())) return;
+    // 隔断连续输入的撤销合并，标注本身不向正文添加撤销动作，也不改变文本保存点。
+    beginUndoAction();
+    endUndoAction();
+    marksEdited();
+    if (m_markDirty) {
+        if (isModified() && !m_filePath.isEmpty()) emit pageStatus(tr("正文保存后将同步保存本地标注。"));
+        else if (m_filePath.isEmpty() && !isDraftSynced()) emit pageStatus(tr("保存文件或草稿后将保留本地标注。"));
+    }
+}
+
+void ScintillaDocument::marksEdited() {
+    m_markDirty=true;
+    renderMarks();
+    persistMarks();
+    emit stateChanged();
+}
+
+void ScintillaDocument::renderMarks() {
+    if (!m_view || (m_marks.spans().isEmpty() && !m_marksRendered)) return;
+    m_marksRendered=!m_marks.spans().isEmpty();
+    const auto size=byteLength(),base=pageStart();
+    const auto previous=m_view->send(SCI_GETINDICATORCURRENT);
+    const auto value=m_view->send(SCI_GETINDICATORVALUE);
+    for (int id=foreground;id<=fontMask;++id) {
+        m_view->send(SCI_SETINDICATORCURRENT,id);
+        m_view->send(SCI_INDICATORCLEARRANGE,0,size);
+    }
+    bool fonts=false;
+    const auto& spans=m_marks.spans();
+    auto it=std::lower_bound(spans.cbegin(),spans.cend(),base,
+        [](const TextMarks::Span& s,qint64 pos) {return s.end<=pos;});
+    for (;it!=spans.cend() && it->start<base+size;++it) {
+        const auto a=std::max<qint64>(0,it->start-base);
+        const auto b=std::min<qint64>(size,it->end-base);
+        auto fill=[&](int id,int v) {
+            m_view->send(SCI_SETINDICATORCURRENT,id);
+            m_view->send(SCI_SETINDICATORVALUE,v);
+            m_view->send(SCI_INDICATORFILLRANGE,a,b-a);
+        };
+        const auto& style=it->style;
+        if (style.fore>=0) fill(foreground,SC_INDICVALUEBIT|style.fore);
+        if (style.back>=0) fill(background,SC_INDICVALUEBIT|style.back);
+        if (style.flags & TextMarks::Strike) fill(strike,1);
+        const auto flags=(style.flags>>1)&7;
+        if (flags) {
+            fonts=true;
+            fill(fontMask,flags);
+        }
+    }
+    m_view->send(SCI_SETINDICATORCURRENT,previous);
+    m_view->send(SCI_SETINDICATORVALUE,value);
+    // 字形改变会影响字宽和折行，通知视图重新排版，保留词法器原有字节。
+    if (fonts && !m_markFonts) {
+        if (auto* editor=qobject_cast<ScintillaEditorView*>(m_view.data()))
+            editor->configureMarks(*editor);
+    } else if (fonts || m_markFonts) {
+        m_view->send(SCI_STYLESETBOLD,firstVariant,1);
+    }
+    m_markFonts=fonts;
+}
+
+void ScintillaEditorView::configureMarks(ScintillaEditBase& view) const {
+    view.send(SCI_INDICSETSTYLE,foreground,INDIC_TEXTFORE);
+    view.send(SCI_INDICSETFLAGS,foreground,SC_INDICFLAG_VALUEFORE);
+    view.send(SCI_INDICSETSTYLE,background,INDIC_FULLBOX);
+    view.send(SCI_INDICSETFLAGS,background,SC_INDICFLAG_VALUEFORE);
+    view.send(SCI_INDICSETUNDER,background,1);
+    view.send(SCI_INDICSETALPHA,background,170);
+    view.send(SCI_INDICSETOUTLINEALPHA,background,0);
+    view.send(SCI_INDICSETSTYLE,strike,INDIC_STRIKE);
+    view.send(SCI_INDICSETFORE,strike,bgr(m_palette.editorFg));
+    view.send(SCI_INDICSETSTYLE,fontMask,INDIC_HIDDEN);
+    // 未标注的普通视图无需设置全部字形变体。分屏共享文档，预先准备两侧字体。
+    if (&view==this && m_doc->marks().isEmpty()) return;
+    // 为每种字形组合预留语法配色，主题切换时一起更新。
+    const QColor colors[]={m_palette.editorFg,m_palette.syntaxKeyword,m_palette.syntaxString,
+        m_palette.syntaxComment,m_palette.syntaxNumber,m_palette.syntaxType,
+        m_palette.syntaxProperty,m_palette.syntaxOperator};
+    for (int flags=1;flags<=7;++flags) {
+        for (int k=0;k<int(std::size(colors));++k) {
+            const int id=firstVariant+(flags-1)*variantStride+k;
+            view.send(SCI_STYLESETFORE,id,bgr(colors[k]));
+            view.send(SCI_STYLESETBOLD,id,flags&1);
+            view.send(SCI_STYLESETITALIC,id,flags&2);
+            view.send(SCI_STYLESETUNDERLINE,id,flags&4);
+        }
+    }
+}
+
+void EditorTools::installMarks(QMenu* edit) {
+    auto* menu=edit->addMenu(tr("文本样式"));
+    menu->setObjectName("textStylesMenu");
+    auto addColor=[this,menu](TextMarks::Attribute attr,const QString& title) {
+        auto* colors=menu->addMenu(title);
+        const bool fg=attr==TextMarks::Foreground;
+        const QStringList names{tr("红色"),tr("橙色"),tr("黄色"),tr("绿色"),tr("蓝色"),tr("紫色")};
+        const QColor palette[]={QColor("#ed4444"),QColor("#f18423"),QColor("#ffda47"),
+            QColor("#22b573"),QColor("#388bfd"),QColor("#b174ec")};
+        for (int i=0;i<names.size();++i) {
+            QPixmap sample(16,16);
+            sample.fill(palette[i]);
+            colors->addAction(QIcon(sample),names[i],this,[this,attr,color=bgr(palette[i])] {
+                if (auto* v=current()) v->scintillaDocument()->applyMark(attr,color);
+            });
+        }
+        colors->addSeparator();
+        colors->addAction(tr("自定义颜色…"),this,[this,attr,title,fg] {
+            if (!current()) return;
+            const auto doc=current()->scintillaDocument();
+            const auto color=QColorDialog::getColor(fg?Qt::red:Qt::yellow,m_window,title);
+            if (color.isValid() && current() && current()->scintillaDocument()==doc) doc->applyMark(attr,bgr(color));
+        });
+        colors->addAction(fg?tr("恢复默认前景色"):tr("清除背景色"),this,[this,attr] {
+            if (auto* v=current()) v->scintillaDocument()->applyMark(attr);
+        });
+    };
+    addColor(TextMarks::Foreground,tr("前景色"));
+    addColor(TextMarks::Background,tr("背景色"));
+    menu->addSeparator();
+    auto toggle=[this,menu](TextMarks::Attribute attr,const QString& title,const QString& shortcut) {
+        auto* action=menu->addAction(title,QKeySequence(shortcut),this,[this,attr] {
+            if (auto* v=current()) v->scintillaDocument()->applyMark(attr);
+        });
+        action->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+        action->setCheckable(true);
+        connect(menu,&QMenu::aboutToShow,action,[this,attr,action] {
+            action->setChecked(current() && current()->scintillaDocument()->hasMark(attr));
+        });
+    };
+    toggle(TextMarks::Bold,tr("加粗"),"Ctrl+B");
+    toggle(TextMarks::Italic,tr("斜体"),"Ctrl+I");
+    toggle(TextMarks::Underline,tr("下划线"),"Ctrl+U");
+    toggle(TextMarks::Strike,tr("删除线"),{});
+    menu->addSeparator();
+    menu->addAction(tr("清除选区样式"),this,[this] {
+        if (auto* v=current()) v->scintillaDocument()->applyMark(TextMarks::Clear);
+    });
+}
+} // namespace litetext

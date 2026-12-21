@@ -6,6 +6,7 @@
 #include "core/document/IDocument.h"
 #include "core/document/ISearchableDocument.h"
 #include "core/storage/DraftStore.h"
+#include "core/storage/TextMarks.h"
 #include "core/async/SerialTaskQueue.h"
 
 #include <QByteArray>
@@ -35,6 +36,10 @@ public:
     void detachView(ScintillaEditBase* view);
     intptr_t nativeDocPointer() const;
     bool ensureStyleStorage();
+    void applyMark(TextMarks::Attribute attribute,int color=-1);
+    bool hasMark(TextMarks::Attribute attribute) const;
+    const TextMarks::Spans& marks() const { return m_marks.spans(); }
+    void captureSaveMetadata() override;
     static std::shared_ptr<Scintilla::ILoader> createLoader(int64_t reserve);
 
     // IDocument
@@ -127,7 +132,7 @@ public:
     const QString& draftId() const { return m_draftId; }
     void setDraftId(const QString& id) { m_draftId = id; }
     uint64_t lastSavedDraftVersion() const { return m_lastSavedDraftVersion; }
-    void markDraftPersisted(uint64_t version) { m_lastSavedDraftVersion = version; }
+    void markDraftPersisted(uint64_t version);
     bool isDraftSynced() const {
         return isUntitled() && !m_draftId.isEmpty() && m_lastSavedDraftVersion == m_contentVersion;
     }
@@ -164,13 +169,29 @@ private:
         bool searching = false;
         bool startsMidLine = false;
         bool dirty = false, saving = false, readOnly = false;
-        QVector<PagedFile> undo, redo;
+        struct Snapshot { PagedFile file; TextMarks::Spans marks; };
+        QVector<Snapshot> undo, redo;
+        TextMarks::Spans previousMarks;
+        bool capturedMarks=false;
         std::shared_ptr<std::atomic<bool>> stopIndex, stopTask;
         ~Pages() {
             if (stopIndex) *stopIndex = true;
             if (stopTask) *stopTask = true;
         }
     };
+    TextMarks m_marks;
+    TextMarks::Spans m_savingMarks;
+    bool m_markDirty=false, m_markFonts=false, m_marksRendered=false;
+    bool m_resettingText=false;
+    QTimer m_markTimer;
+    QVector<TextMarks::Range> markSelection() const;
+    int undoStep() const;
+    void loadMarks();
+    void renderMarks();
+    void persistMarks();
+    void writeMarks(const TextMarks::Spans& spans);
+    void marksEdited();
+    void trackSplice(int type,qint64 pos,qint64 length);
     std::unique_ptr<Pages> m_pages;
     SerialTaskQueue m_indexTasks, m_pageTasks;
     void buildIndex();

@@ -29,6 +29,13 @@ ScintillaDocument::ScintillaDocument(QObject* parent)
       m_docId(g_nextDocId.fetch_add(1)),
       m_untitledName(QStringLiteral("无标题")) {
     initializeLiteralMatching();
+    m_markTimer.setSingleShot(true);
+    connect(&m_markTimer,&QTimer::timeout,this,[this] {
+        if (!m_batchEditing && m_view) {
+            renderMarks();
+            persistMarks();
+        }
+    });
     m_metricsTimer.setSingleShot(true);
     connect(&m_metricsTimer, &QTimer::timeout, this, &ScintillaDocument::advanceMetricsSnapshot);
     m_languageTimer.setSingleShot(true);
@@ -50,8 +57,12 @@ void ScintillaDocument::attachPrimaryView(ScintillaEditBase* view) {
     if (m_view) {
         resetBackingDocument(0);
         connect(view, &ScintillaEditBase::notify, this, [this](Scintilla::NotificationData* n) {
-            if (n->nmhdr.code != Scintilla::Notification::Modified ||
-                !(int(n->modificationType) & SC_MOD_CONTAINER) || n->token < 1 || n->token > m_formats.size()) return;
+            if (n->nmhdr.code!=Scintilla::Notification::Modified) return;
+            const int type=int(n->modificationType);
+            if ((type & (SC_MOD_INSERTTEXT|SC_MOD_DELETETEXT)) &&
+                (m_pages || !m_marks.spans().isEmpty() || m_markDirty || m_marks.hasHistory()))
+                trackSplice(type,n->position,n->length);
+            if (!(type & SC_MOD_CONTAINER) || n->token < 1 || n->token > m_formats.size()) return;
             const auto& change = m_formats[n->token-1];
             m_encoding = int(n->modificationType) & SC_PERFORMED_UNDO ? change.first : change.second;
             applyEolModeToView(m_encoding.eol);
@@ -63,6 +74,7 @@ void ScintillaDocument::attachPrimaryView(ScintillaEditBase* view) {
 
 void ScintillaDocument::detachView(ScintillaEditBase* view) {
     if (m_view == view) {
+        persistMarks();
         m_view.clear();
     }
 }
@@ -349,22 +361,32 @@ void ScintillaDocument::endUndoAction() {
 }
 
 bool ScintillaDocument::canUndo() const {
-    return (m_pages && !m_pages->undo.isEmpty()) || (m_view && m_view->send(SCI_CANUNDO) != 0);
+    return m_marks.canStep(undoStep(),false) || (m_pages && !m_pages->undo.isEmpty()) || (m_view && m_view->send(SCI_CANUNDO) != 0);
 }
 
 bool ScintillaDocument::canRedo() const {
-    return (m_pages && !m_pages->redo.isEmpty()) || (m_view && m_view->send(SCI_CANREDO) != 0);
+    return m_marks.canStep(undoStep(),true) || (m_pages && !m_pages->redo.isEmpty()) || (m_view && m_view->send(SCI_CANREDO) != 0);
 }
 
 void ScintillaDocument::undo() {
-    if (!m_view || m_replacing || isReadOnly()) return;
+    if (!m_view || m_replacing) return;
+    if (m_marks.canStep(undoStep(),false)) {
+        m_marks.move(undoStep(),false);
+        return marksEdited();
+    }
+    if (isReadOnly()) return;
     emit beforeContentMutated();
     if (m_pages && !m_view->send(SCI_CANUNDO)) return pageUndo(false);
     m_view->send(SCI_UNDO);
 }
 
 void ScintillaDocument::redo() {
-    if (!m_view || m_replacing || isReadOnly()) return;
+    if (!m_view || m_replacing) return;
+    if (m_marks.canStep(undoStep(),true)) {
+        m_marks.move(undoStep(),true);
+        return marksEdited();
+    }
+    if (isReadOnly()) return;
     emit beforeContentMutated();
     if (m_pages && !m_view->send(SCI_CANREDO)) return pageUndo(true);
     m_view->send(SCI_REDO);
@@ -442,6 +464,7 @@ PreflightResult ScintillaDocument::attachLoadedFile(const QString& path, const P
     m_batchEditing = false;
 
     emit languageChanged();
+    loadMarks();
     emit stateChanged();
     emit selectionChanged();
     return pre;
@@ -500,16 +523,21 @@ void ScintillaDocument::acceptSavedSnapshot(const QString& path, const FileDiskM
         m_pages->loaded = allBytes();
         m_pages->loadedLines=lineCount();
         m_pages->dirty = false;
+        m_pages->capturedMarks=false;
+        m_pages->previousMarks.clear();
         m_pages->undo.clear();
         m_pages->redo.clear();
         buildIndex();
     }
     if (savedVersion == m_contentVersion) {
         m_view->send(SCI_SETSAVEPOINT);
+        writeMarks(m_marks.spans());
     } else {
+        writeMarks(m_savingMarks);
         // 旧保存点已不代表磁盘内容，撤销回原保存点也不能伪装成已保存。
         m_view->send(SCI_SETUNDOSAVEPOINT, static_cast<uptr_t>(-1));
     }
+    m_savingMarks.clear();
     emit stateChanged();
 }
 
@@ -558,6 +586,7 @@ void ScintillaDocument::loadDraftContent(const QByteArray& utf8, const DraftEntr
 
     m_batchEditing = false;
     emit languageChanged();
+    loadMarks();
     emit stateChanged();
     emit selectionChanged();
 }
@@ -567,6 +596,7 @@ void ScintillaDocument::setInitialContent(const QByteArray& utf8, bool markClean
     emit beforeContentMutated();
     m_batchEditing = true;
     m_view->send(SCI_SETUNDOCOLLECTION, 0);
+    m_resettingText=true;
     m_view->send(SCI_CLEARALL);
     m_view->send(SCI_EMPTYUNDOBUFFER);
     m_view->send(SCI_SETSAVEPOINT);
@@ -587,6 +617,10 @@ void ScintillaDocument::setInitialContent(const QByteArray& utf8, bool markClean
         }
     }
 
+    m_resettingText=false;
+    if (m_pages) m_marks.resetHistory();
+    else m_marks.reset();
+    renderMarks();
     refreshLongLineMode();
     m_view->send(SCI_GOTOPOS, 0);
     ++m_contentVersion;
@@ -833,6 +867,7 @@ void ScintillaDocument::finishTextChange(bool commit, const SearchScope& scope, 
     }
     refreshLongLineMode();
     m_replacing = m_batchEditing = false;
+    if (m_markDirty) m_markTimer.start(0);
     emit stateChanged();
     emit selectionChanged();
 }

@@ -11,6 +11,11 @@
 #include "ui/ai/AiChatPane.h"
 #include "ai/client/AiService.h"
 #include "MockAiServer.h"
+#include "core/storage/AppPaths.h"
+#include "ui/theme/ThemeManager.h"
+#include <QMenu>
+#include <QScopeGuard>
+#include <QFontDatabase>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QJsonDocument>
@@ -37,6 +42,216 @@ class PhaseTwoTests : public QObject {
         return h.result();
     }
 private slots:
+    void localStyles() {
+        QTemporaryDir dir;
+        const auto previous=AppPaths::portableBaseDir();
+        AppPaths::setPortableBaseDir(dir.path());
+        const auto cleanup=qScopeGuard([&]{ AppPaths::setPortableBaseDir(previous); });
+        const auto path=dir.filePath("中文.cpp");
+        const auto copy=dir.filePath("副本.cpp");
+        const QByteArray source="int value = 123; // 中文😀\r\n";
+        const auto start=source.indexOf("中"),end=source.size()-2;
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write(source),source.size());
+        file.close();
+        const auto meta=FileIO::queryDiskMeta(path);
+        const auto key="file:"+FileIO::canonicalPathKey(path);
+        {
+            MainWindow win(false);
+            win.disableDraftAutoSave();
+            win.show();
+            win.requestOpenFile(path,false);
+            QTRY_VERIFY(!win.isOpeningFile());
+            auto* v=win.currentScintillaView();
+            auto d=v->scintillaDocument();
+            QVERIFY(win.findChild<QMenu*>("textStylesMenu"));
+            const auto version=d->contentVersion();
+            v->setFocus();
+            d->setByteSelection(start,end);
+            QTest::keyClick(v,Qt::Key_B,Qt::ControlModifier);
+            QTRY_VERIFY(d->hasMark(TextMarks::Bold));
+            QTest::keyClick(v,Qt::Key_Z,Qt::ControlModifier);
+            QTRY_VERIFY(d->marks().isEmpty());
+            QTest::keyClick(v,Qt::Key_Y,Qt::ControlModifier);
+            QTRY_VERIFY(d->hasMark(TextMarks::Bold));
+            d->applyMark(TextMarks::Italic);
+            d->applyMark(TextMarks::Underline);
+            d->applyMark(TextMarks::Strike);
+            d->applyMark(TextMarks::Foreground,0x0000ff);
+            d->applyMark(TextMarks::Background,0x00ffff);
+            QCOMPARE(d->marks().size(),1);
+            QCOMPARE(d->marks().first().style.flags,30);
+            QCOMPARE(v->send(SCI_INDICATORVALUEAT,10,start),SC_INDICVALUEBIT|0xff);
+            QCOMPARE(v->send(SCI_INDICATORVALUEAT,11,start),SC_INDICVALUEBIT|0xffff);
+            QCOMPARE(v->send(SCI_INDICATORVALUEAT,12,start),1);
+            QCOMPARE(v->send(SCI_INDICATORVALUEAT,13,start),7);
+            QCOMPARE(v->send(SCI_INDICATORVALUEAT,13,end),0);
+            auto& theme=ThemeManager::instance();
+            const auto mode=theme.selectedThemeId();
+            theme.setThemeById(theme.currentThemeId()=="dark"?"light":"dark");
+            QCOMPARE(v->send(SCI_INDICATORVALUEAT,13,start),7);
+            theme.setThemeById(mode);
+            QCOMPARE(d->contentVersion(),version);
+            QVERIFY(!d->isModified());
+            d->setByteSelection(start,start+3);
+            d->applyMark(TextMarks::Clear);
+            QCOMPARE(d->marks().first().start,start+3);
+            d->undo();
+            QCOMPARE(d->marks().first().start,start);
+            d->redo();
+            QCOMPARE(d->marks().first().start,start+3);
+            d->undo();
+            QCOMPARE(d->allBytes(),source);
+            QVERIFY(!d->isModified());
+            QFile sidecar(TextMarks::storagePath(key));
+            QVERIFY(sidecar.open(QIODevice::ReadOnly));
+            QVERIFY(!sidecar.readAll().contains("中文"));
+        }
+        QVERIFY(FileIO::queryDiskMeta(path)==meta);
+        {
+            ScintillaEditorView v;
+            QCOMPARE(v.loadFromFile(path).error,OpenError::None);
+            auto d=v.scintillaDocument();
+            QCOMPARE(d->marks().size(),1);
+            QCOMPARE(d->marks().first().style.flags,30);
+            QCOMPARE(v.send(SCI_INDICATORVALUEAT,13,start),7);
+            d->setLanguage(TextLanguage::PlainText);
+            d->setLanguage(TextLanguage::Cpp);
+            v.send(SCI_COLOURISE,0,-1);
+            const auto syntax=v.send(SCI_GETSTYLEAT,0);
+            QVERIFY(syntax!=0);
+            d->setByteSelection(0,3);
+            d->applyMark(TextMarks::Bold);
+            v.send(SCI_COLOURISE,0,-1);
+            QCOMPARE(v.send(SCI_GETSTYLEAT,0),syntax);
+            QCOMPARE(v.send(SCI_INDICATORVALUEAT,13,0),1);
+            d->undo();
+            d->setByteSelection(0,0);
+            d->insertUtf8AtCaret("abc");
+            QCOMPARE(d->marks().first().start,start+3);
+            QVERIFY(d->replaceRange(start+3,end+3,"",d->contentVersion()));
+            QVERIFY(d->marks().isEmpty());
+            d->undo();
+            QCOMPARE(d->marks().size(),1);
+            QCOMPARE(d->marks().first().start,start+3);
+            QCOMPARE(d->marks().first().end,end+3);
+            QCOMPARE(d->saveToFile(copy,false).error,SaveError::None);
+        }
+        {
+            ScintillaEditorView v;
+            QCOMPARE(v.loadFromFile(copy).error,OpenError::None);
+            auto d=v.scintillaDocument();
+            QCOMPARE(d->marks().size(),1);
+            QCOMPARE(d->marks().first().start,start+3);
+            QCOMPARE(d->allBytes(),"abc"+source);
+            d->setByteSelection(0,d->byteLength());
+            d->applyMark(TextMarks::Clear);
+            QCOMPARE(v.loadFromFile(copy).error,OpenError::None);
+            QVERIFY(d->marks().isEmpty());
+            QCOMPARE(v.loadFromFile(path).error,OpenError::None);
+            QCOMPARE(d->marks().size(),1);
+            QCOMPARE(d->marks().first().start,start);
+            QVERIFY(file.open(QIODevice::Append));
+            file.write("changed");
+            file.close();
+            QCOMPARE(v.loadFromFile(path).error,OpenError::None);
+            QVERIFY(d->marks().isEmpty());
+        }
+    }
+
+    void styleEditing() {
+        ScintillaEditorView v;
+        auto d=v.scintillaDocument();
+        d->setInitialContent("abc---xyz",true);
+        d->setByteSelection(0,3);
+        v.send(SCI_SETMULTIPLESELECTION,1);
+        v.send(SCI_ADDSELECTION,9,6);
+        d->applyMark(TextMarks::Bold);
+        QCOMPARE(d->marks().size(),2);
+        const auto original=d->marks();
+        QVERIFY(d->replaceRange(3,6,{},d->contentVersion()));
+        QCOMPARE(d->marks().size(),1);
+        d->undo();
+        QVERIFY(d->marks()==original);
+        d->redo();
+        QCOMPARE(d->marks().size(),1);
+        d->undo();
+        QVERIFY(d->beginReplacement(d->contentVersion()));
+        QVERIFY(d->applyReplacementBlock(0,4,"changed"));
+        d->finishReplacement(false,{});
+        QCOMPARE(d->allBytes(),QByteArray("abc---xyz"));
+        QVERIFY(d->marks()==original);
+        d->setByteSelection(4,4);
+        d->insertUtf8AtCaret("中");
+        QCOMPARE(d->marks().last().start,9);
+        d->undo();
+        QVERIFY(d->marks()==original);
+        d->undo();
+        QVERIFY(d->marks().isEmpty());
+        d->redo();
+        QVERIFY(d->marks()==original);
+        d->redo();
+        QCOMPARE(d->marks().last().start,9);
+    }
+
+    void styleRendering() {
+        // 仅为无界面像素对比加载真实字体，避免改变其它基准测试的字体环境。
+        QVector<int> fonts;
+        if (QGuiApplication::platformName()=="offscreen") {
+            const auto dir=qEnvironmentVariable("WINDIR")+"/Fonts/";
+            for (const auto* file:{"consola.ttf","consolab.ttf","consolai.ttf","consolaz.ttf"}) {
+                const int id=QFontDatabase::addApplicationFont(dir+file);
+                if (id>=0) fonts.append(id);
+            }
+        }
+        const auto release=qScopeGuard([&] {
+            for (auto id:std::as_const(fonts)) QFontDatabase::removeApplicationFont(id);
+        });
+        ScintillaEditorView v;
+        AppSettings settings;
+        settings.fontFamily="Consolas";
+        v.applyEditorPreferences(settings);
+        v.resize(700,220);
+        v.show();
+        auto d=v.scintillaDocument();
+        d->setInitialContent("Hello World 123456 abcdefghi",true);
+        v.send(SCI_SETCARETSTYLE,CARETSTYLE_INVISIBLE);
+        auto pixels=[&] {
+            d->setByteSelection(0,0);
+            v.viewport()->repaint();
+            return v.viewport()->grab().toImage();
+        };
+        const auto plain=pixels();
+        for (const auto flag:{TextMarks::Bold,TextMarks::Italic,TextMarks::Underline,
+                              TextMarks::Strike,TextMarks::Foreground,TextMarks::Background}) {
+            d->setByteSelection(0,11);
+            d->applyMark(flag,0x0000ff);
+            QVERIFY2(pixels()!=plain,qPrintable(QString::number(flag)));
+            d->undo();
+            QVERIFY(pixels()==plain);
+        }
+        d->setByteSelection(0,5);
+        d->applyMark(TextMarks::Bold);
+        d->setByteSelection(2,9);
+        d->applyMark(TextMarks::Italic);
+        QCOMPARE(d->marks().size(),3);
+        QCOMPARE(d->marks().at(1).style.flags,6);
+        d->setDraftId("local-test");
+        QTemporaryDir dir;
+        const auto previous=AppPaths::portableBaseDir();
+        AppPaths::setPortableBaseDir(dir.path());
+        const auto cleanup=qScopeGuard([&]{ AppPaths::setPortableBaseDir(previous); });
+        d->markDraftPersisted(d->contentVersion());
+        DraftEntry entry;
+        entry.draftId=d->draftId();
+        ScintillaEditorView restored;
+        restored.loadDraftContent(d->allBytes(),entry);
+        QVERIFY(restored.scintillaDocument()->marks()==d->marks());
+        restored.loadDraftContent("other",entry);
+        QVERIFY(restored.scintillaDocument()->marks().isEmpty());
+    }
+
     void pageBoundaries() {
         QTemporaryDir dir;
         const auto path = dir.filePath("mixed.txt");
@@ -96,6 +311,9 @@ private slots:
 
     void pagedLifecycle() {
         QTemporaryDir dir;
+        const auto previous=AppPaths::portableBaseDir();
+        AppPaths::setPortableBaseDir(dir.path());
+        const auto cleanup=qScopeGuard([&]{ AppPaths::setPortableBaseDir(previous); });
         auto path = qEnvironmentVariable("LITETEXT_CJK_SAMPLE");
         if (path.isEmpty()) {
             path = dir.filePath("large.txt");
@@ -251,18 +469,27 @@ private slots:
         QCOMPARE(d->lineOffset()+d->selection().line+1,lines);
         QTest::keyClick(v,Qt::Key_Home,Qt::ControlModifier);
         QTRY_VERIFY(!d->pageMoving() && d->pageStart()==0 && d->selection().caretByte==0);
+        d->setByteSelection(0,v->send(SCI_POSITIONAFTER,0));
+        d->applyMark(TextMarks::Bold);
+        QVERIFY(!d->isModified());
+        QCOMPARE(v->send(SCI_INDICATORVALUEAT,13,0),1);
         d->navigate(ScintillaDocument::PageAction::Line, 9999999);
         QTRY_VERIFY(d->pageStart() > 0);
+        QCOMPARE(v->send(SCI_INDICATORVALUEAT,13,0),0);
         d->navigate(ScintillaDocument::PageAction::Jump, 0);
         QTRY_COMPARE(d->pageStart(),0);
+        QCOMPARE(v->send(SCI_INDICATORVALUEAT,13,0),1);
         d->insertUtf8AtCaret("prefix");
+        QCOMPARE(d->marks().first().start,6);
         d->navigate(ScintillaDocument::PageAction::Previous, d->totalBytes());
         QTRY_VERIFY(d->pageStart() > 1000000);
         QVERIFY(d->isModified());
         d->undo();
         QVERIFY(!d->isModified());
+        QCOMPARE(d->marks().first().start,0);
         d->redo();
         QVERIFY(d->isModified());
+        QCOMPARE(d->marks().first().start,6);
         d->navigate(ScintillaDocument::PageAction::Previous,d->totalBytes());
         QTRY_VERIFY(d->pageStart() > 1000000);
         d->setByteSelection(d->byteLength(),d->byteLength());
@@ -323,6 +550,9 @@ private slots:
         QCOMPARE(body.result(),before);
         QCOMPARE(saved.readAll(),QByteArray("suffix"));
         QCOMPARE(digest(path),before);
+        ScintillaEditorView restoredView;
+        QCOMPARE(restoredView.loadFromFile(copy).error,OpenError::None);
+        QCOMPARE(restoredView.send(SCI_INDICATORVALUEAT,13,6),1);
     }
 
     void transformations() {

@@ -115,6 +115,8 @@ void ScintillaDocument::cancelPageTask() {
 
 void ScintillaDocument::showPage(const PagedFile::Page& page) {
     const bool ro = isReadOnly();
+    m_pages->capturedMarks=false;
+    m_pages->previousMarks.clear();
     m_pages->start = page.start;
     m_pages->loaded = page.bytes;
     m_pages->startsMidLine=page.startsMidLine;
@@ -209,7 +211,7 @@ void ScintillaDocument::navigate(PageAction action, qint64 target, const QByteAr
             return;
         }
         if (changed) {
-            m_pages->undo.append(m_pages->file);
+            m_pages->undo.append({m_pages->file,m_pages->capturedMarks?m_pages->previousMarks:m_marks.spans()});
             m_pages->redo.clear();
             m_pages->file = *snapshot;
             m_pages->dirty = true;
@@ -244,7 +246,7 @@ void ScintillaDocument::pageUndo(bool redo) {
     auto& from = redo ? m_pages->redo : m_pages->undo;
     auto& to = redo ? m_pages->undo : m_pages->redo;
     if (from.isEmpty()) return;
-    auto next = from.last();
+    const auto& next = from.constLast().file;
     qint64 at = 0;
     for (int i = 0; i < std::min(next.pieces.size(), m_pages->file.pieces.size()); ++i) {
         const auto& a = next.pieces[i];
@@ -257,11 +259,15 @@ void ScintillaDocument::pageUndo(bool redo) {
     }
     auto page = next.page(std::max<qint64>(0, at - 256));
     if (!page.error.isEmpty()) { emit pageStatus(page.error); return; }
-    to.append(m_pages->file);
-    m_pages->file = from.takeLast();
+    to.append({m_pages->file,m_marks.spans()});
+    auto snapshot=from.takeLast();
+    m_pages->file=std::move(snapshot.file);
+    m_marks.reset(std::move(snapshot.marks));
+    m_markDirty=true;
     m_pages->dirty = !m_pages->undo.isEmpty();
     buildIndex();
     showPage(page);
+    persistMarks();
     setByteSelection(at - page.start, at - page.start);
 }
 
@@ -275,7 +281,9 @@ bool ScintillaDocument::loadDiff(const QString& path) {
     if (!next.readDiff(path)) return false;
     const auto first = next.page(0);
     if (!first.error.isEmpty()) return false;
-    m_pages->undo.append(m_pages->file);
+    m_pages->undo.append({m_pages->file,m_marks.spans()});
+    m_marks.reset();
+    m_markDirty=true;
     m_pages->redo.clear();
     m_pages->file = next;
     m_pages->dirty = true;
