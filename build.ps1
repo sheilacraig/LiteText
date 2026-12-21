@@ -88,9 +88,17 @@ if ($Toolchain -eq "MinGW" -and (-not $CompilerDir -or -not (Test-Path -LiteralP
 # 删除前已校验最终绝对路径；只清理本次明确选中的构建子目录。
 if ($Clean -and (Test-Path -LiteralPath $BuildDir)) { Remove-Item -LiteralPath $BuildDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
+# windeployqt 会把子进程输出重定向到临时文件；部分机器的系统临时目录会让子进程日志写入失败，
+# 统一改用构建目录内的临时目录，避免依赖系统 Temp 的状态。
+$BuildTempDir = Join-Path $BuildDir "_tmp"
+New-Item -ItemType Directory -Force -Path $BuildTempDir | Out-Null
 $PreviousPath = $env:PATH
 $PreviousPlatform = $env:QT_QPA_PLATFORM
+$PreviousTemp = $env:TEMP
+$PreviousTmp = $env:TMP
 try {
+    $env:TEMP = $BuildTempDir
+    $env:TMP = $BuildTempDir
     $env:PATH = "$(Join-Path $QtDir 'bin');$CompilerDir;$PreviousPath"
     if ($Toolchain -eq "MSVC") {
         $BatPath = Join-Path $BuildDir "_run_build.cmd"
@@ -139,4 +147,12 @@ exit /b %errorlevel%
 } finally {
     $env:PATH = $PreviousPath
     $env:QT_QPA_PLATFORM = $PreviousPlatform
+    $env:TEMP = $PreviousTemp
+    $env:TMP = $PreviousTmp
+    # 临时目录只服务于本次构建；为空时移除，避免交付目录里残留空文件夹。
+    if (Test-Path -LiteralPath $BuildTempDir) {
+        if (-not (Get-ChildItem -LiteralPath $BuildTempDir -Force -ErrorAction SilentlyContinue)) {
+            Remove-Item -LiteralPath $BuildTempDir -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
