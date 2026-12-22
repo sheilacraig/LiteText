@@ -132,7 +132,10 @@ public:
 
     // Draft identity tracking
     const QString& draftId() const { return m_draftId; }
-    void setDraftId(const QString& id) { m_draftId = id; }
+    void setDraftId(const QString& id) {
+        if (m_draftId != id) m_markWriteGen->fetch_add(1, std::memory_order_acq_rel);
+        m_draftId = id;
+    }
     uint64_t lastSavedDraftVersion() const { return m_lastSavedDraftVersion; }
     void markDraftPersisted(uint64_t version);
     bool isDraftSynced() const {

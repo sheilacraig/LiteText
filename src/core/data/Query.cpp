@@ -124,6 +124,51 @@ QString expandReplacement(const QString& value, const QRegularExpressionMatch& m
     return out;
 }
 
+bool compileFilter(const Query& query, CompiledFilter& out, QString& error) {
+    out.clear();
+    QRegularExpression::PatternOptions options =
+        QRegularExpression::UseUnicodePropertiesOption | QRegularExpression::MultilineOption;
+    if (!query.sensitive)
+        options |= QRegularExpression::CaseInsensitiveOption;
+    static const QString special = QStringLiteral("\\^$.|?*+()[]{}");
+    for (const auto& group : query.pattern.split(QStringLiteral("\n\n"), Qt::SkipEmptyParts)) {
+        QVector<FilterCondition> tests;
+        for (const auto& condition : group.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+            QRegularExpression re(condition, options);
+            if (!re.isValid()) {
+                error = QStringLiteral("正则位置 %1 · %2").arg(re.patternErrorOffset()).arg(re.errorString());
+                return false;
+            }
+            const bool literal = query.sensitive && std::none_of(condition.cbegin(), condition.cend(),
+                                                                 [](QChar c) { return special.contains(c); });
+            tests.append(FilterCondition{std::move(re), literal ? condition : QString{}});
+        }
+        if (!tests.isEmpty())
+            out.append(std::move(tests));
+    }
+    if (out.isEmpty()) {
+        error = QStringLiteral("筛选条件为空");
+        return false;
+    }
+    return true;
+}
+
+bool matchFilter(QStringView line, const CompiledFilter& levels, bool any, QString& error) {
+    for (const auto& tests : levels) {
+        auto matches = [&](const FilterCondition& condition) {
+            if (!condition.literal.isEmpty())
+                return line.contains(condition.literal);
+            const auto match = condition.expression.matchView(line);
+            if (!match.isValid()) error = QStringLiteral("正则匹配中止，请简化筛选表达式");
+            return match.hasMatch();
+        };
+        if (!(any ? std::any_of(tests.cbegin(), tests.cend(), matches)
+                  : std::all_of(tests.cbegin(), tests.cend(), matches)))
+            return false;
+    }
+    return true;
+}
+
 // 第一列置零，计算关键词与行中任意子串的最小编辑距离。
 static bool nearMatch(QStringView line, const QString& needle, int distance, const std::atomic<bool>& stop) {
     QVector<int> cost(needle.size() + 1);
@@ -191,30 +236,9 @@ Result analyze(const QString& text, const Query& query, const std::atomic<bool>&
         return result;
     }
     if (query.mode == Mode::Filter || query.mode == Mode::Fuzzy) {
-        struct Condition {
-            QRegularExpression expression;
-            QString literal;
-        };
-        QVector<QVector<Condition>> levels;
-        if (query.mode == Mode::Filter) {
-            for (auto group : query.pattern.split("\n\n", Qt::SkipEmptyParts)) {
-                QVector<Condition> tests;
-                for (auto condition : group.split('\n', Qt::SkipEmptyParts)) {
-                    // 纯字面量直接匹配，避免每行都构造正则匹配对象。
-                    static const QString special = "\\^$.|?*+()[]{}";
-                    bool literal = query.sensitive && std::none_of(condition.cbegin(), condition.cend(),
-                                                                   [](QChar c) { return special.contains(c); });
-                    tests.append(Condition{compile(condition), literal ? condition : QString{}});
-                }
-                if (!tests.isEmpty())
-                    levels.append(tests);
-            }
-            if (!error.isEmpty() || levels.isEmpty()) {
-                if (error.isEmpty())
-                    error = "筛选条件为空";
-                return result;
-            }
-        }
+        CompiledFilter levels;
+        if (query.mode == Mode::Filter && !compileFilter(query, levels, error))
+            return result;
         const auto needle = query.sensitive ? query.pattern : query.pattern.toCaseFolded();
         qsizetype line = 0;
         for (qsizetype pos = 0; pos < text.size();) {
@@ -234,19 +258,9 @@ Result analyze(const QString& text, const Query& query, const std::atomic<bool>&
             if (query.mode == Mode::Fuzzy) {
                 const auto folded = query.sensitive ? QString() : content.toString().toCaseFolded();
                 accepted = nearMatch(query.sensitive ? content : QStringView(folded), needle, query.distance, stop);
-            } else
-                for (const auto& tests : levels) {
-                    auto matches = [&](const Condition& condition) {
-                        if (!condition.literal.isEmpty())
-                            return content.contains(condition.literal);
-                        return condition.expression.matchView(content).hasMatch();
-                    };
-                    if (!(query.any ? std::any_of(tests.begin(), tests.end(), matches)
-                                    : std::all_of(tests.begin(), tests.end(), matches))) {
-                        accepted = false;
-                        break;
-                    }
-                }
+            } else {
+                accepted = matchFilter(content, levels, query.any, error);
+            }
             if (!error.isEmpty())
                 return result;
             if (accepted != query.exclude) {

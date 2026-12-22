@@ -39,6 +39,8 @@ public:
     qint64 size = 0;
 
     static PagedFile open(const QString& path);
+    static PagedFile fromInspected(const QString& path, const FileDiskMeta& source, bool bom);
+    static Page firstPage(const QByteArray& prefix, qint64 payloadSize);
     static Page readSlice(const QString& path, qint64 offset, qint64 length);
     static QString indexCachePath(const QString& path);
     QString indexCachePath() const { return indexCachePath(path); }

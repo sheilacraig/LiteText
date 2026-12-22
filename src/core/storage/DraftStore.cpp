@@ -329,7 +329,10 @@ bool DraftStore::removeDraftFile(const QString& draftId) {
     Win32FileLockGuard dirLock(dirLockPath());
     if (!dirLock.isLocked()) return false;
 #endif
-    if (!validDraftId(draftId) || !m_managedDraftIds.contains(draftId)) return false;
+    if (!validDraftId(draftId)) return false;
+    const bool managed = m_managedDraftIds.contains(draftId);
+    const QString path = draftFilePath(draftId);
+    if (!managed && QFileInfo::exists(path)) return false;
     const auto maybeRoot = JsonConfigStore::readObject(sessionFilePath());
     if (QFileInfo::exists(sessionFilePath()) && (!maybeRoot || !isLiteTextV2Manifest(*maybeRoot))) return false;
     if (maybeRoot && isLiteTextV2Manifest(*maybeRoot)) {
@@ -342,13 +345,14 @@ bool DraftStore::removeDraftFile(const QString& draftId) {
             }
         }
     }
-    QFile::remove(draftFilePath(draftId));
+    const bool fileGone = !QFileInfo::exists(path) || QFile::remove(path);
+    if (!fileGone) return false;
     TextMarks::remove(TextMarks::draftKey(draftId));
     m_managedDraftIds.remove(draftId);
     return true;
 }
 
-bool DraftStore::releaseDraftOwnership(const QString& draftId) {
+bool DraftStore::releaseDraftOwnership(const QString& draftId, bool removeMarksIfUnshared) {
     if (draftId.isEmpty()) return true;
     std::lock_guard<std::mutex> lock(m_mutex);
     m_managedDraftIds.remove(draftId);
@@ -360,10 +364,23 @@ bool DraftStore::releaseDraftOwnership(const QString& draftId) {
 
     const auto maybeRoot = JsonConfigStore::readObject(sessionFilePath());
     if (!maybeRoot || !isLiteTextV2Manifest(*maybeRoot)) {
-        return !QFileInfo::exists(sessionFilePath());
+        const bool ok = !QFileInfo::exists(sessionFilePath());
+        if (ok && removeMarksIfUnshared) TextMarks::remove(TextMarks::draftKey(draftId));
+        return ok;
     }
 
     QJsonObject instances = maybeRoot->value(QStringLiteral("instances")).toObject();
+    bool sharedByOther = false;
+    for (auto it = instances.constBegin(); it != instances.constEnd(); ++it) {
+        if (it.key() == m_instanceId) continue;
+        if (extractIdsFromSession(it.value().toObject()).contains(draftId)) {
+            sharedByOther = true;
+            break;
+        }
+    }
+    if (removeMarksIfUnshared && !sharedByOther) {
+        TextMarks::remove(TextMarks::draftKey(draftId));
+    }
     if (!instances.contains(m_instanceId)) {
         return true;
     }

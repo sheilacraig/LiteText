@@ -643,8 +643,25 @@ void MainWindow::setClosePending(bool pending) {
     centralWidget()->setEnabled(!pending);
     menuBar()->setEnabled(!pending);
     m_mainToolBar->setEnabled(!pending);
-    for (auto* dock : findChildren<QDockWidget*>()) dock->setEnabled(!pending);
-    if (auto* modeBtn = findChild<QWidget*>(QStringLiteral("documentModeButton"))) modeBtn->setEnabled(!pending);
+    if (pending) {
+        m_closeDockStates.clear();
+        for (auto* dock : findChildren<QDockWidget*>()) {
+            m_closeDockStates.append({dock, dock->isEnabled()});
+            dock->setEnabled(false);
+        }
+        if (auto* modeBtn = findChild<QWidget*>(QStringLiteral("documentModeButton"))) {
+            m_closeModeBtnWasEnabled = modeBtn->isEnabled();
+            modeBtn->setEnabled(false);
+        }
+    } else {
+        for (const auto& [dock, wasEnabled] : std::as_const(m_closeDockStates)) {
+            if (dock) dock->setEnabled(wasEnabled);
+        }
+        m_closeDockStates.clear();
+        if (auto* modeBtn = findChild<QWidget*>(QStringLiteral("documentModeButton"))) {
+            modeBtn->setEnabled(m_closeModeBtnWasEnabled);
+        }
+    }
     m_cancelClose->setVisible(pending);
     m_drafts->setAutomaticFlushEnabled(!pending);
 }

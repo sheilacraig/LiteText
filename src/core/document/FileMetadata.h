@@ -47,6 +47,8 @@ struct PreflightResult {
     int64_t lineCount = 0;
     bool paged = false;
     bool prepared = false;
+    bool isSlice = false;
+    int64_t sliceStart = 0;
     QByteArray initialUtf8;
     int64_t firstInvalidOffset = -1;
 };

@@ -48,6 +48,189 @@ private:
     }
 
 private slots:
+    void splitNeverOverwritesAndValidatesBoundaries() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto src = dir.filePath("s.txt");
+        const auto first = dir.filePath("s_001.txt");
+        const auto second = dir.filePath("s_002.txt");
+        QVERIFY(writeBytes(src, "one\ntwo\nthree\n"));
+        QVERIFY(writeBytes(second, "PREVIOUS"));
+        SplitOptions opts;
+        opts.mode = SplitMode::ByLines;
+        opts.outputDir = dir.path();
+        opts.value = 1;
+        std::atomic<bool> stop{false};
+        auto run = [&] { return LargeFileOps::splitFile(PagedFile::open(src), opts, stop); };
+        QVERIFY(!run().ok);
+        QCOMPARE(readAll(second), QByteArray("PREVIOUS"));
+        QVERIFY(!QFileInfo::exists(first));
+
+        opts.baseName = "race";
+        const auto concurrent = dir.filePath("race_002.txt");
+        const auto conflict = LargeFileOps::splitFile(PagedFile::open(src), opts, stop,
+            [&](qint64, qint64) { QVERIFY(writeBytes(concurrent, "OTHER")); });
+        QVERIFY(!conflict.ok);
+        QVERIFY(!QFileInfo::exists(dir.filePath("race_001.txt")));
+        QCOMPARE(readAll(concurrent), QByteArray("OTHER"));
+
+        opts.baseName = "tiny";
+        opts.mode = SplitMode::ByBytes;
+        opts.value = 2;
+        QVERIFY(writeBytes(src, "汉字"));
+        QVERIFY(!run().ok);
+        QVERIFY(!QFileInfo::exists(dir.filePath("tiny_001.txt")));
+        opts.value = 4;
+        QVERIFY(writeBytes(src, "汉𠀀字\r\n"));
+        const auto valid = run();
+        QVERIFY2(valid.ok, qPrintable(valid.error));
+        QByteArray all;
+        for (const auto& path : valid.outputFiles) {
+            const auto bytes = readAll(path);
+            QVERIFY(bytes.isValidUtf8() && bytes.size() <= 4);
+            QVERIFY(!bytes.endsWith('\r'));
+            all += bytes;
+        }
+        QCOMPARE(all, readAll(src));
+    }
+
+    void splitLongLineWithoutBufferingIt() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QFile input(dir.filePath("long.txt"));
+        QVERIFY(input.open(QIODevice::WriteOnly));
+        const auto chunk = QByteArray(FileIO::kStreamChunkSize - 1, 'z') + QByteArray("汉");
+        for (int i = 0; i < 33; ++i) QCOMPARE(input.write(chunk), chunk.size());
+        input.close();
+        SplitOptions spec;
+        spec.value = 16 * 1024 * 1024;
+        spec.outputDir = dir.path();
+        std::atomic<bool> stop{false};
+        const auto parts = LargeFileOps::splitFile(PagedFile::open(input.fileName()), spec, stop);
+        QVERIFY2(parts.ok, qPrintable(parts.error));
+        QCOMPARE(parts.inputLines, 1);
+        QCOMPARE(parts.outputFiles.size(), 5);
+        QVERIFY(input.open(QIODevice::ReadOnly));
+        for (const auto& path : parts.outputFiles) {
+            const auto data = readAll(path);
+            QVERIFY(data.isValidUtf8() && data.size() <= spec.value);
+            QCOMPARE(data, input.read(data.size()));
+        }
+        QVERIFY(input.atEnd());
+    }
+
+    void pagedRegexPreservesEmbeddedBomAndRejectsErrors() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto src = dir.filePath("regex.txt");
+        const auto out = dir.filePath("out.txt");
+        const auto bom = QByteArray::fromHex("efbbbf");
+        QVERIFY(writeBytes(src, bom + "abc\n" + bom + "cat\n"));
+        auto file = PagedFile::open(src);
+        std::atomic<bool> stop{false};
+        data::Query q;
+        q.pattern = "cat";
+        q.replacement = "dog";
+        const auto found = LargeFileOps::queryPaged(file, q, stop);
+        QCOMPARE(found.hits.size(), 1);
+        QCOMPARE(found.hits.first().byteStart, 7);
+        const auto expected = "abc\n" + bom + "dog\n";
+        auto replace = [&](const QString& path) {
+            return LargeFileOps::replaceAll(file, q.pattern, q.replacement, true, true, path, stop);
+        };
+        const auto inMemory = replace({});
+        QVERIFY(inMemory.appliedInMemory);
+        QCOMPARE(inMemory.patched.read(0, inMemory.patched.size), expected);
+        QVERIFY(replace(out).error.isEmpty());
+        QCOMPARE(readAll(out), bom + expected);
+
+        QVERIFY(writeBytes(src, "dog\naaaaaaaaaaaaaaaaaaaaaaaabb\n"));
+        file = PagedFile::open(src);
+        q.pattern = "(*LIMIT_MATCH=10)(dog|(a+)+$)";
+        q.replacement = "Y";
+        QVERIFY(!LargeFileOps::queryPaged(file, q, stop).error.isEmpty());
+        QVERIFY(!replace(out).error.isEmpty());
+        QVERIFY(!replace({}).appliedInMemory);
+        q.mode = data::Mode::Filter;
+        q.exclude = true;
+        QVERIFY(!LargeFileOps::queryPaged(file, q, stop).error.isEmpty());
+        QVERIFY(!LargeFileOps::filterToFile(file, q, out, stop).ok);
+        QVERIFY(!data::analyze(QString::fromUtf8(readAll(src)), q, stop).error.isEmpty());
+        QCOMPARE(readAll(out), bom + expected);
+    }
+
+    void exportConflictsAndLateCancellation() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto src = dir.filePath("input.txt");
+        const auto next = dir.filePath("next.txt");
+        const auto out = dir.filePath("out.txt");
+        QVERIFY(writeBytes(src, "one\ntwo\n"));
+        QVERIFY(writeBytes(next, "third\n"));
+        QVERIFY(writeBytes(out, "OLD"));
+        std::atomic<bool> stop{false};
+        const auto file = PagedFile::open(src);
+        const auto result = LargeFileOps::replaceAll(file, "one", "123", false, true, out, stop,
+            [&](qint64, qint64) { QVERIFY(writeBytes(out, "external edit")); });
+        QVERIFY(!result.error.isEmpty());
+        QCOMPARE(readAll(out), QByteArray("external edit"));
+        MergeOptions options;
+        options.outputPath = out;
+        options.inputPaths = {src, next};
+        const auto changed = LargeFileOps::mergeFiles(options, stop, [&](qint64 done, qint64) {
+            if (done == 8) QVERIFY(writeBytes(next, "different\n"));
+        });
+        QVERIFY(!changed.ok);
+        QCOMPARE(readAll(out), QByteArray("external edit"));
+        const auto cancelled = LargeFileOps::mergeFiles(options, stop, [&](qint64 done, qint64 total) {
+            if (done == total) stop = true;
+        });
+        QVERIFY(stop.load());
+        QVERIFY(!cancelled.ok);
+        QCOMPARE(readAll(out), QByteArray("external edit"));
+    }
+
+    void frequencySpillCombinesCountsBeforeRanking() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QFile file(dir.filePath("terms.txt"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        const auto suffix = QByteArray(1024 * 1024, 'q');
+        for (int i = 0; i < 22; ++i) {
+            const auto line = QByteArray::number(i).rightJustified(2, '0') + suffix + "\n";
+            QCOMPARE(file.write(line), line.size());
+            if (i % 5 == 0) QCOMPARE(file.write("TOP\n"), 4);
+        }
+        QCOMPARE(file.write("top\n"), 4);
+        file.close();
+        data::Query q;
+        q.mode = data::Mode::Frequency;
+        q.pattern = "^.+$";
+        q.sensitive = false;
+        std::atomic<bool> stop{false};
+        const auto r = LargeFileOps::queryPaged(PagedFile::open(file.fileName()), q, stop, 0, 2 * 1024 * 1024);
+        QVERIFY2(r.error.isEmpty(), qPrintable(r.error));
+        QCOMPARE(r.count, 23);
+        QVERIFY(r.truncated);
+        QCOMPARE(r.extracted, QByteArray("6\ttop\n1\t00") + suffix + "\n");
+    }
+
+    void firstPageMatchesPagedNavigation() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto path = dir.filePath("page.txt");
+        FileLimits limits;
+        limits.forcePaged = true;
+        for (const auto& tail : {QByteArray("汉字"), QByteArray("\r\nlast"), QByteArray("𠀀")}) {
+            const auto bytes = QByteArray(PagedFile::windowSize - 1, 'x') + tail;
+            QVERIFY(writeBytes(path, QByteArray::fromHex("efbbbf") + bytes));
+            const auto pre = TextCodec::inspect(path, limits, nullptr);
+            QVERIFY(pre.paged && pre.encoding.hasBom && pre.error == OpenError::None);
+            QCOMPARE(pre.initialUtf8, PagedFile::open(path).page(0).bytes);
+            QVERIFY(pre.initialUtf8.isValidUtf8());
+        }
+    }
+
     // 1. >=16 MiB 并行 SIMD 索引与跨 4 MiB 边界 CRLF/CR/UTF-8 精确性 + .ltidx 缓存命中与失效
     void parallelIndexAndCache() {
         QTemporaryDir dir;
@@ -149,9 +332,22 @@ private slots:
             PagedFile::Index staleTime;
             QVERIFY(!pfTouched.loadIndexCache(staleTime));
             QVERIFY(pfTouched.saveIndexCache(idx));
+
+            // 4) 同尺寸重写源文件（文件大小不变但内容与 mtime 改变）-> 旧缓存必须失效
+            QFile rewrite(path);
+            QVERIFY(rewrite.open(QIODevice::ReadWrite));
+            QVERIFY(rewrite.seek(0));
+            QCOMPARE(rewrite.write("Z"), qint64(1));
+            QVERIFY(rewrite.flush());
+            QVERIFY(rewrite.setFileTime(oldTime.addSecs(10), QFileDevice::FileModificationTime));
+            rewrite.close();
+            const auto pfSameSize = PagedFile::open(path);
+            QCOMPARE(pfSameSize.size, pfTouched.size);
+            PagedFile::Index staleSameSize;
+            QVERIFY(!pfSameSize.loadIndexCache(staleSameSize));
         }
 
-        // 4) 修改磁盘文件 1 字节 -> 旧缓存必须失效
+        // 5) 修改磁盘文件 1 字节 -> 旧缓存必须失效
         QFile mutate(path);
         QVERIFY(mutate.open(QIODevice::Append));
         QCOMPARE(mutate.write("!"), qint64(1));
@@ -227,16 +423,25 @@ private slots:
         QVERIFY(t.elapsed() < 200);
         QCOMPARE(mc.count, qint64(-1));
 
+        // 构造足够大的 48 MiB 大小写不敏感扫描确保中途取消必然命中（严格断言返回 -1）
+        const QString bigCancelPath = dir.filePath(QStringLiteral("cancel_48mb.txt"));
+        {
+            QFile cf(bigCancelPath);
+            QVERIFY(cf.open(QIODevice::WriteOnly));
+            const QByteArray block(4 * 1024 * 1024, 'q');
+            for (int i = 0; i < 12; ++i) QCOMPARE(cf.write(block), block.size());
+        }
+        const auto pfBig = PagedFile::open(bigCancelPath);
         std::atomic<bool> liveStop{false};
         auto fut = std::async(std::launch::async, [&] {
-            return pf.search(QByteArrayLiteral("NO_SUCH_TOKEN"), 0, true, false, true, liveStop);
+            return pfBig.search(QByteArrayLiteral("NO_SUCH_TOKEN"), 0, true, false, true, liveStop);
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
         t.restart();
         liveStop = true;
         const auto liveRes = fut.get();
         QVERIFY(t.elapsed() < 500);
-        QVERIFY(liveRes.count <= 0);
+        QCOMPARE(liveRes.count, qint64(-1));
     }
 
     // 3. 按字节区间切片读取（UTF-8/CRLF 边界对齐）与强制快速浏览模式
@@ -272,7 +477,7 @@ private slots:
         QVERIFY(prePaged.paged);
         QVERIFY(prePaged.encoding.hasBom);
 
-        // TextCodec::inspect: sliceLength（即便同时设了很小的 maxFileBytes 也不应误杀 slice）
+        // TextCodec::inspect: sliceLength（即便同时设了很小的 maxFileBytes 也不应误杀 slice，且标记 isSlice）
         FileLimits sliceLimits;
         sliceLimits.maxFileBytes = 8;
         sliceLimits.sliceStart = 1;
@@ -280,7 +485,17 @@ private slots:
         const auto preSlice = TextCodec::inspect(path, sliceLimits, nullptr);
         QCOMPARE(preSlice.error, OpenError::None);
         QVERIFY(!preSlice.paged);
+        QVERIFY(preSlice.isSlice);
+        QCOMPARE(preSlice.sliceStart, qint64(0));
         QCOMPARE(preSlice.initialUtf8, s1.bytes);
+
+        // #41: 通过 loadFromFile 以切片模式加载时不得绑定原文件路径，防止误按 Ctrl+S 截断原文件
+        ScintillaEditorView sliceView;
+        const auto loadedSlice = sliceView.loadFromFile(path, sliceLimits);
+        QCOMPARE(loadedSlice.error, OpenError::None);
+        QVERIFY(sliceView.document()->isUntitled());
+        QVERIFY(sliceView.document()->filePath().isEmpty());
+        QCOMPARE(sliceView.document()->allBytes(), s1.bytes);
     }
 
     // 4. 流式正则 / 多级筛选 / 提取 / 高频统计与流式导出文件
@@ -566,22 +781,27 @@ private slots:
         QVERIFY(LargeFileOps::mergeFiles(mlOpts, stop).ok);
         QCOMPARE(readAll(mlOpts.outputPath), body);
 
-        // 按份数拆分（拆为 4 份）并合并回比
+        // 按份数拆分：均匀行文件精确拆为 4 份并无损合并回比
+        QByteArray uniformBody;
+        for (int i = 0; i < 120; ++i)
+            uniformBody += QStringLiteral("uniform_row_%1_0123456789abcdef\n").arg(i, 4, 10, QLatin1Char('0')).toUtf8();
+        const QString uniformSrc = dir.filePath(QStringLiteral("uniform_parts.txt"));
+        QVERIFY(writeBytes(uniformSrc, uniformBody));
         const QString partDir = dir.filePath(QStringLiteral("by_parts"));
         SplitOptions pOpts;
         pOpts.mode = SplitMode::ByParts;
         pOpts.value = 4;
         pOpts.outputDir = partDir;
         pOpts.preserveBom = false;
-        const auto pRes = LargeFileOps::splitFile(pf, pOpts, stop);
+        const auto pRes = LargeFileOps::splitFile(PagedFile::open(uniformSrc), pOpts, stop);
         QVERIFY2(pRes.ok, qPrintable(pRes.error));
-        QVERIFY(pRes.outputFiles.size() >= 3 && pRes.outputFiles.size() <= 4);
+        QCOMPARE(pRes.outputFiles.size(), 4);
         MergeOptions mpOpts;
         mpOpts.inputPaths = pRes.outputFiles;
         mpOpts.outputPath = dir.filePath(QStringLiteral("merged_parts.txt"));
         mpOpts.ensureNewlineBetween = false;
         QVERIFY(LargeFileOps::mergeFiles(mpOpts, stop).ok);
-        QCOMPARE(readAll(mpOpts.outputPath), body);
+        QCOMPARE(readAll(mpOpts.outputPath), uniformBody);
 
         // 合并缺少结尾换行的两个文件（自动补换行）
         const QString f1 = dir.filePath(QStringLiteral("a.txt"));
@@ -742,6 +962,14 @@ private slots:
             QCOMPARE(doc->pagedSnapshot()->read(0, doc->pagedSnapshot()->size),
                      QByteArrayLiteral("BETA alpha alpha\n"));
             QVERIFY(doc->isModified());
+            QVERIFY(doc->canUndo());
+            doc->undo();
+            QCOMPARE(doc->allBytes(), QByteArrayLiteral("alpha alpha alpha\n"));
+            QVERIFY(!doc->isModified());
+            doc->redo();
+            QCOMPARE(doc->allBytes(), QByteArrayLiteral("BETA alpha alpha\n"));
+            doc->redo();
+            QCOMPARE(doc->allBytes(), QByteArrayLiteral("BETA BETA BETA\n"));
         }
 
         // 2) #36 & #63 & #73: 运行中途取消必须返回 ok=false，且不残留输出文件或已提交分片
@@ -821,14 +1049,15 @@ private slots:
             QVERIFY(lines.contains(QStringLiteral("2")));
         }
 
-        // 4) #38: 极小内存预算触发外部去重递归子桶拆分，严格保持首次出现顺序且无临时残留
+        // 4) #38 & 7.B: 高基数 + 4 KiB 预算确保真实触发递归子桶拆分（严格断言 subBucketSplits > 0），保序无残留
         {
             QByteArray raw;
             QStringList expected;
             QSet<QString> seen;
-            for (int i = 0; i < 4000; ++i) {
-                const int id = (i * 997 + 3) % 3000;
-                const QString line = QStringLiteral("uniq_key_%1_payload_0123456789abcdef").arg(id);
+            for (int i = 0; i < 10000; ++i) {
+                const int id = (i * 997 + 3) % 9000;
+                const QString line = QStringLiteral("uniq_key_%1_payload_0123456789abcdef_0123456789abcdef_extra")
+                                         .arg(id, 5, 10, QLatin1Char('0'));
                 raw += line.toUtf8() + '\n';
                 if (!seen.contains(line)) {
                     seen.insert(line);
@@ -840,12 +1069,13 @@ private slots:
             const QString tmpParent = dir.filePath(QStringLiteral("subbucket_tmp"));
             QVERIFY(QDir().mkpath(tmpParent));
             ExternalDedupeOptions opts;
-            opts.memoryBudgetBytes = 4 * 1024; // 强制触发递归子桶拆分
+            opts.memoryBudgetBytes = 4 * 1024; // 128 桶每桶 ~70 唯一键 × ~112 B ≈ 7.8 KiB > 4 KiB -> 必触发递归子桶
             opts.tempDir = tmpParent;
             std::atomic<bool> stop{false};
             const QString out = dir.filePath(QStringLiteral("subbucket_out.txt"));
             const auto r = LargeFileOps::dedupeExternal(PagedFile::open(p), out, opts, stop);
             QVERIFY2(r.ok, qPrintable(r.error));
+            QVERIFY2(r.subBucketSplits > 0, "Expected recursive sub-bucket split to be triggered");
             QCOMPARE(r.outputLines, qint64(expected.size()));
             QCOMPARE(QString::fromUtf8(readAll(out)).split('\n', Qt::SkipEmptyParts), expected);
             QVERIFY(QDir(tmpParent).entryList(QDir::NoDotAndDotDot | QDir::AllEntries).isEmpty());
@@ -871,7 +1101,7 @@ private slots:
             QVERIFY(!LargeFileOps::queryPaged(pf, q, stop).error.isEmpty());
         }
 
-        // 6) #56: 非 UTF-8（UTF-16LE 与非法字节）被 TextCodec::inspect(forcePaged=true) 拒绝
+        // 6) #56 & 7.A: 非 UTF-8（首段即非法，或前 300 KiB 合法 ASCII 后部混入 GBK 坏字节）均须严格拒绝，绝不静默损字
         {
             const QString u16 = dir.filePath(QStringLiteral("utf16.txt"));
             QVERIFY(writeBytes(u16, QByteArray::fromHex("fffe41004200")));
@@ -881,6 +1111,23 @@ private slots:
             lim.forcePaged = true;
             QVERIFY(TextCodec::inspect(u16, lim, nullptr).error != OpenError::None);
             QVERIFY(TextCodec::inspect(gb, lim, nullptr).error != OpenError::None);
+
+            // 首 300 KiB 合法 ASCII，尾部混入 GBK 字节 -> streamLines 流式处理全程拦截并禁止写出残缺输出
+            QByteArray lateBad = QByteArray("valid_ascii_line_0123456789\n").repeated(12000);
+            lateBad += QByteArray::fromHex("d6d0cec40a");
+            const QString latePath = dir.filePath(QStringLiteral("late_gbk.txt"));
+            QVERIFY(writeBytes(latePath, lateBad));
+            std::atomic<bool> stop{false};
+            const QString badSortOut = dir.filePath(QStringLiteral("late_gbk_sorted.txt"));
+            const auto badSort = LargeFileOps::sortExternal(PagedFile::open(latePath), badSortOut, {}, stop);
+            QVERIFY(!badSort.ok);
+            QVERIFY(badSort.error.contains(QStringLiteral("UTF-8")));
+            QVERIFY(!QFileInfo::exists(badSortOut));
+            const QString badDedupeOut = dir.filePath(QStringLiteral("late_gbk_deduped.txt"));
+            const auto badDedupe = LargeFileOps::dedupeExternal(PagedFile::open(latePath), badDedupeOut, {}, stop);
+            QVERIFY(!badDedupe.ok);
+            QVERIFY(badDedupe.error.contains(QStringLiteral("UTF-8")));
+            QVERIFY(!QFileInfo::exists(badDedupeOut));
         }
 
         // 7) #1/#2: DiffEngine 取消契约

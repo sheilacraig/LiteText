@@ -59,6 +59,8 @@ struct ExternalOpResult {
     qint64 inputLines = 0;
     qint64 outputLines = 0;
     qint64 tempPeakBytes = 0;
+    int subBucketSplits = 0;
+    bool usedExternalBucketFallback = false;
     QStringList outputFiles;
 };
 
@@ -86,7 +88,7 @@ public:
     using FirstHit = std::function<void(const LargeHit&)>;
 
     // 逐行流式查询分页大文件（仅支持 Regex / Filter / Extract / Frequency；
-    // 正则匹配按单行执行，不支持跨行模式；Frequency 模式 extractByteLimit<=0 表示不截断）。
+    // 正则匹配按单行执行，不支持跨行模式。高频结果默认受普通文档容量限制，截断时保留完整词条数。
     static LargeQueryResult queryPaged(const PagedFile& file,
                                        const data::Query& query,
                                        const std::atomic<bool>& stop,

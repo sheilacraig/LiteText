@@ -91,6 +91,39 @@ int main(int argc, char** argv) {
     }
     AppPaths::setPortableBaseDir(dir.path());
 
+    // 每条词条独占一行，直接生成到磁盘，避免把测试输入副本算入引擎峰值。
+    if (app.arguments().contains(QStringLiteral("--frequency"))) {
+        constexpr int oneMiB = 1024 * 1024;
+        QFile sample(dir.filePath(QStringLiteral("frequency.txt")));
+        if (!sample.open(QIODevice::WriteOnly)) return 16;
+        const auto suffix = QByteArray(oneMiB - 17, 'Z') + '\n';
+        const auto rows = targetBytes / oneMiB;
+        for (qint64 i = 0; i < rows; ++i) {
+            if (sample.write(QByteArray::number(i).rightJustified(16, '0') + suffix) != oneMiB) return 17;
+        }
+        sample.close();
+        data::Query query;
+        query.mode = data::Mode::Frequency;
+        query.pattern = QStringLiteral("^.+$");
+        std::atomic<bool> stop{false};
+        QElapsedTimer timer;
+        timer.start();
+        const auto r = LargeFileOps::queryPaged(PagedFile::open(sample.fileName()), query, stop,
+                                                5000, FileLimits::regularBytes);
+        const auto peak = ProcessMetrics::captureCurrentProcess().peakWorkingSetBytes;
+        out << "frequency_rows=" << r.count << " elapsed_ms=" << timer.elapsed()
+            << " extracted_bytes=" << r.extracted.size() << " truncated=" << r.truncated
+            << " peak_MiB=" << double(peak) / oneMiB << " error=" << r.error << Qt::endl;
+        const auto kept = std::min<qint64>(rows, FileLimits::regularBytes / (oneMiB + 2));
+        if (!r.error.isEmpty() || r.count != rows || r.truncated != (kept != rows) ||
+            r.extracted.size() != kept * (oneMiB + 2)) return 18;
+        for (qint64 i = 0; i < kept; ++i) {
+            const auto expected = "1\t" + QByteArray::number(i).rightJustified(16, '0') + suffix;
+            if (QByteArrayView(r.extracted).sliced(i * (oneMiB + 2), oneMiB + 2) != expected) return 19;
+        }
+        return peak <= 512LL * oneMiB ? 0 : 20;
+    }
+
     const QString dataPath = dir.filePath(QStringLiteral("large_bench.log"));
     QElapsedTimer clock;
     clock.start();

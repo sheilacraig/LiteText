@@ -60,7 +60,10 @@ PreflightResult TextCodec::inspect(const QString& path, const FileLimits& limits
         !file.open(QIODevice::ReadOnly) || (cancel && *cancel))
         return FileIO::preflightCheck(path, limits, cancel);
     auto name = limits.requestedEncoding;
-    const auto head = file.peek(4096);
+    // 预检和首屏共用一次打开、一次读取，额外保留 BOM 和跨页字符所需的字节。
+    const bool paged = limits.sliceLength <= 0 && (limits.forcePaged || disk.fileSize > FileLimits::regularBytes);
+    auto prefix = paged ? file.read(PagedFile::windowSize + 7) : file.peek(4096);
+    const auto head = QByteArrayView(prefix).first(std::min<qsizetype>(4096, prefix.size()));
     if (name.isEmpty()) {
         for (const auto* c : {"UTF-8", "UTF-16LE", "UTF-16BE"}) {
             if (head.startsWith(mark(c))) { name = c; break; }
@@ -89,13 +92,15 @@ PreflightResult TextCodec::inspect(const QString& path, const FileLimits& limits
         if (!slice.error.isEmpty()) return fail(slice.error);
         result.encoding.hasBom = source.bom;
         result.paged = false;
+        result.isSlice = true;
+        result.sliceStart = slice.start;
         result.initialUtf8 = std::move(slice.bytes);
-    } else if (limits.forcePaged || disk.fileSize > FileLimits::regularBytes) {
+    } else if (paged) {
         if (!name.isEmpty() && name != "UTF-8") return fail(QStringLiteral("大文件分段模式目前仅支持 UTF-8。"));
-        const auto source = PagedFile::open(path);
-        auto first = source.page(0);
+        result.encoding.hasBom = prefix.startsWith(mark("UTF-8"));
+        if (result.encoding.hasBom) prefix.remove(0, 3);
+        auto first = PagedFile::firstPage(prefix, disk.fileSize - (result.encoding.hasBom ? 3 : 0));
         if (!first.error.isEmpty()) return fail(first.error);
-        result.encoding.hasBom = source.bom;
         result.paged = true;
         result.initialUtf8 = std::move(first.bytes);
     } else {

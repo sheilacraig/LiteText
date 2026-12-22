@@ -168,11 +168,10 @@ void DraftSessionController::onDocumentSaved(const QString& clearedDraftId, cons
     const bool preserveFile = store->isSameDraftFile(clearedDraftId, savedFilePath);
     m_tasks.submit([store, clearedDraftId, preserveFile]() {
         if (!preserveFile) {
-            store->removeDraftFile(clearedDraftId);
-            store->releaseDraftOwnership(clearedDraftId);
+            const bool removed = store->removeDraftFile(clearedDraftId);
+            store->releaseDraftOwnership(clearedDraftId, !removed);
         } else {
-            if (store->releaseDraftOwnership(clearedDraftId))
-                TextMarks::remove(TextMarks::draftKey(clearedDraftId));
+            store->releaseDraftOwnership(clearedDraftId, true);
         }
     });
     scheduleFlush();

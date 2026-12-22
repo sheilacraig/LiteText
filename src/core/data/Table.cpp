@@ -267,6 +267,7 @@ bool Table::sort(int col, Sort mode, bool desc, const QString& format, const Sto
     for (int id : order)
         used[id] = true;
     int validDates = 0;
+    lastSortInvalid = 0;
     for (int id = 1; id < rows(); ++id) {
         if (stop)
             return false;
@@ -284,7 +285,12 @@ bool Table::sort(int col, Sort mode, bool desc, const QString& format, const Sto
         if (mode == Sort::Numeric) {
             bool ok;
             auto n = value.toDouble(&ok);
-            key[id] = ok && std::isfinite(n) ? n : -INFINITY;
+            if (ok && std::isfinite(n)) {
+                key[id] = n;
+            } else {
+                ++lastSortInvalid;
+                key[id] = -INFINITY;
+            }
         } else if (mode == Sort::IP)
             key[id] = ipKey(value);
         else if (mode == Sort::Date) {
@@ -293,15 +299,12 @@ bool Table::sort(int col, Sort mode, bool desc, const QString& format, const Sto
                 ++validDates;
                 key[id] = double(dt.toMSecsSinceEpoch());
             } else {
+                ++lastSortInvalid;
                 key[id] = -INFINITY;
             }
         } else {
             labels[id] = value;
-            if (mode == Sort::Date && !order.isEmpty() && validDates == 0) {
-        error = QStringLiteral("日期格式「%1」未能解析任何行，未进行排序。").arg(format);
-        return false;
-    }
-    if (mode == Sort::Frequency)
+            if (mode == Sort::Frequency)
                 ++frequency[value];
         }
     }

@@ -107,7 +107,34 @@ std::shared_ptr<const PagedFile> resolveSourceFile(MainWindow* w, const QString&
         err = QStringLiteral("无法打开源文件（仅支持存在的 UTF-8 本地文件）。");
         return {};
     }
+    // 除首段外，额外抽检中段与尾段 UTF-8 有效性以尽早拒绝头部 ASCII、后部 GBK/二进制的文件
+    // （实际流式处理期间 streamLines 仍会对全文件每个字节做严格 UTF-8 校验）。
+    if (opened->size > 512 * 1024) {
+        const qint64 midOff = opened->size / 2;
+        const qint64 tailOff = std::max<qint64>(0, opened->size - 64 * 1024);
+        for (qint64 probeOff : {midOff, tailOff}) {
+            const auto sample = PagedFile::readSlice(path, probeOff, 64 * 1024);
+            if (!sample.error.isEmpty()) {
+                err = QStringLiteral("源文件非有效 UTF-8 文本（偏移 %1 校验失败），请先转码后再操作。").arg(probeOff);
+                return {};
+            }
+        }
+    }
     return opened;
+}
+
+bool confirmOutput(MainWindow* w, QWidget* dialog, const QString& path) {
+    const auto key = FileIO::canonicalPathKey(path);
+    for (int i = 0; i < w->tabCount(); ++i) {
+        const auto open = w->viewAt(i)->document()->filePath();
+        if (!open.isEmpty() && FileIO::canonicalPathKey(open) == key) {
+            QMessageBox::warning(dialog, QStringLiteral("输出文件"), QStringLiteral("目标已在编辑器中打开，请另选路径。"));
+            return false;
+        }
+    }
+    return !QFileInfo::exists(path) ||
+           QMessageBox::question(dialog, QStringLiteral("确认覆盖"), QStringLiteral("覆盖已有文件 %1？").arg(path),
+                                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
 }
 
 bool runWithProgress(MainWindow* w,
@@ -164,7 +191,7 @@ bool runWithProgress(MainWindow* w,
         return false;
     }
     outResult = std::move(*res);
-    return !*stop;
+    return outResult.ok || !*stop;
 }
 
 void showExternalSortDedupeDialog(MainWindow* w) {
@@ -258,7 +285,8 @@ void showExternalSortDedupeDialog(MainWindow* w) {
         }
     });
     QObject::connect(outBtn, &QPushButton::clicked, &dlg, [&]() {
-        const auto p = QFileDialog::getSaveFileName(&dlg, QStringLiteral("选择输出文件"), outEdit->text());
+        const auto p = QFileDialog::getSaveFileName(&dlg, QStringLiteral("选择输出文件"), outEdit->text(),
+                                                     {}, nullptr, QFileDialog::DontConfirmOverwrite);
         if (!p.isEmpty()) outEdit->setText(p);
     });
     QObject::connect(tmpBtn, &QPushButton::clicked, &dlg, [&]() {
@@ -279,6 +307,7 @@ void showExternalSortDedupeDialog(MainWindow* w) {
             QMessageBox::warning(&dlg, QStringLiteral("大文件处理"), err);
             return;
         }
+        if (!confirmOutput(w, &dlg, outPath)) return;
         const bool isSort = modeCombo->currentIndex() == 0;
         // 在 GUI 线程提取全部控件参数，禁止工作线程访问任何 QWidget。
         ExternalSortOptions sortOpts;
@@ -520,7 +549,8 @@ void showMergeFilesDialog(MainWindow* w) {
         delete list->takeItem(list->currentRow());
     });
     QObject::connect(outBtn, &QPushButton::clicked, &dlg, [&]() {
-        const auto p = QFileDialog::getSaveFileName(&dlg, QStringLiteral("选择合并输出文件"), outEdit->text());
+        const auto p = QFileDialog::getSaveFileName(&dlg, QStringLiteral("选择合并输出文件"), outEdit->text(),
+                                                     {}, nullptr, QFileDialog::DontConfirmOverwrite);
         if (!p.isEmpty()) outEdit->setText(p);
     });
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
@@ -534,6 +564,7 @@ void showMergeFilesDialog(MainWindow* w) {
             QMessageBox::warning(&dlg, QStringLiteral("合并文件"), QStringLiteral("请添加输入文件并指定输出路径。"));
             return;
         }
+        if (!confirmOutput(w, &dlg, opts.outputPath)) return;
         ExternalOpResult result;
         const bool completed = runWithProgress(
             w, QStringLiteral("合并文件"), QStringLiteral("正在流式合并文件（自动去除中间 UTF-8 BOM）…"),

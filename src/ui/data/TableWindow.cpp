@@ -199,7 +199,16 @@ class Sheet final : public QDialog {
         if (!ok)
             return;
         int c = column();
-        job("正在排序…", [=](Table& t, const Stop& s) { return t.sort(c, type, desc, format, s); });
+        job(
+            "正在排序…",
+            [=](Table& t, const Stop& s) { return t.sort(c, type, desc, format, s); },
+            false,
+            [this] {
+                if (model.table.lastSortInvalid > 0)
+                    state->setText(state->text() +
+                                   QString("  ·  注意：其中 %1 行无法按所选格式解析，已归于极端位置")
+                                       .arg(model.table.lastSortInvalid));
+            });
     }
     void stats() {
         const int c = column();

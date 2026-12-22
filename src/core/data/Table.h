@@ -26,6 +26,7 @@ class Table {
     char separator = ',';
     bool bom = false;
     int inconsistent = 0;
+    int lastSortInvalid = 0;
     bool open(const QString& path, char sep, const Stop& stop, std::function<void(Table)> preview = {});
     bool parse(QByteArray data, char sep, const Stop& stop, int chunkSize = 256 * 1024);
     int rows() const { return offsets.size(); }

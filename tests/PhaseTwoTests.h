@@ -7,6 +7,7 @@
 #include "ui/editor/ScintillaEditorView.h"
 #include "ui/MainWindow.h"
 #include "ui/editor/EditorTools.h"
+#include "ui/editor/FileOpenQueue.h"
 #include "ui/widgets/FindReplaceBar.h"
 #include "ui/ai/AiChatPane.h"
 #include "ai/client/AiService.h"
@@ -835,6 +836,14 @@ private slots:
         w.resize(1050,680);
         w.show();
         QElapsedTimer watch;
+        qint64 loaded = -1, attached = -1;
+        QObject probe;
+        auto* queue = w.findChild<FileOpenQueue*>();
+        QVERIFY(queue);
+        connect(queue, &FileOpenQueue::progress, &probe, [&](const QString& label) {
+            if (label.endsWith("100%")) loaded = watch.elapsed();
+        });
+        connect(w.documentManager(), &DocumentManager::documentOpened, &probe, [&] { attached = watch.elapsed(); });
         watch.start();
         w.requestOpenFile(path,false);
         QTRY_VERIFY_WITH_TIMEOUT(!w.isOpeningFile(),10000);
@@ -842,7 +851,7 @@ private slots:
         auto d=v->scintillaDocument();
         QVERIFY(d->isPaged());
         v->viewport()->repaint();
-        qInfo("disk=%dGB first=%lldms",gb,watch.elapsed());
+        qInfo("disk=%dGB first=%lldms loaderReady=%lldms attached=%lldms",gb,watch.elapsed(),loaded,attached);
         QTRY_COMPARE_WITH_TIMEOUT(d->indexedLines(),gb*10000000LL+1,150000);
         qInfo("index=%lldms",watch.restart());
         d->navigate(ScintillaDocument::PageAction::Line,gb*10000000LL+1);

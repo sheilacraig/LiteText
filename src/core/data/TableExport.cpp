@@ -96,14 +96,15 @@ bool Table::write(const Export& spec, const PagedFile::Sink& sink, const Stop& s
                 continue;
             }
             auto& dest = groups[key];
+            const int oldDestSize = int(dest.size());
             if (dest.size() < r.size())
                 dest.resize(r.size());
             for (int i = 0; i < r.size(); ++i)
-                if (i != a && !r[i].isEmpty()) {
-                    if (dest[i].isEmpty())
-                        dest[i] = r[i];
-                    else
+                if (i != a) {
+                    if (i < oldDestSize)
                         dest[i] += spec.argument + r[i];
+                    else
+                        dest[i] = r[i];
                 }
         }
         if (!put(header))

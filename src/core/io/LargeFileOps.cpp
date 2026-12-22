@@ -1,5 +1,7 @@
 #include "LargeFileOps.h"
 #include "FileIO.h"
+#include "FrequencyCounter.h"
+#include "Utf8Validator.h"
 #include "core/text/LiteralMatcher.h"
 
 #include <QDir>
@@ -8,9 +10,9 @@
 #include <QHash>
 #include <QLocale>
 #include <QRegularExpression>
-#include <QSaveFile>
 #include <QSet>
 #include <QStorageInfo>
+#include <QStringDecoder>
 #include <QTemporaryDir>
 #include <algorithm>
 #include <cmath>
@@ -26,6 +28,39 @@ constexpr qint64 kMaxLineBytes = 64 * 1024 * 1024;
 constexpr qint64 kMaxPatchAddedBytes = 64 * 1024 * 1024;
 constexpr qint64 kMaxPatchEdits = 200'000;
 constexpr int kMaxSplitParts = 10'000;
+
+// PagedFile 已剥离文件头。正文中任何位置的 U+FEFF 都必须保留，否则命中的字节位置会偏移。
+QString decodeBody(QByteArrayView bytes) {
+    QStringDecoder decoder(QStringDecoder::Utf8, QStringConverter::Flag::ConvertInitialBom |
+                                                 QStringConverter::Flag::Stateless);
+    return decoder.decode(bytes);
+}
+
+// 开始处理时锁定目标版本。写临时文件前、提交前都验证取消信号和输入版本。
+class GuardedOutput {
+public:
+    GuardedOutput(const QString& path, const std::atomic<bool>& stop)
+        : path_(path), expected_(FileIO::queryDiskMeta(path)), stop_(stop) {}
+
+    template<class Provider, class Check>
+    SaveResult save(bool bom, Provider&& provide, Check&& unchanged) const {
+        return FileIO::atomicSave(path_, bom, &expected_, provide, [&](SaveResult& err) {
+            if (!stop_ && unchanged() && !stop_) return true;
+            err.error = stop_ ? SaveError::Aborted : SaveError::ExternallyModified;
+            err.errorMessage = stop_ ? QStringLiteral("已取消") : QStringLiteral("源文件发生变化，未提交输出。");
+            return false;
+        });
+    }
+
+    template<class Provider>
+    SaveResult save(const PagedFile& file, Provider&& provide) const {
+        return save(file.bom, provide, [&] { return file.unchanged(); });
+    }
+private:
+    QString path_;
+    FileDiskMeta expected_;
+    const std::atomic<bool>& stop_;
+};
 
 struct LineView {
     qint64 byteStart = 0;
@@ -47,6 +82,7 @@ bool streamLines(const PagedFile& file,
     qint64 processed = 0;
     bool pendingCr = false;
     bool aborted = false;
+    Utf8StreamValidator utf8;
 
     auto emitLine = [&](qint64 startByte, QByteArrayView body, QByteArrayView eol) -> bool {
         LineView lv{startByte, lineNo++, body, eol};
@@ -59,6 +95,19 @@ bool streamLines(const PagedFile& file,
 
     const bool ok = file.stream(0, file.size, [&](const char* data, int n) {
         if (stop) return false;
+        // 严格校验全文件 UTF-8 与二进制 NUL，绝不在中途静默替换损字。
+        if (n > 0) {
+            if (std::memchr(data, '\0', size_t(n)) != nullptr) {
+                errorOut = QStringLiteral("偏移 %1 附近检测到二进制 NUL 字节，已中止操作以防静默损字。").arg(processed);
+                aborted = true;
+                return false;
+            }
+            if (!utf8.feed(reinterpret_cast<const uint8_t*>(data), size_t(n), processed)) {
+                errorOut = QStringLiteral("偏移 %1 检测到无效 UTF-8 字节序列，已中止操作以防静默损字。").arg(utf8.errorOffset());
+                aborted = true;
+                return false;
+            }
+        }
         int i = 0;
         if (pendingCr) {
             pendingCr = false;
@@ -142,56 +191,16 @@ bool streamLines(const PagedFile& file,
         if (errorOut.isEmpty()) errorOut = QStringLiteral("源文件已变化或读取失败。");
         return false;
     }
+    if (!utf8.finish(processed)) {
+        errorOut = QStringLiteral("文件末尾（偏移 %1）存在不完整的 UTF-8 字节序列，已中止操作以防静默损字。").arg(utf8.errorOffset());
+        return false;
+    }
     if (pendingCr) {
         if (!emitLine(carryStart, carry, "\r")) return false;
         carry.clear();
     } else if (!carry.isEmpty()) {
         if (!emitLine(carryStart, carry, {})) return false;
         carry.clear();
-    }
-    return true;
-}
-
-struct FilterCondition {
-    QRegularExpression regex;
-    QString literal;
-};
-
-bool compileFilterLevels(const data::Query& query, QVector<QVector<FilterCondition>>& levels, QString& error) {
-    QRegularExpression::PatternOptions options =
-        QRegularExpression::UseUnicodePropertiesOption | QRegularExpression::MultilineOption;
-    if (!query.sensitive) options |= QRegularExpression::CaseInsensitiveOption;
-    static const QString special = QStringLiteral("\\^$.|?*+()[]{}");
-    for (const auto& group : query.pattern.split(QStringLiteral("\n\n"), Qt::SkipEmptyParts)) {
-        QVector<FilterCondition> tests;
-        for (const auto& cond : group.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
-            QRegularExpression re(cond, options);
-            if (!re.isValid()) {
-                error = QStringLiteral("正则位置 %1 · %2").arg(re.patternErrorOffset()).arg(re.errorString());
-                return false;
-            }
-            const bool literal = query.sensitive && std::none_of(cond.cbegin(), cond.cend(),
-                                                                 [](QChar c) { return special.contains(c); });
-            tests.append(FilterCondition{std::move(re), literal ? cond : QString{}});
-        }
-        if (!tests.isEmpty()) levels.append(std::move(tests));
-    }
-    if (levels.isEmpty()) {
-        error = QStringLiteral("筛选条件为空");
-        return false;
-    }
-    return true;
-}
-
-bool matchFilterLevels(QStringView line, const QVector<QVector<FilterCondition>>& levels, bool any) {
-    for (const auto& tests : levels) {
-        auto matches = [&](const FilterCondition& c) {
-            if (!c.literal.isEmpty()) return line.contains(c.literal);
-            return c.regex.matchView(line).hasMatch();
-        };
-        const bool ok = any ? std::any_of(tests.cbegin(), tests.cend(), matches)
-                            : std::all_of(tests.cbegin(), tests.cend(), matches);
-        if (!ok) return false;
     }
     return true;
 }
@@ -231,12 +240,12 @@ SortKey makeSortKey(QByteArray raw, const ExternalSortOptions& opts) {
     k.raw = std::move(raw);
     if (opts.numeric) {
         bool ok = false;
-        const double v = QString::fromUtf8(k.raw).trimmed().toDouble(&ok);
+        const double v = decodeBody(k.raw).trimmed().toDouble(&ok);
         k.numValid = ok && std::isfinite(v);
         k.num = k.numValid ? v : -INFINITY;
     }
     if (!opts.caseSensitive) {
-        k.folded = QString::fromUtf8(k.raw).toCaseFolded();
+        k.folded = decodeBody(k.raw).toCaseFolded();
     }
     return k;
 }
@@ -303,11 +312,12 @@ LargeQueryResult LargeFileOps::queryPaged(const PagedFile& file,
         return result;
     }
     if (query.mode == data::Mode::Filter) {
-        QVector<QVector<FilterCondition>> levels;
-        if (!compileFilterLevels(query, levels, result.error)) return result;
+        data::CompiledFilter levels;
+        if (!data::compileFilter(query, levels, result.error)) return result;
         streamLines(file, stop, result.error, onProgress, [&](const LineView& lv) {
-            const QString lineStr = QString::fromUtf8(lv.body);
-            const bool matched = matchFilterLevels(lineStr, levels, query.any);
+            const QString lineStr = decodeBody(lv.body);
+            const bool matched = data::matchFilter(lineStr, levels, query.any, result.error);
+            if (!result.error.isEmpty()) return false;
             if (matched != query.exclude) {
                 if (result.count < hitLimit) {
                     LargeHit hit{lv.byteStart, lv.byteStart + lv.body.size(), lv.lineNumber, lineStr.left(256), {}};
@@ -343,9 +353,9 @@ LargeQueryResult LargeFileOps::queryPaged(const PagedFile& file,
         result.error = QStringLiteral("正则位置 %1 · %2").arg(re.patternErrorOffset()).arg(re.errorString());
         return result;
     }
-    QHash<QString, qint64> counts;
+    FrequencyCounter counts(stop, result);
     streamLines(file, stop, result.error, onProgress, [&](const LineView& lv) {
-        const QString lineStr = QString::fromUtf8(lv.body);
+        const QString lineStr = decodeBody(lv.body);
         auto it = re.globalMatch(lineStr);
         qsizetype lastChar = 0;
         qint64 bytePos = lv.byteStart;
@@ -358,13 +368,7 @@ LargeQueryResult LargeFileOps::queryPaged(const PagedFile& file,
             const auto begin = m.capturedStart(), end = m.capturedEnd();
             if (query.mode == data::Mode::Frequency) {
                 const QString key = m.captured();
-                if (!key.isEmpty()) {
-                    ++counts[query.sensitive ? key : key.toCaseFolded()];
-                    if (counts.size() > 2'000'000) {
-                        result.error = QStringLiteral("唯一词条超过 200 万上限，请缩小正则范围。");
-                        return false;
-                    }
-                }
+                if (!counts.add(query.sensitive ? key : key.toCaseFolded())) return false;
                 continue;
             }
             bytePos += QStringView(lineStr).sliced(lastChar, begin - lastChar).toUtf8().size();
@@ -399,22 +403,7 @@ LargeQueryResult LargeFileOps::queryPaged(const PagedFile& file,
         return true;
     });
     if (!result.error.isEmpty()) return result;
-    if (query.mode == data::Mode::Frequency) {
-        auto keys = counts.keys();
-        std::sort(keys.begin(), keys.end(), [&](const QString& a, const QString& b) {
-            return counts.value(a) == counts.value(b) ? a < b : counts.value(a) > counts.value(b);
-        });
-        result.count = keys.size();
-        for (const auto& k : keys) {
-            const QByteArray line = (QString::number(counts.value(k)) + QLatin1Char('\t') + k + QLatin1Char('\n')).toUtf8();
-            if (extractByteLimit <= 0 || result.extracted.size() + line.size() <= extractByteLimit) {
-                result.extracted.append(line);
-            } else {
-                result.truncated = true;
-                break;
-            }
-        }
-    }
+    if (query.mode == data::Mode::Frequency) counts.finish(extractByteLimit);
     return result;
 }
 
@@ -424,6 +413,7 @@ ExternalOpResult LargeFileOps::filterToFile(const PagedFile& file,
                                             const std::atomic<bool>& stop,
                                             const Progress& onProgress) {
     ExternalOpResult res;
+    const GuardedOutput output(outputPath, stop);
     if (FileIO::canonicalPathKey(file.path) == FileIO::canonicalPathKey(outputPath)) {
         res.error = QStringLiteral("导出目标不能与源文件相同。");
         return res;
@@ -432,10 +422,10 @@ ExternalOpResult LargeFileOps::filterToFile(const PagedFile& file,
         res.error = QStringLiteral("源文件已变化，请重新加载。");
         return res;
     }
-    QVector<QVector<FilterCondition>> levels;
+    data::CompiledFilter levels;
     QRegularExpression extractRe;
     if (query.mode == data::Mode::Filter) {
-        if (!compileFilterLevels(query, levels, res.error)) return res;
+        if (!data::compileFilter(query, levels, res.error)) return res;
     } else if (query.mode == data::Mode::Extract) {
         QRegularExpression::PatternOptions options =
             QRegularExpression::UseUnicodePropertiesOption | QRegularExpression::MultilineOption;
@@ -450,7 +440,7 @@ ExternalOpResult LargeFileOps::filterToFile(const PagedFile& file,
         return res;
     }
 
-    auto saved = FileIO::atomicSave(outputPath, file.bom, nullptr, [&](const auto& writeChunk) {
+    auto saved = output.save(file, [&](const auto& writeChunk) {
         QByteArray outBuf;
         outBuf.reserve(512 * 1024);
         auto flush = [&] {
@@ -461,9 +451,10 @@ ExternalOpResult LargeFileOps::filterToFile(const PagedFile& file,
         };
         const bool ok = streamLines(file, stop, res.error, onProgress, [&](const LineView& lv) {
             ++res.inputLines;
-            const QString lineStr = QString::fromUtf8(lv.body);
+            const QString lineStr = decodeBody(lv.body);
             if (query.mode == data::Mode::Filter) {
-                const bool matched = matchFilterLevels(lineStr, levels, query.any);
+                const bool matched = data::matchFilter(lineStr, levels, query.any, res.error);
+                if (!res.error.isEmpty()) return false;
                 if (matched != query.exclude) {
                     ++res.outputLines;
                     outBuf.append(lv.body.constData(), lv.body.size());
@@ -489,7 +480,7 @@ ExternalOpResult LargeFileOps::filterToFile(const PagedFile& file,
         });
         return ok && flush();
     });
-    if (saved.error != SaveError::None || !res.error.isEmpty() || stop) {
+    if (saved.error != SaveError::None || !res.error.isEmpty()) {
         if (res.error.isEmpty()) res.error = stop ? QStringLiteral("已取消") : saved.errorMessage;
         return res;
     }
@@ -506,6 +497,7 @@ LargeReplaceResult LargeFileOps::replaceAll(const PagedFile& file,
                                             const std::atomic<bool>& stop,
                                             const Progress& onProgress) {
     LargeReplaceResult res;
+    const GuardedOutput output(outputPath, stop);
     if (pattern.isEmpty()) {
         res.error = QStringLiteral("查找内容不能为空。");
         return res;
@@ -701,8 +693,12 @@ LargeReplaceResult LargeFileOps::replaceAll(const PagedFile& file,
         // 正则全文件替换（按行流式执行）
         qint64 lastOrig = 0;
         const bool ok = streamLines(file, stop, res.error, onProgress, [&](const LineView& lv) {
-            const QString lineStr = QString::fromUtf8(lv.body);
+            const QString lineStr = decodeBody(lv.body);
             auto it = re.globalMatch(lineStr);
+            if (!it.isValid()) {
+                res.error = QStringLiteral("正则匹配中止，请简化表达式");
+                return false;
+            }
             if (!it.hasNext()) {
                 if (toFile) {
                     if (!writeOut(lv.body.constData(), lv.body.size())) return false;
@@ -758,8 +754,8 @@ LargeReplaceResult LargeFileOps::replaceAll(const PagedFile& file,
     };
 
     if (toFile) {
-        const auto saved = FileIO::atomicSave(outputPath, file.bom, nullptr, runPipeline);
-        if ((saved.error != SaveError::None || stop) && res.error.isEmpty())
+        const auto saved = output.save(file, runPipeline);
+        if (saved.error != SaveError::None && res.error.isEmpty())
             res.error = stop ? QStringLiteral("已取消") : saved.errorMessage;
         return res;
     }
@@ -786,6 +782,7 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
                                             const std::atomic<bool>& stop,
                                             const Progress& onProgress) {
     ExternalOpResult res;
+    const GuardedOutput output(outputPath, stop);
     if (FileIO::canonicalPathKey(file.path) == FileIO::canonicalPathKey(outputPath)) {
         res.error = QStringLiteral("输出文件不能与源文件相同。");
         return res;
@@ -883,7 +880,7 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
     // 全部数据在单个内存批次内：零临时文件直接写出。
     if (runFiles.isEmpty()) {
         sortRun();
-        const auto saved = FileIO::atomicSave(outputPath, file.bom, nullptr, [&](const auto& writeChunk) {
+        const auto saved = output.save(file, [&](const auto& writeChunk) {
             QByteArray buf;
             buf.reserve(512 * 1024);
             auto flush = [&] {
@@ -902,7 +899,7 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
             if (!run.empty() && hadTrailingEol) buf.append(defaultEol);
             return flush();
         });
-        if (saved.error != SaveError::None || !res.error.isEmpty() || stop) {
+        if (saved.error != SaveError::None || !res.error.isEmpty()) {
             if (res.error.isEmpty()) res.error = stop ? QStringLiteral("已取消") : saved.errorMessage;
             return res;
         }
@@ -993,7 +990,7 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
         ++passId;
     }
 
-    const auto saved = FileIO::atomicSave(outputPath, file.bom, nullptr, [&](const auto& writeChunk) {
+    const auto saved = output.save(file, [&](const auto& writeChunk) {
         std::vector<std::unique_ptr<QFile>> inputs;
         struct HeapItem {
             int idx;
@@ -1055,7 +1052,7 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
         if (res.outputLines > 0 && hadTrailingEol) outBuf.append(defaultEol);
         return flush();
     });
-    if (saved.error != SaveError::None || !res.error.isEmpty() || stop) {
+    if (saved.error != SaveError::None || !res.error.isEmpty()) {
         if (res.error.isEmpty()) res.error = stop ? QStringLiteral("已取消") : saved.errorMessage;
         return res;
     }
@@ -1069,6 +1066,7 @@ ExternalOpResult LargeFileOps::dedupeExternal(const PagedFile& file,
                                               const std::atomic<bool>& stop,
                                               const Progress& onProgress) {
     ExternalOpResult res;
+    const GuardedOutput output(outputPath, stop);
     if (FileIO::canonicalPathKey(file.path) == FileIO::canonicalPathKey(outputPath)) {
         res.error = QStringLiteral("输出文件不能与源文件相同。");
         return res;
@@ -1085,7 +1083,7 @@ ExternalOpResult LargeFileOps::dedupeExternal(const PagedFile& file,
 
     const qint64 budget = std::max<qint64>(4 * 1024, options.memoryBudgetBytes);
     auto makeKey = [&](QByteArrayView body) -> QByteArray {
-        return options.caseSensitive ? body.toByteArray() : QString::fromUtf8(body).toCaseFolded().toUtf8();
+        return options.caseSensitive ? body.toByteArray() : decodeBody(body).toCaseFolded().toUtf8();
     };
 
     // 快速路径：先尝试在内存预算内单遍保序去重；一旦超过预算则平滑切换到外部哈希分桶。
@@ -1094,7 +1092,7 @@ ExternalOpResult LargeFileOps::dedupeExternal(const PagedFile& file,
         QSet<QByteArray> seen;
         qint64 approxBytes = 0;
         qint64 inLines = 0, outLines = 0;
-        const auto saved = FileIO::atomicSave(outputPath, file.bom, nullptr, [&](const auto& writeChunk) {
+        const auto saved = output.save(file, [&](const auto& writeChunk) {
             QByteArray outBuf;
             outBuf.reserve(512 * 1024);
             auto flush = [&] {
@@ -1125,7 +1123,7 @@ ExternalOpResult LargeFileOps::dedupeExternal(const PagedFile& file,
         if (!spilled) {
             res.inputLines = inLines;
             res.outputLines = outLines;
-            if (saved.error != SaveError::None || !res.error.isEmpty() || stop) {
+            if (saved.error != SaveError::None || !res.error.isEmpty()) {
                 if (res.error.isEmpty()) res.error = stop ? QStringLiteral("已取消") : saved.errorMessage;
                 return res;
             }
@@ -1192,6 +1190,169 @@ ExternalOpResult LargeFileOps::dedupeExternal(const PagedFile& file,
     // 若单桶唯一键超出内存预算，自动用新哈希种子递归再分区（最多 4 层），保证 20–50 GB 高基数仍严守内存上限。
     std::vector<uint64_t> dupBits(static_cast<size_t>((totalLines + 63) / 64), 0);
     int subSeq = 0;
+    // 深度上限兜底：按 (key, lineIdx) 外部归并排序去重，确保即便极端哈希碰撞也严格遵守内存预算。
+    auto dedupeBucketByExternalSort = [&](QFile& bf) -> bool {
+        if (!bf.seek(0)) {
+            res.error = QStringLiteral("临时哈希桶重读失败。");
+            return false;
+        }
+        struct Rec {
+            quint64 lineIdx = 0;
+            QByteArray key;
+        };
+        auto recLess = [](const Rec& a, const Rec& b) {
+            const int c = a.key.compare(b.key);
+            return c != 0 ? (c < 0) : (a.lineIdx < b.lineIdx);
+        };
+        QStringList sortRuns;
+        std::vector<Rec> batch;
+        qint64 batchBytes = 0;
+        auto spillBatch = [&]() -> bool {
+            if (batch.empty()) return true;
+            std::sort(batch.begin(), batch.end(), recLess);
+            const QString rp = tempDir.filePath(QStringLiteral("fb_%1_%2.bin").arg(++subSeq).arg(sortRuns.size()));
+            QFile out(rp);
+            if (!out.open(QIODevice::WriteOnly)) {
+                res.error = QStringLiteral("无法写入去重兜底分块：%1").arg(out.errorString());
+                return false;
+            }
+            for (const auto& rec : batch) {
+                const quint32 l = quint32(rec.key.size());
+                if (out.write(reinterpret_cast<const char*>(&rec.lineIdx), sizeof(rec.lineIdx)) != sizeof(rec.lineIdx) ||
+                    out.write(reinterpret_cast<const char*>(&l), sizeof(l)) != sizeof(l) ||
+                    (l > 0 && out.write(rec.key.constData(), qint64(l)) != qint64(l))) {
+                    res.error = QStringLiteral("写入去重兜底分块失败：%1").arg(out.errorString());
+                    return false;
+                }
+            }
+            out.close();
+            res.tempPeakBytes = std::max(res.tempPeakBytes, tempBytes + QFileInfo(rp).size());
+            sortRuns.append(rp);
+            batch.clear();
+            batchBytes = 0;
+            return true;
+        };
+        quint64 lineIdx = 0;
+        quint32 len = 0;
+        while (true) {
+            if (stop) { res.error = QStringLiteral("已取消"); return false; }
+            const qint64 nIdx = bf.read(reinterpret_cast<char*>(&lineIdx), sizeof(lineIdx));
+            if (nIdx == 0 && bf.atEnd() && bf.error() == QFileDevice::NoError) break;
+            if (nIdx != sizeof(lineIdx) || bf.read(reinterpret_cast<char*>(&len), sizeof(len)) != sizeof(len) ||
+                qint64(len) > kMaxLineBytes) {
+                res.error = QStringLiteral("临时哈希桶数据损坏。");
+                return false;
+            }
+            QByteArray k(qsizetype(len), Qt::Uninitialized);
+            if (len > 0 && bf.read(k.data(), qint64(len)) != qint64(len)) {
+                res.error = QStringLiteral("临时哈希桶数据损坏。");
+                return false;
+            }
+            batchBytes += k.size() + qint64(sizeof(Rec)) + 32;
+            batch.push_back({lineIdx, std::move(k)});
+            if (batchBytes >= budget && !spillBatch()) return false;
+        }
+        if (!spillBatch()) return false;
+        auto cleanupRuns = [&] {
+            for (const auto& rp : sortRuns) QFile::remove(rp);
+        };
+        auto readRec = [&](QFile& rf, Rec& out, bool& ioErr) -> bool {
+            const qint64 nIdx = rf.read(reinterpret_cast<char*>(&out.lineIdx), sizeof(out.lineIdx));
+            if (nIdx == 0 && rf.atEnd() && rf.error() == QFileDevice::NoError) return false;
+            quint32 l = 0;
+            if (nIdx != sizeof(out.lineIdx) || rf.read(reinterpret_cast<char*>(&l), sizeof(l)) != sizeof(l) ||
+                qint64(l) > kMaxLineBytes) {
+                ioErr = true;
+                return false;
+            }
+            out.key.resize(qsizetype(l));
+            if (l > 0 && rf.read(out.key.data(), qint64(l)) != qint64(l)) {
+                ioErr = true;
+                return false;
+            }
+            return true;
+        };
+        // 若分块数超 64，先分轮归并缩减路数。
+        constexpr int kMaxFan = 64;
+        while (sortRuns.size() > kMaxFan) {
+            QStringList next;
+            for (int st = 0; st < sortRuns.size(); st += kMaxFan) {
+                const int ed = std::min<int>(int(sortRuns.size()), st + kMaxFan);
+                if (ed - st == 1) { next.append(sortRuns[st]); continue; }
+                const QString mp = tempDir.filePath(QStringLiteral("fbm_%1.bin").arg(++subSeq));
+                QFile mout(mp);
+                if (!mout.open(QIODevice::WriteOnly)) { cleanupRuns(); res.error = QStringLiteral("无法创建去重归并分块。"); return false; }
+                struct HItem { int idx; Rec rec; };
+                auto hcmp = [&](const HItem& a, const HItem& b) { return recLess(b.rec, a.rec); };
+                std::priority_queue<HItem, std::vector<HItem>, decltype(hcmp)> pq(hcmp);
+                std::vector<std::unique_ptr<QFile>> ins;
+                for (int r = st; r < ed; ++r) {
+                    auto f = std::make_unique<QFile>(sortRuns[r]);
+                    if (!f->open(QIODevice::ReadOnly)) { cleanupRuns(); res.error = QStringLiteral("无法读取去重归并分块。"); return false; }
+                    Rec rec;
+                    bool ioErr = false;
+                    if (readRec(*f, rec, ioErr)) pq.push({r - st, std::move(rec)});
+                    if (ioErr) { cleanupRuns(); res.error = QStringLiteral("去重归并分块损坏。"); return false; }
+                    ins.push_back(std::move(f));
+                }
+                while (!pq.empty()) {
+                    if (stop) { cleanupRuns(); res.error = QStringLiteral("已取消"); return false; }
+                    HItem top = std::move(const_cast<HItem&>(pq.top()));
+                    pq.pop();
+                    const quint32 l = quint32(top.rec.key.size());
+                    if (mout.write(reinterpret_cast<const char*>(&top.rec.lineIdx), sizeof(top.rec.lineIdx)) != sizeof(top.rec.lineIdx) ||
+                        mout.write(reinterpret_cast<const char*>(&l), sizeof(l)) != sizeof(l) ||
+                        (l > 0 && mout.write(top.rec.key.constData(), qint64(l)) != qint64(l))) {
+                        cleanupRuns(); res.error = QStringLiteral("写入去重归并分块失败。"); return false;
+                    }
+                    Rec nr;
+                    bool ioErr = false;
+                    if (readRec(*ins[size_t(top.idx)], nr, ioErr)) pq.push({top.idx, std::move(nr)});
+                    if (ioErr) { cleanupRuns(); res.error = QStringLiteral("去重归并分块损坏。"); return false; }
+                }
+                mout.close();
+                ins.clear();
+                for (int r = st; r < ed; ++r) QFile::remove(sortRuns[r]);
+                next.append(mp);
+            }
+            sortRuns = std::move(next);
+        }
+        struct HItem { int idx; Rec rec; };
+        auto hcmp = [&](const HItem& a, const HItem& b) { return recLess(b.rec, a.rec); };
+        std::priority_queue<HItem, std::vector<HItem>, decltype(hcmp)> pq(hcmp);
+        std::vector<std::unique_ptr<QFile>> ins;
+        for (int r = 0; r < sortRuns.size(); ++r) {
+            auto f = std::make_unique<QFile>(sortRuns[r]);
+            if (!f->open(QIODevice::ReadOnly)) { cleanupRuns(); res.error = QStringLiteral("无法读取去重兜底分块。"); return false; }
+            Rec rec;
+            bool ioErr = false;
+            if (readRec(*f, rec, ioErr)) pq.push({r, std::move(rec)});
+            if (ioErr) { cleanupRuns(); res.error = QStringLiteral("去重兜底分块损坏。"); return false; }
+            ins.push_back(std::move(f));
+        }
+        bool hasPrev = false;
+        QByteArray prevKey;
+        while (!pq.empty()) {
+            if (stop) { cleanupRuns(); res.error = QStringLiteral("已取消"); return false; }
+            HItem top = std::move(const_cast<HItem&>(pq.top()));
+            pq.pop();
+            if (hasPrev && prevKey == top.rec.key) {
+                if (top.rec.lineIdx < quint64(totalLines))
+                    dupBits[size_t(top.rec.lineIdx >> 6)] |= (uint64_t{1} << (top.rec.lineIdx & 63));
+            } else {
+                prevKey = std::move(top.rec.key);
+                hasPrev = true;
+            }
+            Rec nr;
+            bool ioErr = false;
+            if (readRec(*ins[size_t(top.idx)], nr, ioErr)) pq.push({top.idx, std::move(nr)});
+            if (ioErr) { cleanupRuns(); res.error = QStringLiteral("去重兜底分块损坏。"); return false; }
+        }
+        ins.clear();
+        cleanupRuns();
+        return true;
+    };
+
     std::function<bool(const QString&, int, size_t)> processBucket =
         [&](const QString& bucketPath, int depth, size_t seed) -> bool {
         if (stop) { res.error = QStringLiteral("已取消"); return false; }
@@ -1222,7 +1383,7 @@ ExternalOpResult LargeFileOps::dedupeExternal(const PagedFile& file,
             }
             if (!bucketSeen.contains(key)) {
                 seenBytes += key.size() + 48;
-                if (seenBytes > budget && depth < 4) {
+                if (seenBytes > budget) {
                     exceeded = true;
                     break;
                 }
@@ -1238,6 +1399,14 @@ ExternalOpResult LargeFileOps::dedupeExternal(const PagedFile& file,
         }
         bucketSeen.clear();
         bucketSeen.squeeze();
+        if (depth >= 4) {
+            res.usedExternalBucketFallback = true;
+            const bool fbOk = dedupeBucketByExternalSort(bf);
+            bf.close();
+            QFile::remove(bucketPath);
+            return fbOk;
+        }
+        ++res.subBucketSplits;
         if (!bf.seek(0)) {
             res.error = QStringLiteral("临时哈希桶重读失败。");
             return false;
@@ -1301,7 +1470,7 @@ ExternalOpResult LargeFileOps::dedupeExternal(const PagedFile& file,
 
     // Pass 3: 按原顺序流式写出所有非重复行。
     res.inputLines = totalLines;
-    const auto saved = FileIO::atomicSave(outputPath, file.bom, nullptr, [&](const auto& writeChunk) {
+    const auto saved = output.save(file, [&](const auto& writeChunk) {
         QByteArray outBuf;
         outBuf.reserve(512 * 1024);
         auto flush = [&] {
@@ -1320,7 +1489,7 @@ ExternalOpResult LargeFileOps::dedupeExternal(const PagedFile& file,
         });
         return ok && flush();
     });
-    if (saved.error != SaveError::None || !res.error.isEmpty() || stop) {
+    if (saved.error != SaveError::None || !res.error.isEmpty()) {
         if (res.error.isEmpty()) res.error = stop ? QStringLiteral("已取消") : saved.errorMessage;
         return res;
     }
@@ -1363,126 +1532,146 @@ ExternalOpResult LargeFileOps::splitFile(const PagedFile& file,
                                      ? std::max<qint64>(1, (file.size + options.value - 1) / options.value)
                                      : options.value;
 
-    int partNo = 0;
-    qint64 partBytes = 0;
-    qint64 partLines = 0;
-    std::unique_ptr<QSaveFile> currentOut;
-    QString currentPath;
-
-    auto closePart = [&]() -> bool {
-        if (!currentOut) return true;
-        if (!currentOut->commit()) {
-            res.error = QStringLiteral("提交拆分文件失败：%1").arg(currentOut->errorString());
-            currentOut.reset();
+    if (stem.contains('/') || stem.contains('\\') || ext.contains('/') || ext.contains('\\') ||
+        stem.contains(':') || ext.contains(':')) {
+        res.error = QStringLiteral("分片名称不能包含路径。");
+        return res;
+    }
+    // 同卷暂存，全部校验通过后才发布，不使用会覆盖已有文件的提交方式。
+    QDir dest(options.outputDir);
+    QTemporaryDir stage(dest.filePath(".litetext-split-XXXXXX"));
+    if (!stage.isValid()) {
+        res.error = QStringLiteral("无法创建拆分暂存目录。");
+        return res;
+    }
+    QStringList targets;
+    QFile part;
+    qint64 partBytes = 0, partLines = 0;
+    const QByteArray bom = options.preserveBom && file.bom ? QByteArray::fromHex("efbbbf") : QByteArray{};
+    auto finishPart = [&] {
+        if (!part.isOpen()) return true;
+        const bool ok = part.flush();
+        part.close();
+        if (!ok) res.error = QStringLiteral("分片写入失败：%1").arg(part.errorString());
+        return ok;
+    };
+    auto nextPart = [&] {
+        if (!finishPart()) return false;
+        if (targets.size() >= kMaxSplitParts) {
+            res.error = QStringLiteral("分片数量超过 %1 份。").arg(kMaxSplitParts);
             return false;
         }
-        res.outputFiles.append(currentPath);
-        currentOut.reset();
+        const auto number = QString::number(targets.size() + 1).rightJustified(3, '0');
+        const auto target = dest.filePath(stem + "_" + number + ext);
+        if (QFileInfo::exists(target) || QFileInfo(target).isSymLink()) {
+            res.error = QStringLiteral("分片已存在，未覆盖：%1").arg(target);
+            return false;
+        }
+        part.setFileName(stage.filePath(QString::number(targets.size())));
+        if (!part.open(QIODevice::WriteOnly | QIODevice::NewOnly) || part.write(bom) != bom.size()) {
+            res.error = QStringLiteral("无法写入暂存分片：%1").arg(part.errorString());
+            return false;
+        }
+        targets.append(target);
+        partBytes = partLines = 0;
         return true;
     };
 
-    auto openNextPart = [&]() -> bool {
-        if (!closePart()) return false;
-        if (partNo >= kMaxSplitParts) {
-            res.error = QStringLiteral("拆分生成的文件数超过上限（%1 份），已中止并清理部分产物。").arg(kMaxSplitParts);
-            return false;
-        }
-        ++partNo;
-        currentPath = QDir(options.outputDir).filePath(
-            QStringLiteral("%1_%2%3").arg(stem).arg(partNo, 3, 10, QLatin1Char('0')).arg(ext));
-        if (FileIO::canonicalPathKey(currentPath) == FileIO::canonicalPathKey(file.path)) {
-            res.error = QStringLiteral("拆分输出路径不能覆盖源文件。");
-            return false;
-        }
-        currentOut = std::make_unique<QSaveFile>(currentPath);
-        if (!currentOut->open(QIODevice::WriteOnly)) {
-            res.error = QStringLiteral("无法创建拆分文件：%1").arg(currentOut->errorString());
-            currentOut.reset();
-            return false;
-        }
-        partBytes = 0;
-        partLines = 0;
-        if (options.preserveBom && file.bom) {
-            static constexpr char kBom[3] = {'\xEF', '\xBB', '\xBF'};
-            if (currentOut->write(kBom, 3) != 3) {
-                res.error = QStringLiteral("写入拆分文件失败。");
+    // 只保留块尾未结束的 UTF-8 字符或 CR，避免为了拆分一条长行而缓存整行。
+    Utf8StreamValidator validator;
+    QByteArray pending;
+    qint64 processed = 0;
+    bool continuing = false;
+    const auto byBytes = options.mode == SplitMode::ByBytes;
+    auto writeSegment = [&](QByteArrayView bytes, bool endsLine) {
+        const bool rotate = !continuing && partBytes > 0 &&
+            ((options.mode == SplitMode::ByLines && partLines >= options.value) ||
+             (partBytes + bytes.size() > partByteLimit &&
+              (byBytes || (options.mode == SplitMode::ByParts && targets.size() < options.value))));
+        if ((!part.isOpen() || rotate) && !nextPart()) return false;
+        while (!bytes.isEmpty()) {
+            if (stop) return false;
+            qint64 take = bytes.size();
+            if (byBytes && take > partByteLimit - partBytes) {
+                take = partByteLimit - partBytes;
+                while (take && (static_cast<unsigned char>(bytes[take]) & 0xc0) == 0x80) --take;
+                if (take && bytes[take-1] == '\r' && bytes[take] == '\n') --take;
+                if (!take) {
+                    if (!partBytes) {
+                        res.error = QStringLiteral("分片大小不足以容纳一个 UTF-8 字符或 CRLF，请增大上限。");
+                        return false;
+                    }
+                    if (!nextPart()) return false;
+                    continue;
+                }
+            }
+            if (part.write(bytes.data(), take) != take) {
+                res.error = QStringLiteral("分片写入失败：%1").arg(part.errorString());
                 return false;
             }
+            partBytes += take;
+            bytes = bytes.sliced(take);
+        }
+        continuing = !endsLine;
+        if (endsLine) {
+            ++partLines;
+            ++res.inputLines;
         }
         return true;
     };
-
-    const bool ok = streamLines(file, stop, res.error, onProgress, [&](const LineView& lv) {
-        ++res.inputLines;
-        const qint64 lineTotal = lv.body.size() + lv.eol.size();
-        const bool needRotate = currentOut && (
-            (options.mode == SplitMode::ByLines && partLines >= options.value) ||
-            (options.mode == SplitMode::ByBytes && partBytes > 0 && partBytes + lineTotal > partByteLimit) ||
-            (options.mode == SplitMode::ByParts && partNo < options.value && partBytes > 0 && partBytes + lineTotal > partByteLimit));
-        if (!currentOut || needRotate) {
-            if (!openNextPart()) return false;
-        }
-        // 单行超过字节拆分上限时按 UTF-8 字符边界切分，绝不截断多字节码位。
-        if (options.mode == SplitMode::ByBytes && lineTotal > partByteLimit && partBytes == 0) {
-            QByteArray full;
-            full.reserve(qsizetype(lineTotal));
-            full.append(lv.body.constData(), lv.body.size());
-            full.append(lv.eol.constData(), lv.eol.size());
-            qint64 pos = 0;
-            while (pos < full.size()) {
-                if (stop) { res.error = QStringLiteral("已取消"); return false; }
-                if (pos > 0 && !openNextPart()) return false;
-                qint64 take = std::min<qint64>(partByteLimit, full.size() - pos);
-                if (pos + take < full.size()) {
-                    qint64 safe = take;
-                    while (safe > 0 && (static_cast<unsigned char>(full.at(qsizetype(pos + safe))) & 0xc0) == 0x80)
-                        --safe;
-                    if (safe > 0) take = safe;
-                }
-                if (currentOut->write(full.constData() + pos, take) != take) {
-                    res.error = QStringLiteral("写入拆分文件失败。");
-                    return false;
-                }
-                pos += take;
-                partBytes += take;
-            }
-            ++partLines;
-            ++res.outputLines;
-            return true;
-        }
-        if ((lv.body.size() > 0 && currentOut->write(lv.body.constData(), lv.body.size()) != lv.body.size()) ||
-            (lv.eol.size() > 0 && currentOut->write(lv.eol.constData(), lv.eol.size()) != lv.eol.size())) {
-            res.error = QStringLiteral("写入拆分文件失败：%1").arg(currentOut->errorString());
+    const bool ok = file.stream(0, file.size, [&](const char* data, int n) {
+        if (stop) return false;
+        if (std::memchr(data, 0, n) || !validator.feed(reinterpret_cast<const uint8_t*>(data), n, processed)) {
+            res.error = QStringLiteral("拆分源文件含无效 UTF-8 或空字节。");
             return false;
         }
-        partBytes += lineTotal;
-        ++partLines;
-        ++res.outputLines;
-        return true;
-    });
-
-    auto cleanupCommittedParts = [&] {
-        if (currentOut) {
-            currentOut->cancelWriting();
-            currentOut.reset();
+        processed += n;
+        pending.append(data, n);
+        qsizetype end = pending.size();
+        if (processed < file.size && end > 0) {
+            qsizetype lead = end - 1;
+            while (lead && (static_cast<unsigned char>(pending.at(lead)) & 0xc0) == 0x80) --lead;
+            const auto c = static_cast<unsigned char>(pending.at(lead));
+            const int width = c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+            if (end - lead < width || c == '\r') end = lead;
         }
-        for (const QString& p : res.outputFiles) QFile::remove(p);
-        res.outputFiles.clear();
-    };
-    if (!ok || stop) {
-        cleanupCommittedParts();
-        if (res.error.isEmpty()) res.error = QStringLiteral("已取消");
+        const auto chunk = QByteArrayView(pending).first(end);
+        qsizetype begin = 0;
+        for (qsizetype i = 0; i < end; ++i) {
+            if (chunk[i] != '\r' && chunk[i] != '\n') continue;
+            if (chunk[i] == '\r' && i + 1 < end && chunk[i+1] == '\n') ++i;
+            if (!writeSegment(chunk.sliced(begin, i + 1 - begin), true)) return false;
+            begin = i + 1;
+        }
+        if (begin < end && !writeSegment(chunk.sliced(begin), false)) return false;
+        pending.remove(0, end);
+        if (onProgress) onProgress(processed, file.size);
+        return !stop;
+    });
+    if (!ok || stop || !validator.finish(processed) || !finishPart() || !file.unchanged()) {
+        if (res.error.isEmpty()) res.error = stop ? QStringLiteral("已取消") : QStringLiteral("源文件变化、编码错误或读取失败。");
         return res;
     }
-    if (!closePart()) {
-        cleanupCommittedParts();
-        return res;
+    if (continuing) ++res.inputLines;
+    res.outputLines = res.inputLines;
+
+    // 发布期间若发生同名竞争，仅回收本次创建且尚未被外部修改的分片。
+    QVector<FileDiskMeta> published;
+    for (qsizetype i = 0; i < targets.size(); ++i) {
+        const auto staged = stage.filePath(QString::number(i));
+        if (stop || !file.unchanged() || !QFile::rename(staged, targets[i])) {
+            res.error = stop ? QStringLiteral("已取消") :
+                QStringLiteral("源文件变化或分片提交失败，未覆盖同名文件：%1").arg(targets[i]);
+            for (qsizetype j = 0; j < published.size(); ++j) {
+                if (FileIO::queryDiskMeta(targets[j]) != published[j] || !QFile::remove(targets[j]))
+                    res.outputFiles.append(targets[j]);
+            }
+            if (!res.outputFiles.isEmpty()) res.error += QStringLiteral(" 部分分片已变化或无法回收，请核对输出目录。");
+            return res;
+        }
+        published.append(FileIO::queryDiskMeta(targets[i]));
     }
-    if (!file.unchanged()) {
-        cleanupCommittedParts();
-        res.error = QStringLiteral("源文件在拆分期间发生变化。");
-        return res;
-    }
+    res.outputFiles = std::move(targets);
     res.ok = true;
     return res;
 }
@@ -1495,11 +1684,15 @@ ExternalOpResult LargeFileOps::mergeFiles(const MergeOptions& options,
         res.error = QStringLiteral("请选择要合并的源文件和输出路径。");
         return res;
     }
+    const GuardedOutput output(options.outputPath, stop);
+    QVector<FileDiskMeta> versions;
     const QString outKey = FileIO::canonicalPathKey(options.outputPath);
     qint64 totalBytes = 0;
     bool firstHasBom = false;
     for (int i = 0; i < options.inputPaths.size(); ++i) {
+        if (stop) { res.error = QStringLiteral("已取消"); return res; }
         const QString& p = options.inputPaths[i];
+        versions.append(FileIO::queryDiskMeta(p));
         if (FileIO::canonicalPathKey(p) == outKey) {
             res.error = QStringLiteral("合并目标不能与任一源文件相同。");
             return res;
@@ -1519,11 +1712,16 @@ ExternalOpResult LargeFileOps::mergeFiles(const MergeOptions& options,
     }
 
     qint64 doneBytes = 0;
-    const auto saved = FileIO::atomicSave(options.outputPath, firstHasBom, nullptr, [&](const auto& writeChunk) {
+    const auto saved = output.save(firstHasBom, [&](const auto& writeChunk) {
         std::vector<char> buf(static_cast<size_t>(FileIO::kStreamChunkSize));
         bool wroteAny = false;
         char lastByte = '\n';
-        for (const QString& p : options.inputPaths) {
+        for (qsizetype i = 0; i < options.inputPaths.size(); ++i) {
+            const auto& p = options.inputPaths[i];
+            if (FileIO::queryDiskMeta(p) != versions[i]) {
+                res.error = QStringLiteral("合并源文件已变化：%1").arg(p);
+                return false;
+            }
             if (stop) { res.error = QStringLiteral("已取消"); return false; }
             QFile f(p);
             if (!f.open(QIODevice::ReadOnly)) {
@@ -1558,11 +1756,20 @@ ExternalOpResult LargeFileOps::mergeFiles(const MergeOptions& options,
                 doneBytes += n;
                 if (onProgress) onProgress(doneBytes, totalBytes);
             }
+            if (f.error() != QFileDevice::NoError || f.pos() != versions[i].fileSize) {
+                res.error = QStringLiteral("合并时未完整读取源文件：%1").arg(p);
+                return false;
+            }
             ++res.inputLines;
         }
         return true;
+    }, [&] {
+        for (qsizetype i = 0; i < versions.size(); ++i) {
+            if (stop || FileIO::queryDiskMeta(options.inputPaths[i]) != versions[i]) return false;
+        }
+        return true;
     });
-    if (saved.error != SaveError::None || !res.error.isEmpty() || stop) {
+    if (saved.error != SaveError::None || !res.error.isEmpty()) {
         if (res.error.isEmpty()) res.error = stop ? QStringLiteral("已取消") : saved.errorMessage;
         return res;
     }

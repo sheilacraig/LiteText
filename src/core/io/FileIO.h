@@ -33,7 +33,8 @@ public:
         const QString& targetPath,
         bool writeBom,
         const FileDiskMeta* expectedDiskMeta,
-        const std::function<bool(const std::function<bool(const char*, int)>& writeChunk)>& provideChunks);
+        const std::function<bool(const std::function<bool(const char*, int)>& writeChunk)>& provideChunks,
+        const std::function<bool(SaveResult&)>& validateInputs = {});
 };
 
 } // namespace litetext

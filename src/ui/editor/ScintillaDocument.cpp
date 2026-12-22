@@ -49,6 +49,7 @@ ScintillaDocument::ScintillaDocument(QObject* parent)
 }
 
 ScintillaDocument::~ScintillaDocument() {
+    m_markWriteGen->fetch_add(1, std::memory_order_acq_rel);
     if (m_metricsCancel) m_metricsCancel->store(true, std::memory_order_relaxed);
 }
 
@@ -422,8 +423,9 @@ PreflightResult ScintillaDocument::loadFromFile(const QString& path, const FileL
 PreflightResult ScintillaDocument::attachLoadedFile(const QString& path, const PreflightResult& pre,
                                                    intptr_t docPointer) {
     if (pre.error != OpenError::None || !m_view) return pre;
-    auto source=pre.paged?PagedFile::open(path):PagedFile{};
-    if (!docPointer || (pre.paged && source.source!=pre.diskMeta)) {
+    // 首屏和 BOM 已在预检时读取，界面线程只核对版本，不再次打开大文件读取头部。
+    auto source = pre.paged ? PagedFile::fromInspected(path, pre.diskMeta, pre.encoding.hasBom) : PagedFile{};
+    if (!docPointer || (pre.paged && !source.unchanged())) {
         auto failed=pre;
         failed.error=OpenError::CannotOpen;
         failed.errorMessage=tr("文件在加载期间发生变化，已取消打开。");
@@ -456,14 +458,24 @@ PreflightResult ScintillaDocument::attachLoadedFile(const QString& path, const P
     m_view->send(SCI_GOTOPOS, 0);
     m_view->send(SCI_SETREADONLY, wasReadOnly ? 1 : 0);
 
-    if (m_filePath != path) {
+    if (pre.isSlice) {
         m_languageSelection = TextLanguage::Automatic;
         m_detectedLanguage = TextLanguage::PlainText;
         m_detectionVersion = 0;
+        m_filePath.clear();
+        m_untitledName = tr("%1 [切片 %2]").arg(QFileInfo(path).fileName()).arg(pre.sliceStart);
+        clearDraftIdentity();
+        m_diskMeta = {};
+    } else {
+        if (m_filePath != path) {
+            m_languageSelection = TextLanguage::Automatic;
+            m_detectedLanguage = TextLanguage::PlainText;
+            m_detectionVersion = 0;
+        }
+        m_filePath = path;
+        clearDraftIdentity();
+        m_diskMeta = pre.diskMeta;
     }
-    m_filePath = path;
-    clearDraftIdentity();
-    m_diskMeta = pre.diskMeta;
     ++m_contentVersion;
     m_batchEditing = false;
 

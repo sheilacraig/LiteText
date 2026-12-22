@@ -378,11 +378,11 @@ class SearchPanel final : public QDockWidget {
                                         *exportRes = LargeFileOps::replaceAll(
                                             *snap, q.pattern, q.replacement, true, q.sensitive, outPath, *exportToken);
                                     },
-                                    [this, exportToken, exportRes, outPath](bool exportOk) {
+                                    [this, exportRes, outPath](bool exportOk) {
                                         writing = false;
                                         busy(false);
                                         updateActions();
-                                        if (exportOk && !*exportToken && exportRes->error.isEmpty())
+                                        if (exportOk && exportRes->error.isEmpty())
                                             status->setText(QStringLiteral("已流式替换 %1 处并导出至 %2")
                                                                 .arg(exportRes->replacedCount)
                                                                 .arg(outPath));
@@ -544,11 +544,11 @@ class SearchPanel final : public QDockWidget {
                 [snap, query, outPath, token, res] {
                     *res = LargeFileOps::filterToFile(*snap, query, outPath, *token);
                 },
-                [this, token, res, outPath](bool ok) {
+                [this, res, outPath](bool ok) {
                     writing = false;
                     busy(false);
                     updateActions();
-                    if (ok && !*token && res->ok)
+                    if (ok && res->ok)
                         status->setText(QStringLiteral("已流式导出 %1 条至 %2").arg(res->outputLines).arg(outPath));
                     else
                         status->setText(res->error.isEmpty() ? QStringLiteral("流式导出取消或失败") : res->error);

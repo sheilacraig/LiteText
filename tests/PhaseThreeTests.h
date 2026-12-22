@@ -458,6 +458,7 @@ class PhaseThreeTests : public QObject {
             Table t;
             QVERIFY(t.parse("d,v\n2020-01-01,a\ninvalid,b\n1960-01-01,c\n", ',', stop));
             QVERIFY(t.sort(0, Sort::Date, false, "yyyy-MM-dd", stop));
+            QCOMPARE(t.lastSortInvalid, 1);
             QCOMPARE(t.cell(t.order[0], 0), QString("invalid"));
             QCOMPARE(t.cell(t.order[1], 0), QString("1960-01-01"));
             QCOMPARE(t.cell(t.order[2], 0), QString("2020-01-01"));
@@ -466,14 +467,15 @@ class PhaseThreeTests : public QObject {
             QVERIFY(!t.error.isEmpty());
 
             Table c;
-            QVERIFY(c.parse("k,v\n1,a\n1,b\n", ',', stop));
-            c.edit(2, 2, "extra");
+            QVERIFY(c.parse("k,v,w\n1,a,x\n1,,y\n1,c,z\n", ',', stop));
+            c.edit(2, 3, "extra");
             Export spec;
             spec.transform = Transform::Combine;
             spec.argument = "|";
             const auto combined = output(c, spec);
             QVERIFY(!combined.isEmpty());
-            QVERIFY(combined.contains(",extra\n"));
+            // 原有列保留空值占位（a||c 对应 x|y|z），扩展列首值不带多余前导分隔符
+            QVERIFY(combined.contains("1,a||c,x|y|z,extra"));
             QVERIFY(!combined.contains(",|extra"));
         }
 

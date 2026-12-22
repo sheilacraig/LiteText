@@ -306,7 +306,11 @@ bool ScintillaDocument::applyPagedFileEdit(PagedFile next) {
     }
     const auto before = pagedSnapshot();
     if (!before) return false;
-    m_pages->undo.append({*before, m_pages->capturedMarks ? m_pages->previousMarks : m_marks.spans()});
+    // 切换页面将清空控件的撤销栈。先把尚未换页的手工编辑作为一组，再记录全文操作。
+    if (m_view->send(SCI_GETMODIFY)) {
+        m_pages->undo.append({m_pages->file, m_pages->capturedMarks ? m_pages->previousMarks : m_marks.spans()});
+    }
+    m_pages->undo.append({*before, m_marks.spans()});
     m_marks.reset();
     m_markDirty = true;
     m_pages->redo.clear();

@@ -35,8 +35,15 @@ struct Source {
     EncodingInfo encoding;
     FileDiskMeta disk;
 };
+struct FilterCondition {
+    QRegularExpression expression;
+    QString literal;
+};
+using CompiledFilter = QVector<QVector<FilterCondition>>;
 Source loadText(const QString& path, const std::atomic<bool>& stop);
 QString expandReplacement(const QString& value, const QRegularExpressionMatch& match, QString& error);
+bool compileFilter(const Query& query, CompiledFilter& out, QString& error);
+bool matchFilter(QStringView line, const CompiledFilter& levels, bool any, QString& error);
 Result analyze(const QString& text, const Query& query, const std::atomic<bool>& stop, int limit = 5000,
                const QSet<int>& skipped = {}, RegexPreview* preview = nullptr);
 QString formatText(const QString& text, bool xml, QString& error,

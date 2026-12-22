@@ -64,7 +64,7 @@ public:
     bool removeDraftFile(const QString& draftId);
     // Detaches draftId from LiteText ownership & manifest WITHOUT deleting the file on disk
     // (critical when user Saves As directly onto the draft's own file path).
-    bool releaseDraftOwnership(const QString& draftId);
+    bool releaseDraftOwnership(const QString& draftId, bool removeMarksIfUnshared = false);
 
     bool saveSession(const DraftSession& session);
     // Read-only inspection of recoverable drafts (v2 manifest + read-only legacy v1 fallback).

@@ -22,12 +22,18 @@
 namespace litetext {
 
 PagedFile PagedFile::open(const QString& path) {
+    const auto source = FileIO::queryDiskMeta(path);
+    QFile input(path);
+    if (!source.exists || !input.open(QIODevice::ReadOnly)) return {};
+    return fromInspected(path, source, input.peek(3) == QByteArray::fromHex("efbbbf"));
+}
+
+PagedFile PagedFile::fromInspected(const QString& path, const FileDiskMeta& source, bool bom) {
+    if (!source.exists || source.fileSize < (bom ? 3 : 0)) return {};
     PagedFile file;
     file.path = path;
-    file.source = FileIO::queryDiskMeta(path);
-    QFile input(path);
-    if (!file.source.exists || !input.open(QIODevice::ReadOnly)) return {};
-    file.bom = input.peek(3) == QByteArray::fromHex("efbbbf");
+    file.source = source;
+    file.bom = bom;
     file.size = file.source.fileSize - (file.bom ? 3 : 0);
     if (file.size > 0) file.pieces.append({file.bom ? 3 : 0, file.size, {}});
     file.rebuildPieceIndex();
@@ -226,6 +232,13 @@ QByteArray PagedFile::read(qint64 start, qint64 length) const {
     return bytes;
 }
 
+static PagedFile::Page pageFromBlock(const QByteArray& block, qint64 size, qint64 first, qint64 last,
+                                     qint64 base, bool backward);
+
+PagedFile::Page PagedFile::firstPage(const QByteArray& prefix, qint64 payloadSize) {
+    return pageFromBlock(prefix, payloadSize, 0, std::min(payloadSize, windowSize), 0, false);
+}
+
 PagedFile::Page PagedFile::page(qint64 offset, bool backward) const {
     offset = std::clamp<qint64>(offset, 0, size);
     const auto first = backward ? std::max<qint64>(0, offset - windowSize) : offset;
@@ -233,9 +246,20 @@ PagedFile::Page PagedFile::page(qint64 offset, bool backward) const {
     const auto base = std::max<qint64>(first - 4, 0);
     const auto count = std::min(size, last + 4) - base;
     auto block = read(base, count);
-    Page result;
     if (block.size() != count || !unchanged()) {
+        Page result;
         result.error = QStringLiteral("源文件已变化或读取失败，请重新加载。");
+        return result;
+    }
+    return pageFromBlock(block, size, first, last, base, backward);
+}
+
+static PagedFile::Page pageFromBlock(const QByteArray& block, qint64 size, qint64 first, qint64 last,
+                                     qint64 base, bool backward) {
+    PagedFile::Page result;
+    const auto count = block.size();
+    if (size < 0 || count < std::min(size, last + 4) - base) {
+        result.error = QStringLiteral("读取分页数据不完整。");
         return result;
     }
     auto boundary = [&](qint64 i) {

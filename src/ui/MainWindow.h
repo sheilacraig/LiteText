@@ -7,9 +7,12 @@
 #include "core/storage/AppSettings.h"
 
 #include <QMainWindow>
+#include <QPair>
+#include <QPointer>
 #include <QVector>
 #include <memory>
 
+class QDockWidget;
 class QSplitter;
 class QTabWidget;
 class QToolBar;
@@ -140,6 +143,8 @@ private:
     ClosePhase m_closePhase = ClosePhase::Idle;
     quint64 m_closeRequest = 0;
     bool m_closeDraftsFlushedOk = true;
+    QVector<QPair<QPointer<QDockWidget>, bool>> m_closeDockStates;
+    bool m_closeModeBtnWasEnabled = true;
     QPushButton* m_cancelClose = nullptr;
 
     AppSettings m_appSettings;
