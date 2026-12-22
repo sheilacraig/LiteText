@@ -74,6 +74,7 @@ public:
     void cancelFileSearch();
     bool saveDiff(const QString& path);
     bool loadDiff(const QString& path);
+    bool applyPagedFileEdit(PagedFile next);
     void cancelPageTask();
     bool changeFormat(const EncodingInfo& encoding);
     static constexpr int64_t kLongLineThreshold = 256 * 1024;
@@ -139,6 +140,8 @@ public:
     void clearDraftIdentity() {
         m_draftId.clear();
         m_lastSavedDraftVersion = 0;
+        m_draftHash.clear();
+        m_draftHashVersion = 0;
     }
 
     // Editing helpers coordinated with view
@@ -157,6 +160,7 @@ signals:
     void selectionChanged();
     void languageChanged();
     void longLineModeChanged();
+    void markLayoutChanged();
 
 private:
     struct Pages {
@@ -183,13 +187,17 @@ private:
     TextMarks::Spans m_savingMarks;
     bool m_markDirty=false, m_markFonts=false, m_marksRendered=false;
     bool m_resettingText=false;
+    QString m_draftHash;
+    uint64_t m_draftHashVersion=0;
     QTimer m_markTimer;
+    SerialTaskQueue m_markTasks;
     QVector<TextMarks::Range> markSelection() const;
     int undoStep() const;
+    QString draftRevision();
     void loadMarks();
     void renderMarks();
     void persistMarks();
-    void writeMarks(const TextMarks::Spans& spans);
+    void writeMarks(const TextMarks::Spans& spans, bool isCurrent=true);
     void marksEdited();
     void trackSplice(int type,qint64 pos,qint64 length);
     std::unique_ptr<Pages> m_pages;

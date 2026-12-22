@@ -3,6 +3,7 @@
 #include "ThemePalette.h"
 
 #include <QString>
+#include <atomic>
 
 namespace litetext {
 
@@ -13,7 +14,8 @@ public:
                                  const QString& suggested,
                                  const ThemePalette& palette,
                                  QString& leftHtml,
-                                 QString& rightHtml);
+                                 QString& rightHtml,
+                                 const std::atomic<bool>* stop = nullptr);
 };
 
 } // namespace litetext

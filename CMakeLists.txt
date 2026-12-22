@@ -28,8 +28,10 @@ include(cmake/lexilla.cmake)
 # Layer 1: litetext_core (Pure core: Qt6::Core + Win32 only — ZERO Gui/Network)
 # ============================================================================
 add_library(litetext_core STATIC
+    src/core/data/Table.h
     src/core/data/Table.cpp
     src/core/data/TableExport.cpp
+    src/core/data/Query.h
     src/core/data/Query.cpp
     src/core/data/Structured.cpp
     src/core/async/SerialTaskQueue.h
@@ -46,12 +48,15 @@ add_library(litetext_core STATIC
     src/core/io/Utf8Validator.h
     src/core/io/Utf8Validator.cpp
     src/core/io/PagedFile.cpp
+    src/core/io/LargeFileOps.h
+    src/core/io/LargeFileOps.cpp
     src/core/io/TextCodec.cpp
     src/core/text/TextActions.cpp
     src/core/io/FileIO.h
     src/core/io/FileIO.cpp
     src/core/storage/AppPaths.h
     src/core/storage/AppPaths.cpp
+    src/core/storage/TextMarks.h
     src/core/storage/TextMarks.cpp
     src/core/storage/JsonConfigStore.h
     src/core/storage/JsonConfigStore.cpp
@@ -152,8 +157,10 @@ endif()
 # Layer 4: litetext_ui (Theme, Icons, Scintilla View/Doc, Modular Widgets & Dialogs)
 # ============================================================================
 add_library(litetext_ui STATIC
+    src/ui/data/DataTools.h
     src/ui/data/TableWindow.cpp
     src/ui/data/DataTools.cpp
+    src/ui/data/LargeFileTools.cpp
     src/ui/data/SearchPanel.cpp
     src/ui/data/Assistant.cpp
     src/ui/theme/ThemePalette.h
@@ -261,6 +268,7 @@ add_executable(LiteText_tests
     tests/LongLineTests.h
     tests/PhaseTwoTests.h
     tests/PhaseThreeTests.h
+    tests/PhaseFourTests.h
     tests/FindBarTests.h
     tests/ThemeTests.h
     tests/TestMain.cpp
@@ -281,6 +289,9 @@ set_tests_properties(AllTests PROPERTIES
 # ============================================================================
 add_executable(LiteText_data_bench bench/DataBench.cpp)
 target_link_libraries(LiteText_data_bench PRIVATE litetext_ui)
+
+add_executable(LiteText_large_bench bench/LargeFileBench.cpp)
+target_link_libraries(LiteText_large_bench PRIVATE litetext_ui)
 
 add_executable(LiteText_bench
     tests/MockAiServer.h

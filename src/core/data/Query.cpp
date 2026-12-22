@@ -78,7 +78,8 @@ static QString expand(const QString& value, const QRegularExpressionMatch& match
             ++i;
             continue;
         }
-        if (next.isDigit() || (c == '$' && next == '{')) {
+        auto isAsciiDigit = [](QChar ch) { return ch >= QLatin1Char('0') && ch <= QLatin1Char('9'); };
+        if (isAsciiDigit(next) || (c == '$' && next == '{')) {
             int index = -1;
             if (next == '{') {
                 int end = value.indexOf('}', i + 2);
@@ -87,16 +88,27 @@ static QString expand(const QString& value, const QRegularExpressionMatch& match
                     return {};
                 }
                 const auto name = value.mid(i + 2, end - i - 2);
-                bool numeric;
-                index = name.toInt(&numeric);
-                if (!numeric)
+                if (name.isEmpty()) {
+                    error = "替换表达式引用了不存在的捕获组";
+                    return {};
+                }
+                bool numeric = std::all_of(name.cbegin(), name.cend(), isAsciiDigit);
+                if (numeric) {
+                    index = name.toInt(&numeric);
+                    if (!numeric)
+                        index = -1;
+                } else {
                     index = match.regularExpression().namedCaptureGroups().indexOf(name);
+                }
                 i = end;
             } else {
                 int start = i + 1;
-                while (i + 1 < value.size() && value[i + 1].isDigit())
+                while (i + 1 < value.size() && isAsciiDigit(value[i + 1]))
                     ++i;
-                index = value.mid(start, i - start + 1).toInt();
+                bool ok = false;
+                index = value.mid(start, i - start + 1).toInt(&ok);
+                if (!ok)
+                    index = -1;
             }
             if (index < 0 || index > match.regularExpression().captureCount()) {
                 error = "替换表达式引用了不存在的捕获组";
@@ -116,6 +128,8 @@ static QString expand(const QString& value, const QRegularExpressionMatch& match
 static bool nearMatch(QStringView line, const QString& needle, int distance, const std::atomic<bool>& stop) {
     QVector<int> cost(needle.size() + 1);
     std::iota(cost.begin(), cost.end(), 0);
+    if (cost.last() <= distance)
+        return true;
     for (auto c : line) {
         if (stop)
             return false;

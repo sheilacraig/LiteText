@@ -12,6 +12,8 @@
 #include "ai/client/AiService.h"
 #include "MockAiServer.h"
 #include "core/storage/AppPaths.h"
+#include "core/storage/DraftStore.h"
+#include "ui/commands/CommandRegistry.h"
 #include "ui/theme/ThemeManager.h"
 #include <QMenu>
 #include <QScopeGuard>
@@ -1005,6 +1007,151 @@ private slots:
             QCOMPARE(v.document()->encoding().name,QString::fromLatin1(codec));
             v.document()->redo();
             QCOMPARE(v.document()->encoding().name,QString("UTF-8"));
+        }
+    }
+
+    void styleReviewFixes() {
+        QTemporaryDir dir;
+        const auto previous=AppPaths::portableBaseDir();
+        AppPaths::setPortableBaseDir(dir.path());
+        const auto cleanup=qScopeGuard([&]{ AppPaths::setPortableBaseDir(previous); });
+
+        // 1. 异步保存期间清空样式后，二次保存必须删除旧 sidecar 文件。
+        {
+            const auto path=dir.filePath("async_clear.txt");
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QCOMPARE(f.write("hello world"),11);
+            f.close();
+            ScintillaEditorView v;
+            QCOMPARE(v.loadFromFile(path).error,OpenError::None);
+            auto d=v.scintillaDocument();
+            d->setByteSelection(0,5);
+            d->applyMark(TextMarks::Bold);
+            const auto key="file:"+FileIO::canonicalPathKey(path);
+            QVERIFY(QFile::exists(TextMarks::storagePath(key)));
+            // 模拟后台保存快照捕获了带粗体的 v1，写盘期间正文编辑且清除了样式。
+            const auto v1=d->contentVersion();
+            const auto meta1=FileIO::queryDiskMeta(path);
+            d->captureSaveMetadata();
+            d->setByteSelection(0,5);
+            d->applyMark(TextMarks::Clear);
+            d->setByteSelection(11,11);
+            d->insertUtf8AtCaret("!");
+            QVERIFY(d->contentVersion()!=v1);
+            d->acceptSavedSnapshot(path,meta1,v1);
+            QVERIFY(QFile::exists(TextMarks::storagePath(key)));
+            QCOMPARE(d->saveToFile(path,false).error,SaveError::None);
+            QVERIFY(!QFile::exists(TextMarks::storagePath(key)));
+            ScintillaEditorView reopened;
+            QCOMPARE(reopened.loadFromFile(path).error,OpenError::None);
+            QVERIFY(reopened.scintillaDocument()->marks().isEmpty());
+        }
+
+        // 2. 只读模式下允许标注且 UI 撤销/重做可用；撤销历史面板遇样式不会中断；分屏同步字形样式。
+        {
+            MainWindow w(false);
+            w.disableDraftAutoSave();
+            w.resize(1050,680);
+            w.show();
+            auto* v=w.currentScintillaView();
+            auto d=v->scintillaDocument();
+            v->setInitialContent("abcdef",true);
+            d->setReadOnlyMode(true);
+            auto* undoAct=w.commandRegistry()->action(CommandId::EditUndo);
+            auto* redoAct=w.commandRegistry()->action(CommandId::EditRedo);
+            QVERIFY(!undoAct->isEnabled());
+            d->setByteSelection(0,3);
+            d->applyMark(TextMarks::Bold);
+            QVERIFY(d->canUndo());
+            QVERIFY(undoAct->isEnabled());
+            undoAct->trigger();
+            QVERIFY(d->marks().isEmpty());
+            QVERIFY(!undoAct->isEnabled());
+            QVERIFY(redoAct->isEnabled());
+            redoAct->trigger();
+            QVERIFY(d->hasMark(TextMarks::Bold));
+            d->setReadOnlyMode(false);
+
+            // 分屏后切换字形样式，副视图应更新字形样式表。
+            d->undo();
+            w.editorTools()->split(Qt::Horizontal,w.currentTabIndex());
+            auto* second=w.findChild<ScintillaEditBase*>("comparisonView");
+            QVERIFY(second);
+            d->setByteSelection(0,3);
+            d->applyMark(TextMarks::Bold);
+            QCOMPARE(second->send(SCI_INDICATORVALUEAT,13,0),1);
+            QCOMPARE(second->send(SCI_STYLEGETBOLD,160),1);
+            w.editorTools()->unsplit();
+
+            // 撤销历史面板跨越样式步仍能回到目标状态。
+            d->setByteSelection(6,6);
+            d->insertUtf8AtCaret("1");
+            d->setByteSelection(0,2);
+            d->applyMark(TextMarks::Italic);
+            d->setByteSelection(7,7);
+            d->insertUtf8AtCaret("2");
+            d->setByteSelection(0,2);
+            d->applyMark(TextMarks::Underline);
+            QTimer::singleShot(20,&w,[&] {
+                auto* dlg=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                if (!dlg) return;
+                if (auto* history=dlg->findChild<QListWidget*>()) history->setCurrentRow(0);
+                dlg->accept();
+            });
+            bool triggered=false;
+            for (auto* a:w.findChildren<QAction*>()) {
+                if (a->text()==QStringLiteral("撤销历史…")) { a->trigger(); triggered=true; break; }
+            }
+            QVERIFY(triggered);
+            QCOMPARE(d->allBytes(),QByteArray("abcdef"));
+        }
+
+        // 3. 草稿删除时同步清理对应样式 sidecar 文件。
+        {
+            DraftStore store(dir.filePath("drafts"));
+            const auto id=DraftStore::generateDraftId();
+            QVERIFY(store.saveDraftContent(id,"draft body"));
+            ScintillaEditorView v;
+            auto d=v.scintillaDocument();
+            d->setInitialContent("draft body",true);
+            d->setDraftId(id);
+            d->setByteSelection(0,5);
+            d->applyMark(TextMarks::Bold);
+            d->markDraftPersisted(d->contentVersion());
+            const auto sidecar=TextMarks::storagePath("draft:"+id);
+            QVERIFY(QFile::exists(sidecar));
+            store.removeDraftFile(id);
+            QVERIFY(!QFile::exists(sidecar));
+        }
+
+        // 4. 分页模式在页面内撤销回保存点后新加的标注，跨页撤销时不得丢失。
+        {
+            const auto big=dir.filePath("paged_marks.txt");
+            QFile f(big);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            const auto chunk=QByteArray("0123456789\n").repeated(100000);
+            for (int i=0;i<92;++i) QCOMPARE(f.write(chunk),chunk.size());
+            f.close();
+            ScintillaEditorView v;
+            QCOMPARE(v.loadFromFile(big).error,OpenError::None);
+            auto d=v.scintillaDocument();
+            QVERIFY(d->isPaged());
+            d->setByteSelection(0,4);
+            d->applyMark(TextMarks::Bold);
+            d->setByteSelection(0,0);
+            d->insertUtf8AtCaret("tmp");
+            d->undo();
+            QVERIFY(!d->isModified());
+            d->setByteSelection(0,4);
+            d->applyMark(TextMarks::Italic);
+            d->setByteSelection(0,0);
+            d->insertUtf8AtCaret("X");
+            d->navigate(ScintillaDocument::PageAction::Previous,d->totalBytes());
+            QTRY_VERIFY(d->pageStart()>1000000);
+            d->undo();
+            QCOMPARE(d->marks().size(),1);
+            QCOMPARE(d->marks().first().style.flags,TextMarks::Bold|TextMarks::Italic);
         }
     }
 };

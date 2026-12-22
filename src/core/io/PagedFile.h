@@ -38,7 +38,14 @@ public:
     qint64 size = 0;
 
     static PagedFile open(const QString& path);
+    static Page readSlice(const QString& path, qint64 offset, qint64 length);
+    static QString indexCachePath(const QString& path);
+    QString indexCachePath() const { return indexCachePath(path); }
+    bool valid() const { return source.exists && !path.isEmpty(); }
     bool unchanged() const;
+    bool isUnmodifiedDisk() const { return pieces.size() == 1 && pieces.first().added.isEmpty() && unchanged(); }
+    bool loadIndexCache(Index& out) const;
+    bool saveIndexCache(const Index& idx) const;
     bool stream(qint64 start, qint64 length, const Sink& sink) const;
     QByteArray read(qint64 start, qint64 length) const;
     Page page(qint64 offset, bool backward = false) const;

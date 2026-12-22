@@ -13,7 +13,8 @@ namespace {
 template <typename Token>
 QVector<DiffSegment> lcsDiffTokens(const QVector<Token>& a,
                                    const QVector<Token>& b,
-                                   const std::function<QString(const Token&)>& toStr) {
+                                   const std::function<QString(const Token&)>& toStr,
+                                   const std::atomic<bool>* stop) {
     const int n = static_cast<int>(a.size());
     const int m = static_cast<int>(b.size());
 
@@ -56,6 +57,7 @@ QVector<DiffSegment> lcsDiffTokens(const QVector<Token>& a,
         };
 
         for (int i = midN - 1; i >= 0; --i) {
+            if (stop && stop->load(std::memory_order_relaxed)) return {};
             for (int j = midM - 1; j >= 0; --j) {
                 if (a[prefix + i] == b[prefix + j]) {
                     at(i, j) = at(i + 1, j + 1) + 1;
@@ -88,7 +90,9 @@ QVector<DiffSegment> lcsDiffTokens(const QVector<Token>& a,
 
 } // namespace
 
-QVector<DiffSegment> DiffEngine::compute(const QString& original, const QString& suggested) {
+QVector<DiffSegment> DiffEngine::compute(const QString& original, const QString& suggested,
+                                         const std::atomic<bool>* stop) {
+    if (stop && stop->load(std::memory_order_relaxed)) return {};
     if (original == suggested) {
         return original.isEmpty()
             ? QVector<DiffSegment>{}
@@ -97,12 +101,13 @@ QVector<DiffSegment> DiffEngine::compute(const QString& original, const QString&
     if (original.size() <= 3000 && suggested.size() <= 3000) {
         const auto a = GraphemeUtils::splitGraphemes(original);
         const auto b = GraphemeUtils::splitGraphemes(suggested);
-        return lcsDiffTokens<QString>(a, b, [](const QString& s) { return s; });
+        return lcsDiffTokens<QString>(a, b, [](const QString& s) { return s; }, stop);
     }
-    auto splitKeepNewline = [](const QString& s) {
+    auto splitKeepNewline = [stop](const QString& s) {
         QVector<QString> lines;
         int start = 0;
         for (int i = 0; i < s.size(); ++i) {
+            if ((i & 4095) == 0 && stop && stop->load(std::memory_order_relaxed)) return QVector<QString>{};
             if (s[i] == QLatin1Char('\n')) {
                 lines.push_back(s.mid(start, i - start + 1));
                 start = i + 1;
@@ -113,7 +118,8 @@ QVector<DiffSegment> DiffEngine::compute(const QString& original, const QString&
     };
     const auto a = splitKeepNewline(original);
     const auto b = splitKeepNewline(suggested);
-    return lcsDiffTokens<QString>(a, b, [](const QString& s) { return s; });
+    if (stop && stop->load(std::memory_order_relaxed)) return {};
+    return lcsDiffTokens<QString>(a, b, [](const QString& s) { return s; }, stop);
 }
 
 } // namespace litetext

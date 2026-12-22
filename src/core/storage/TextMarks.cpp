@@ -145,9 +145,14 @@ QString TextMarks::storagePath(const QString& key) {
     return QDir(AppPaths::localDataDir()).filePath("styles/"+QString::fromLatin1(id)+".json");
 }
 
+bool TextMarks::remove(const QString& key) {
+    const auto path=storagePath(key);
+    return !QFile::exists(path) || QFile::remove(path);
+}
+
 bool TextMarks::write(const QString& key,const QString& revision,const Spans& spans) {
     const auto path=storagePath(key);
-    if (spans.isEmpty()) return !QFile::exists(path) || QFile::remove(path);
+    if (spans.isEmpty()) return remove(key);
     if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
     QJsonArray records;
     for (const auto& s:spans)

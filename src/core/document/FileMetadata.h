@@ -22,6 +22,9 @@ struct FileLimits {
     int64_t maxFileBytes = 0; // 调用方可指定硬上限，默认超过常规阈值时切换为分段模式。
     int64_t maxSingleLineBytes = 0; // 默认不限制单行长度；调用方仍可显式设置上限。
     QString requestedEncoding;
+    bool forcePaged = false;   // 强制以快速浏览（分段）模式打开 UTF-8 文件。
+    int64_t sliceStart = 0;    // 字节切片起始偏移（相对去 BOM 后的正文）。
+    int64_t sliceLength = -1;  // >0 时仅按 UTF-8 边界载入该字节区间。
 };
 
 enum class OpenError {

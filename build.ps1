@@ -85,32 +85,33 @@ if ($Toolchain -eq "MinGW" -and (-not $CompilerDir -or -not (Test-Path -LiteralP
     throw "找不到 MinGW 编译器，请通过 -CompilerDir 指定 bin 目录。"
 }
 
-# 同一构建目录不能并发构建：ninja 的 .ninja_deps/.ninja_log 与产物会被互相破坏，
-# 一处清理还会删掉另一处正在链接用的临时文件。
-$LockPath = Join-Path $BuildRoot ".build.lock"
-if (Test-Path -LiteralPath $LockPath) {
-    $LockText = (Get-Content -LiteralPath $LockPath -TotalCount 1 -ErrorAction SilentlyContinue)
-    $LockOwner = 0
-    if ($LockText -and $LockText.Trim() -match '^\d+$') { $LockOwner = [int]$LockText.Trim() }
-    # 进程已退出或 PID 被其它程序复用时视为过期锁，直接接管。
-    $OwnerProcess = if ($LockOwner -gt 0) { Get-Process -Id $LockOwner -ErrorAction SilentlyContinue } else { $null }
-    if ($OwnerProcess -and $OwnerProcess.Name -match '^(pwsh|powershell|cmd)$') {
-        throw "构建目录正被占用：另一个构建仍在运行（PID $LockOwner）。请等待其结束，或先结束该进程再重试。"
-    }
+# 同一构建子目录不能并发构建：ninja 的 .ninja_deps/.ninja_log 与产物会被互相破坏。
+# 锁文件放在 build/ 下（位于 $BuildDir 外），既允许 -Clean 删除 $BuildDir，也允许不同子目录并行构建。
+New-Item -ItemType Directory -Force -Path $BuildRoot | Out-Null
+$SafeSub = ($Sub -replace '[^A-Za-z0-9._-]', '_')
+$LockPath = Join-Path $BuildRoot ".build.$SafeSub.lock"
+$LockStream = $null
+try {
+    $LockStream = [IO.File]::Open($LockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    $LockStream.SetLength(0)
+    $PidBytes = [Text.Encoding]::ASCII.GetBytes("$PID`n")
+    $LockStream.Write($PidBytes, 0, $PidBytes.Length)
+    $LockStream.Flush()
+} catch [IO.IOException] {
+    throw "构建目录正被占用：另一个构建仍在运行（$BuildDir）。请等待其结束，或先结束占用进程再重试。"
 }
-Set-Content -LiteralPath $LockPath -Value "$PID" -Encoding ascii
 
-# 删除前已校验最终绝对路径；只清理本次明确选中的构建子目录。
-if ($Clean -and (Test-Path -LiteralPath $BuildDir)) { Remove-Item -LiteralPath $BuildDir -Recurse -Force }
-New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
-# windeployqt 需要为子进程输出创建临时文件，Qt 测试的 QTemporaryDir 也依赖临时目录；
-# 部分机器的系统临时目录会让这两步失败。只在这两步改用构建目录内的独立子目录——
-# 编译与链接必须保持系统临时目录：link.exe 也把 TMP 当工作目录，挪走会引入 LNK1104。
 $TempRoot = Join-Path $BuildDir "_tmp"
 $BuildTempDir = Join-Path $TempRoot "$PID"
 $PreviousPath = $env:PATH
 $PreviousPlatform = $env:QT_QPA_PLATFORM
 try {
+    # 删除前已校验最终绝对路径；只清理本次明确选中的构建子目录。
+    if ($Clean -and (Test-Path -LiteralPath $BuildDir)) { Remove-Item -LiteralPath $BuildDir -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
+    # windeployqt 需要为子进程输出创建临时文件，Qt 测试的 QTemporaryDir 也依赖临时目录；
+    # 部分机器的系统临时目录会让这两步失败。只在这几步改用构建目录内的独立子目录——
+    # 编译与链接必须保持系统临时目录：link.exe 也把 TMP 当工作目录，挪走会引入 LNK1104。
     $env:PATH = "$(Join-Path $QtDir 'bin');$CompilerDir;$PreviousPath"
     if ($Toolchain -eq "MSVC") {
         $BatPath = Join-Path $BuildDir "_run_build.cmd"
@@ -174,8 +175,29 @@ exit /b %errorlevel%
         if ($LASTEXITCODE -ne 0) { throw "回归测试失败，退出码：$LASTEXITCODE" }
     }
     if ($RunBench) {
-        & (Join-Path $BuildDir "LiteText_bench.exe")
-        if ($LASTEXITCODE -ne 0) { throw "性能基准失败，退出码：$LASTEXITCODE" }
+        if (-not $env:QT_QPA_PLATFORM) { $env:QT_QPA_PLATFORM = "offscreen" }
+        New-Item -ItemType Directory -Force -Path $BuildTempDir | Out-Null
+        $SavedTemp = $env:TEMP
+        $SavedTmp = $env:TMP
+        $env:TEMP = $BuildTempDir
+        $env:TMP = $BuildTempDir
+        try {
+            & (Join-Path $BuildDir "LiteText_bench.exe")
+            if ($LASTEXITCODE -ne 0) { throw "性能基准失败，退出码：$LASTEXITCODE" }
+            $DataBench = Join-Path $BuildDir "LiteText_data_bench.exe"
+            if (Test-Path -LiteralPath $DataBench) {
+                & $DataBench --quick
+                if ($LASTEXITCODE -ne 0) { throw "数据性能基准失败，退出码：$LASTEXITCODE" }
+            }
+            $LargeBench = Join-Path $BuildDir "LiteText_large_bench.exe"
+            if (Test-Path -LiteralPath $LargeBench) {
+                & $LargeBench --quick
+                if ($LASTEXITCODE -ne 0) { throw "超大文件性能基准失败，退出码：$LASTEXITCODE" }
+            }
+        } finally {
+            $env:TEMP = $SavedTemp
+            $env:TMP = $SavedTmp
+        }
     }
 } finally {
     $env:PATH = $PreviousPath
@@ -185,6 +207,8 @@ exit /b %errorlevel%
     if ((Test-Path -LiteralPath $TempRoot) -and -not (Get-ChildItem -LiteralPath $TempRoot -Force -ErrorAction SilentlyContinue)) {
         Remove-Item -LiteralPath $TempRoot -Force -ErrorAction SilentlyContinue
     }
-    $LockText = (Get-Content -LiteralPath $LockPath -TotalCount 1 -ErrorAction SilentlyContinue)
-    if ($LockText -and $LockText.Trim() -eq "$PID") { Remove-Item -LiteralPath $LockPath -Force -ErrorAction SilentlyContinue }
+    if ($LockStream) {
+        $LockStream.Dispose()
+        Remove-Item -LiteralPath $LockPath -Force -ErrorAction SilentlyContinue
+    }
 }

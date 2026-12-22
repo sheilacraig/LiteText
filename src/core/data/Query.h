@@ -38,7 +38,8 @@ struct Source {
 Source loadText(const QString& path, const std::atomic<bool>& stop);
 Result analyze(const QString& text, const Query& query, const std::atomic<bool>& stop, int limit = 5000,
                const QSet<int>& skipped = {}, RegexPreview* preview = nullptr);
-QString formatText(const QString& text, bool xml, QString& error);
+QString formatText(const QString& text, bool xml, QString& error,
+                   const std::atomic<bool>* stop = nullptr, const QString& eol = QStringLiteral("\n"));
 struct FilePreview {
     QString path, error, encoding;
     FileDiskMeta disk;

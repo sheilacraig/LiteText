@@ -5,10 +5,12 @@ namespace litetext {
 
 namespace {
 
-QString escapeHtmlPreservingSpaces(const QString& s) {
+QString escapeHtmlPreservingSpaces(const QString& s, const std::atomic<bool>* stop) {
     QString out;
     out.reserve(s.size() + 16);
+    qsizetype step = 0;
     for (QChar ch : s) {
+        if ((++step & 4095) == 0 && stop && stop->load(std::memory_order_relaxed)) return {};
         if (ch == QLatin1Char('&')) out += QStringLiteral("&amp;");
         else if (ch == QLatin1Char('<')) out += QStringLiteral("&lt;");
         else if (ch == QLatin1Char('>')) out += QStringLiteral("&gt;");
@@ -27,15 +29,19 @@ void DiffHtmlRenderer::renderSideBySide(const QString& original,
                                         const QString& suggested,
                                         const ThemePalette& palette,
                                         QString& leftHtml,
-                                        QString& rightHtml) {
-    const auto segs = DiffEngine::compute(original, suggested);
+                                        QString& rightHtml,
+                                        const std::atomic<bool>* stop) {
+    const auto segs = DiffEngine::compute(original, suggested, stop);
+    if (stop && stop->load(std::memory_order_relaxed)) return;
     QString left;
     QString right;
     left.reserve(original.size() * 2 + 64);
     right.reserve(suggested.size() * 2 + 64);
 
     for (const auto& seg : segs) {
-        const QString esc = escapeHtmlPreservingSpaces(seg.text);
+        if (stop && stop->load(std::memory_order_relaxed)) return;
+        const QString esc = escapeHtmlPreservingSpaces(seg.text, stop);
+        if (stop && stop->load(std::memory_order_relaxed)) return;
         switch (seg.kind) {
         case DiffSegment::Kind::Equal:
             left += esc;

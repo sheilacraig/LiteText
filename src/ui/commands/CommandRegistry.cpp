@@ -229,8 +229,8 @@ void CommandRegistry::syncEditorActionStates(const IEditorView* view, const Sele
     const bool readOnly = hasDoc && doc->isReadOnly();
     const bool hasSel = hasDoc && !sel.isEmpty();
 
-    if (auto* a = action(CommandId::EditUndo)) a->setEnabled(hasDoc && doc->canUndo() && !readOnly);
-    if (auto* a = action(CommandId::EditRedo)) a->setEnabled(hasDoc && doc->canRedo() && !readOnly);
+    if (auto* a = action(CommandId::EditUndo)) a->setEnabled(hasDoc && doc->canUndo());
+    if (auto* a = action(CommandId::EditRedo)) a->setEnabled(hasDoc && doc->canRedo());
     if (auto* a = action(CommandId::EditCut))  a->setEnabled(hasSel && !readOnly);
     if (auto* a = action(CommandId::EditCopy)) a->setEnabled(hasSel);
     if (auto* a = action(CommandId::EditPaste)) a->setEnabled(hasDoc && !readOnly);

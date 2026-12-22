@@ -20,6 +20,12 @@ StatusBarController::StatusBarController(QStatusBar* statusBar, QObject* parent)
     m_eolStatus = new QLabel(QStringLiteral("CRLF"), statusBar);
     m_roStatus = new QLabel(QStringLiteral("可写"), statusBar);
     m_aiStatus = new QLabel(QStringLiteral("AI 已关闭"), statusBar);
+    m_modeButton = new QToolButton(statusBar);
+    m_modeButton->setObjectName(QStringLiteral("documentModeButton"));
+    m_modeButton->setAutoRaise(true);
+    m_modeButton->setText(tr("常规"));
+    m_modeButton->hide();
+    connect(m_modeButton, &QToolButton::clicked, this, &StatusBarController::largeFileModeRequested);
     m_languageButton = new QToolButton(statusBar);
     m_languageButton->setObjectName(QStringLiteral("textLanguageButton"));
     m_languageButton->setAutoRaise(true);
@@ -46,6 +52,7 @@ StatusBarController::StatusBarController(QStatusBar* statusBar, QObject* parent)
     statusBar->addPermanentWidget(m_encStatus);
     statusBar->addPermanentWidget(m_eolStatus);
     statusBar->addPermanentWidget(m_roStatus);
+    statusBar->addPermanentWidget(m_modeButton);
     statusBar->addPermanentWidget(m_languageButton);
     statusBar->addPermanentWidget(m_aiStatus);
 
@@ -57,10 +64,12 @@ void StatusBarController::applyTheme() {
     const auto& theme = ThemeManager::instance();
     const auto& palette = theme.palette();
     m_statusBar->setStyleSheet(theme.statusBarStyle());
-    m_languageButton->setStyleSheet(QStringLiteral(
+    const QString toolBtnStyle = QStringLiteral(
         "QToolButton { color: %1; background: transparent; border: none; padding: 0 8px; }"
         "QToolButton:hover { background: %2; color: %3; }")
-        .arg(palette.textMuted.name(), palette.surfaceHoverBg.name(), palette.textPrimary.name()));
+        .arg(palette.textMuted.name(), palette.surfaceHoverBg.name(), palette.textPrimary.name());
+    m_modeButton->setStyleSheet(toolBtnStyle);
+    m_languageButton->setStyleSheet(toolBtnStyle);
     m_languageMenu->setStyleSheet(QStringLiteral(
         "QMenu { background: %1; color: %2; border: 1px solid %3; }"
         "QMenu::item { padding: 5px 24px; }"
@@ -116,6 +125,18 @@ void StatusBarController::updateDocumentState(const IEditorView* view,
     const EncodingInfo enc = doc->encoding();
     m_encStatus->setText(enc.encodingLabel());
     m_eolStatus->setText(enc.eolLabel());
+
+    if (doc->isPaged()) {
+        m_modeButton->setVisible(true);
+        m_modeButton->setText(tr("快速浏览"));
+        m_modeButton->setToolTip(tr("大文件快速浏览模式：点击打开大文件控制器（字节/百分比跳转、切片打开或切换模式）"));
+    } else if (!doc->isUntitled()) {
+        m_modeButton->setVisible(true);
+        m_modeButton->setText(tr("常规"));
+        m_modeButton->setToolTip(tr("常规模式：点击打开大文件控制器或切换快速浏览模式"));
+    } else {
+        m_modeButton->setVisible(false);
+    }
 
     if (doc->isReadOnly()) {
         m_roStatus->setText(QStringLiteral("只读"));

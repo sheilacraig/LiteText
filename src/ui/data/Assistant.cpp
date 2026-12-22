@@ -2,6 +2,7 @@
 #include "ui/MainWindow.h"
 #include "ai/client/AiService.h"
 #include "ai/client/AiRequestSession.h"
+#include "core/async/SerialTaskQueue.h"
 #include "core/data/Query.h"
 #include "core/document/IEditorView.h"
 #include <QCheckBox>
@@ -15,6 +16,7 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QProgressDialog>
 #include <QPushButton>
 #include <QPointer>
 #include <QTextCursor>
@@ -125,11 +127,31 @@ class Assistant final : public QDialog {
                 return;
             }
             Query q;
-            q.mode = name == "find" ? Mode::Extract : Mode::Filter;
+            q.mode = name == "find" ? Mode::Regex : Mode::Filter;
             q.pattern = QRegularExpression::escape(needle);
             std::atomic<bool> stop{false};
             auto r = analyze(before, q, stop);
-            result = QString("匹配 %1 处\n").arg(r.count) + r.output;
+            if (!r.error.isEmpty()) {
+                warn(r.error);
+                return;
+            }
+            if (name == "find") {
+                QStringList lines;
+                for (const auto& hit : r.hits) {
+                    qsizetype lineStart = hit.pos;
+                    while (lineStart > 0 && before[lineStart - 1] != '\n' && before[lineStart - 1] != '\r')
+                        --lineStart;
+                    qsizetype lineEnd = hit.pos + hit.len;
+                    while (lineEnd < before.size() && before[lineEnd] != '\n' && before[lineEnd] != '\r')
+                        ++lineEnd;
+                    lines << QString("第 %1 行 · %2")
+                                 .arg(hit.line)
+                                 .arg(QStringView(before).sliced(lineStart, lineEnd - lineStart).left(256));
+                }
+                result = QString("匹配 %1 处\n").arg(r.count) + lines.join('\n');
+            } else {
+                result = QString("匹配 %1 处\n").arg(r.count) + r.output;
+            }
         }
         review(this, "工具结果", "仅本地显示，未回传。", result, false);
     }
@@ -145,6 +167,10 @@ class Assistant final : public QDialog {
         if (!view)
             return;
         auto* doc = view->document();
+        if ((selection->isChecked() || tools->isChecked()) && (doc->isPaged() || doc->isApplyingReplacement())) {
+            warn("分页大文件或正在替换的文档暂不支持选区与工具操作");
+            return;
+        }
         docId = doc->docId();
         version = doc->contentVersion();
         range = doc->selection();
@@ -166,39 +192,80 @@ class Assistant final : public QDialog {
         const int count = dual->isChecked() ? 2 : 1;
         for (int i = 0; i < count; ++i) {
             const auto url = targets[i].endpoint->text().trimmed();
+            const auto modelName = targets[i].model->text().trimmed();
             QUrl parsed(url);
             if (parsed.host().isEmpty() || !parsed.userInfo().isEmpty() || !parsed.fragment().isEmpty() ||
-                (parsed.scheme() != "https" && parsed.scheme() != "http") ||
-                targets[i].model->text().trimmed().isEmpty()) {
+                (parsed.scheme() != "https" && parsed.scheme() != "http") || modelName.isEmpty()) {
                 warn("请输入目标服务完整地址及模型名");
                 return;
             }
-            details += QString("%1 · %2  %3\n").arg(i ? "B" : "A", targets[i].model->text(), url);
+            details += QString("%1 · %2  %3\n").arg(i ? "B" : "A", modelName, url);
         }
         if (file->isChecked()) {
-            std::atomic<bool> stop{false};
-            auto source = loadText(path->text(), stop);
-            if (!source.error.isEmpty()) {
-                warn(source.error);
+            const auto filePath = path->text().trimmed();
+            if (filePath.isEmpty()) {
+                warn("请先选择要发送的文件");
                 return;
             }
-            if (!lookup->text().isEmpty()) {
-                Query q;
-                q.mode = Mode::Filter;
-                q.pattern = QRegularExpression::escape(lookup->text());
-                source.text = analyze(source.text, q, stop, 0).output;
-                if (source.text.isEmpty()) {
-                    warn("没有匹配的文件内容");
-                    return;
-                }
+            const auto filterNeedle = lookup->text();
+            struct FileLoadResult {
+                QString error, text;
+            };
+            auto loaded = std::make_shared<FileLoadResult>();
+            auto stop = std::make_shared<std::atomic<bool>>(false);
+            QProgressDialog progress("正在读取文件…", "取消", 0, 0, this);
+            connect(&progress, &QProgressDialog::canceled, &progress, [stop] { *stop = true; });
+            SerialTaskQueue loader;
+            loader.submit(
+                [=] {
+                    auto source = loadText(filePath, *stop);
+                    if (!source.error.isEmpty()) {
+                        loaded->error = source.error;
+                        return;
+                    }
+                    if (!filterNeedle.isEmpty()) {
+                        Query q;
+                        q.mode = Mode::Filter;
+                        q.pattern = QRegularExpression::escape(filterNeedle);
+                        auto r = analyze(source.text, q, *stop, 0);
+                        if (!r.error.isEmpty()) {
+                            loaded->error = r.error;
+                            return;
+                        }
+                        source.text = std::move(r.output);
+                        if (source.text.isEmpty()) {
+                            loaded->error = "没有匹配的文件内容";
+                            return;
+                        }
+                    }
+                    loaded->text = std::move(source.text);
+                },
+                [&](bool ok) {
+                    if (!ok && loaded->error.isEmpty())
+                        loaded->error = "读取文件失败";
+                    progress.accept();
+                });
+            if (progress.exec() != QDialog::Accepted) {
+                *stop = true;
+                return;
             }
-            QString filename = QFileInfo(path->text()).fileName();
+            if (!loaded->error.isEmpty()) {
+                warn(loaded->error);
+                return;
+            }
+            constexpr qint64 kMaxAiFileBytes = 4 * 1024 * 1024;
+            const auto utf8 = loaded->text.toUtf8();
+            if (utf8.size() > kMaxAiFileBytes) {
+                warn("待发送文件内容超过 4 MiB，请先用本地检索词缩小范围");
+                return;
+            }
+            QString filename = QFileInfo(filePath).fileName();
             details += "文件 · " + filename + "\n";
             if (attach->isChecked()) {
                 request.attachmentName = filename;
-                request.attachmentUtf8 = source.text.toUtf8();
+                request.attachmentUtf8 = utf8;
             } else
-                question += "\n\n文件 " + filename + "\n" + source.text;
+                question += "\n\n文件 " + filename + "\n" + loaded->text;
         }
         request.messages.append(ChatMessage{"user", question});
         QString body;

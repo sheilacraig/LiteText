@@ -32,6 +32,7 @@ public:
     void resetHistory();
     void reset(Spans spans={});
     static QString storagePath(const QString& key);
+    static bool remove(const QString& key);
     static bool write(const QString& key, const QString& revision, const Spans& spans);
     static bool read(const QString& key, const QString& revision, qint64 length, Spans& spans);
 private:

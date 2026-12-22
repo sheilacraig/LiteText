@@ -283,9 +283,10 @@ bool Table::sort(int col, Sort mode, bool desc, const QString& format, const Sto
             key[id] = ok && std::isfinite(n) ? n : -INFINITY;
         } else if (mode == Sort::IP)
             key[id] = ipKey(value);
-        else if (mode == Sort::Date)
-            key[id] = QDateTime::fromString(value, format).toMSecsSinceEpoch();
-        else {
+        else if (mode == Sort::Date) {
+            const auto dt = QDateTime::fromString(value, format);
+            key[id] = dt.isValid() ? double(dt.toMSecsSinceEpoch()) : -INFINITY;
+        } else {
             labels[id] = value;
             if (mode == Sort::Frequency)
                 ++frequency[value];

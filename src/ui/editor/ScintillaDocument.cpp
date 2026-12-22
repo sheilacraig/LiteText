@@ -361,11 +361,15 @@ void ScintillaDocument::endUndoAction() {
 }
 
 bool ScintillaDocument::canUndo() const {
-    return m_marks.canStep(undoStep(),false) || (m_pages && !m_pages->undo.isEmpty()) || (m_view && m_view->send(SCI_CANUNDO) != 0);
+    if (m_marks.canStep(undoStep(),false)) return true;
+    if (isReadOnly()) return false;
+    return (m_pages && !m_pages->undo.isEmpty()) || (m_view && m_view->send(SCI_CANUNDO) != 0);
 }
 
 bool ScintillaDocument::canRedo() const {
-    return m_marks.canStep(undoStep(),true) || (m_pages && !m_pages->redo.isEmpty()) || (m_view && m_view->send(SCI_CANREDO) != 0);
+    if (m_marks.canStep(undoStep(),true)) return true;
+    if (isReadOnly()) return false;
+    return (m_pages && !m_pages->redo.isEmpty()) || (m_view && m_view->send(SCI_CANREDO) != 0);
 }
 
 void ScintillaDocument::undo() {
@@ -516,6 +520,7 @@ void ScintillaDocument::acceptSavedSnapshot(const QString& path, const FileDiskM
     if (m_pages) {
         auto saved=PagedFile::open(path);
         if (saved.source!=meta) {
+            m_savingMarks.clear();
             emit pageStatus(tr("保存后原件发生变化，请重新打开。"));
             return;
         }
@@ -531,9 +536,9 @@ void ScintillaDocument::acceptSavedSnapshot(const QString& path, const FileDiskM
     }
     if (savedVersion == m_contentVersion) {
         m_view->send(SCI_SETSAVEPOINT);
-        writeMarks(m_marks.spans());
+        writeMarks(m_marks.spans(), true);
     } else {
-        writeMarks(m_savingMarks);
+        writeMarks(m_savingMarks, false);
         // 旧保存点已不代表磁盘内容，撤销回原保存点也不能伪装成已保存。
         m_view->send(SCI_SETUNDOSAVEPOINT, static_cast<uptr_t>(-1));
     }
@@ -619,7 +624,10 @@ void ScintillaDocument::setInitialContent(const QByteArray& utf8, bool markClean
 
     m_resettingText=false;
     if (m_pages) m_marks.resetHistory();
-    else m_marks.reset();
+    else {
+        m_marks.reset();
+        m_markDirty=false;
+    }
     renderMarks();
     refreshLongLineMode();
     m_view->send(SCI_GOTOPOS, 0);

@@ -1,6 +1,7 @@
 #include "EditorTools.h"
 #include "ScintillaEditorView.h"
 #include "ui/MainWindow.h"
+#include "ui/theme/ThemeManager.h"
 #include <ranges>
 #include <QApplication>
 #include <QClipboard>
@@ -15,6 +16,7 @@
 #include <QScopedValueRollback>
 #include <QScrollBar>
 #include <QSplitter>
+#include <QTimer>
 #include <QVBoxLayout>
 
 namespace litetext {
@@ -71,17 +73,28 @@ void EditorTools::split(Qt::Orientation orientation,int tab) {
     m_second->send(SCI_SETDOCPOINTER,0,v->scintillaDocument()->nativeDocPointer());
     m_second->send(SCI_SETCODEPAGE,SC_CP_UTF8);
     m_second->send(SCI_SETWRAPMODE,v->send(SCI_GETWRAPMODE));
-    for (int style=0;style<=255;++style) {
-        m_second->send(SCI_STYLESETFORE,style,v->send(SCI_STYLEGETFORE,style));
-        m_second->send(SCI_STYLESETBACK,style,v->send(SCI_STYLEGETBACK,style));
-        m_second->send(SCI_STYLESETSIZEFRACTIONAL,style,v->send(SCI_STYLEGETSIZEFRACTIONAL,style));
-        char font[256]{};
-        v->send(SCI_STYLEGETFONT,style,reinterpret_cast<sptr_t>(font));
-        m_second->send(SCI_STYLESETFONT,style,reinterpret_cast<sptr_t>(font));
-    }
-    v->configureMarks(*m_second);
-    m_second->send(SCI_SETCARETFORE,v->send(SCI_GETCARETFORE));
-    m_second->send(SCI_SETMARGINWIDTHN,0,v->send(SCI_GETMARGINWIDTHN,0));
+    QPointer<ScintillaEditorView> src(v);
+    auto syncStyles = [this, src] {
+        if (!m_second || !src) return;
+        for (int style=0;style<=255;++style) {
+            m_second->send(SCI_STYLESETFORE,style,src->send(SCI_STYLEGETFORE,style));
+            m_second->send(SCI_STYLESETBACK,style,src->send(SCI_STYLEGETBACK,style));
+            m_second->send(SCI_STYLESETSIZEFRACTIONAL,style,src->send(SCI_STYLEGETSIZEFRACTIONAL,style));
+            char font[256]{};
+            src->send(SCI_STYLEGETFONT,style,reinterpret_cast<sptr_t>(font));
+            m_second->send(SCI_STYLESETFONT,style,reinterpret_cast<sptr_t>(font));
+        }
+        src->configureMarks(*m_second);
+        m_second->send(SCI_SETCARETFORE,src->send(SCI_GETCARETFORE));
+        m_second->send(SCI_SETMARGINWIDTHN,0,src->send(SCI_GETMARGINWIDTHN,0));
+    };
+    syncStyles();
+    connect(v->scintillaDocument().get(), &ScintillaDocument::markLayoutChanged, m_second, [this, src] {
+        if (m_second && src) src->configureMarks(*m_second);
+    });
+    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, m_second, [this, syncStyles](const ThemePalette&) {
+        if (m_second) QTimer::singleShot(0, m_second, syncStyles);
+    });
     m_split->setSizes({500,500});
     auto link=[this](QScrollBar* from,QScrollBar* to) {
         connect(from,&QScrollBar::valueChanged,m_second,[this,to](int n) {
@@ -177,9 +190,10 @@ void EditorTools::undoPanel() {
     int target=first+list->currentRow();
     int at=now;
     while ((now>target && at>target) || (now<target && at<target)) {
+        const auto prevMarks = v->scintillaDocument()->marks();
         if (at>target) v->document()->undo(); else v->document()->redo();
         int next=int(v->send(SCI_GETUNDOCURRENT));
-        if (next==at) break;
+        if (next==at && v->scintillaDocument()->marks()==prevMarks) break;
         at=next;
     }
 }

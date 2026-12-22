@@ -1,6 +1,7 @@
 #include "DraftStore.h"
 #include "AppPaths.h"
 #include "JsonConfigStore.h"
+#include "TextMarks.h"
 #include "core/io/AtomicFileWriter.h"
 #include "core/io/FileIO.h"
 
@@ -342,6 +343,7 @@ void DraftStore::removeDraftFile(const QString& draftId) {
         }
     }
     QFile::remove(draftFilePath(draftId));
+    TextMarks::remove(QStringLiteral("draft:") + draftId);
     m_managedDraftIds.remove(draftId);
 }
 
@@ -476,6 +478,7 @@ bool DraftStore::saveSession(const DraftSession& current) {
     for (const QString& id : m_managedDraftIds) {
         if (!id.isEmpty() && !keepAcrossAllInstances.contains(id)) {
             QFile::remove(draftFilePath(id));
+            TextMarks::remove(QStringLiteral("draft:") + id);
         }
     }
 

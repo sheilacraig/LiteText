@@ -35,7 +35,7 @@ public:
     void countMatchesAction();
     void replaceOneAction();
     void replaceAllAction();
-    bool isReplacing() const { return m_orchestrator.isReplacing(); }
+    bool isReplacing() const { return m_orchestrator.isReplacing() || m_pagedReplacing; }
     void cancelReplacement();
     int64_t lastReplacementCount() const { return m_lastReplacementCount; }
 
@@ -100,7 +100,10 @@ private:
     QPointer<ScintillaDocument> m_editor;
     QMetaObject::Connection m_matchConnection;
     SerialTaskQueue m_fileCounts;
+    SerialTaskQueue m_pagedReplaceQueue;
     std::shared_ptr<std::atomic<bool>> m_stopCount;
+    std::shared_ptr<std::atomic<bool>> m_stopPagedReplace;
+    bool m_pagedReplacing = false;
 
     QLineEdit* m_findEdit = nullptr;
     QLineEdit* m_replaceEdit = nullptr;

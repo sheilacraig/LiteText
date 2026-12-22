@@ -2,6 +2,7 @@
 
 #include <QString>
 #include <QVector>
+#include <atomic>
 
 namespace litetext {
 
@@ -15,7 +16,8 @@ struct DiffSegment {
 // Rendering (HTML/CSS/colors) intentionally lives in the UI layer (DiffHtmlRenderer).
 class DiffEngine {
 public:
-    static QVector<DiffSegment> compute(const QString& original, const QString& suggested);
+    static QVector<DiffSegment> compute(const QString& original, const QString& suggested,
+                                        const std::atomic<bool>* stop = nullptr);
 };
 
 } // namespace litetext

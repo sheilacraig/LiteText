@@ -4,7 +4,11 @@
 #include <QXmlStreamReader>
 
 namespace litetext::data {
-static QString json(const QString& input, QString& error) {
+static QString json(const QString& input, QString& error, const std::atomic<bool>* stop, const QString& eol) {
+    if (stop && stop->load(std::memory_order_relaxed)) {
+        error = "已取消";
+        return {};
+    }
     auto bytes = input.toUtf8();
     QJsonParseError parse;
     auto check = QJsonDocument::fromJson("[" + bytes + "]", &parse);
@@ -16,14 +20,20 @@ static QString json(const QString& input, QString& error) {
     }
     // 仅排版，不对数字、转义形式、重复键或键顺序做反序列化再输出。
     QString out;
+    out.reserve(input.size() + input.size() / 4);
     int depth = 0;
     bool quoted = false, escape = false;
     auto newline = [&] {
-        out += '\n';
+        out += eol;
         out += QString(2 * depth, ' ');
     };
     QChar last;
+    qsizetype step = 0;
     for (auto c : input) {
+        if ((++step & 4095) == 0 && stop && stop->load(std::memory_order_relaxed)) {
+            error = "已取消";
+            return {};
+        }
         if (quoted) {
             out += c;
             if (escape)
@@ -52,15 +62,19 @@ static QString json(const QString& input, QString& error) {
     }
     return out;
 }
-QString formatText(const QString& input, bool xml, QString& error) {
+QString formatText(const QString& input, bool xml, QString& error, const std::atomic<bool>* stop, const QString& eol) {
     error.clear();
     if (!xml)
-        return json(input, error);
+        return json(input, error, stop, eol);
     QXmlStreamReader reader(input);
     // 混合内容和显式保留空白的文档只校验，不改变文本节点。
     bool mixed = false;
     QVector<int> kinds;
     while (!reader.atEnd()) {
+        if (stop && stop->load(std::memory_order_relaxed)) {
+            error = "已取消";
+            return {};
+        }
         reader.readNext();
         if (reader.isDTD()) {
             error = "不处理含 DTD 的 XML";
@@ -89,9 +103,14 @@ QString formatText(const QString& input, bool xml, QString& error) {
     if (mixed)
         return input;
     QString out;
+    out.reserve(input.size() + input.size() / 4);
     int depth = 0;
     bool previousEnd = false;
     for (qsizetype i = 0; i < input.size();) {
+        if (stop && stop->load(std::memory_order_relaxed)) {
+            error = "已取消";
+            return {};
+        }
         if (input[i] != '<') {
             auto next = input.indexOf('<', i);
             if (next < 0)
@@ -101,7 +120,7 @@ QString formatText(const QString& input, bool xml, QString& error) {
                 if (next < input.size() && input.mid(next, 2) != "</")
                     return input;
                 out += part;
-            } else if (out.endsWith('>') && input.mid(next, 2) == "</" && !out.endsWith("/>"))
+            } else if (!previousEnd && out.endsWith('>') && input.mid(next, 2) == "</")
                 out += part;
             i = next;
             continue;
@@ -130,7 +149,7 @@ QString formatText(const QString& input, bool xml, QString& error) {
         if (closing)
             --depth;
         if (!out.isEmpty() && (!closing || (out.endsWith('>') && previousEnd))) {
-            out += '\n';
+            out += eol;
             out += QString(depth * 2, ' ');
         }
         out += tag;

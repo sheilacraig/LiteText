@@ -96,6 +96,8 @@ bool Table::write(const Export& spec, const PagedFile::Sink& sink, const Stop& s
                 continue;
             }
             auto& dest = groups[key];
+            if (dest.size() < r.size())
+                dest.resize(r.size());
             for (int i = 0; i < r.size(); ++i)
                 if (i != a)
                     dest[i] += spec.argument + r[i];

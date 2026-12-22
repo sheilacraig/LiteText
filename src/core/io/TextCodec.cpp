@@ -81,7 +81,16 @@ PreflightResult TextCodec::inspect(const QString& path, const FileLimits& limits
         result.errorMessage = std::move(message);
         return result;
     };
-    if (disk.fileSize > FileLimits::regularBytes) {
+    if (limits.sliceLength > 0) {
+        if (!name.isEmpty() && name != "UTF-8") return fail(QStringLiteral("按字节区间切片目前仅支持 UTF-8。"));
+        const auto len = std::min<int64_t>(limits.sliceLength, FileLimits::regularBytes);
+        const auto source = PagedFile::open(path);
+        auto slice = PagedFile::readSlice(path, limits.sliceStart, len);
+        if (!slice.error.isEmpty()) return fail(slice.error);
+        result.encoding.hasBom = source.bom;
+        result.paged = false;
+        result.initialUtf8 = std::move(slice.bytes);
+    } else if (limits.forcePaged || disk.fileSize > FileLimits::regularBytes) {
         if (!name.isEmpty() && name != "UTF-8") return fail(QStringLiteral("大文件分段模式目前仅支持 UTF-8。"));
         const auto source = PagedFile::open(path);
         auto first = source.page(0);

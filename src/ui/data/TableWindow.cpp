@@ -17,6 +17,7 @@
 #include <QVBoxLayout>
 #include <QCloseEvent>
 #include <QTimer>
+#include <cmath>
 #include <mutex>
 
 namespace litetext::data {
@@ -126,7 +127,7 @@ class Sheet final : public QDialog {
                 stop.reset();
                 if (!ok || !next->error.isEmpty()) {
                     state->setText(*token ? "已取消" : ok ? next->error : "源文件变化或操作失败");
-                    if (!model.table.rows() || model.table.rows() == 129 && property("loading").toBool()) {
+                    if (!model.table.rows() || (model.table.rows() == 129 && property("loading").toBool())) {
                         model.reset({});
                         tools->setEnabled(false);
                     }
@@ -221,7 +222,7 @@ class Sheet final : public QDialog {
                     if (!x.isEmpty())
                         ++total;
                     double val = x.toDouble(&ok);
-                    if (ok) {
+                    if (ok && std::isfinite(val)) {
                         sum += val;
                         ++n;
                     }

@@ -72,7 +72,10 @@ void ScintillaDocument::buildIndex() {
     auto stop = m_pages->stopIndex = std::make_shared<std::atomic<bool>>(false);
     auto result = std::make_shared<PagedFile::Index>();
     m_indexTasks.submit([file = m_pages->file, stop, result]() {
-        *result = file.index(*stop);
+        if (!file.loadIndexCache(*result)) {
+            *result = file.index(*stop);
+            if (result->complete && !*stop) file.saveIndexCache(*result);
+        }
     }, [this, stop, result](bool ok) {
         if (!m_pages || *stop) return;
         if (ok && result->complete) {
@@ -289,6 +292,29 @@ bool ScintillaDocument::loadDiff(const QString& path) {
     m_pages->dirty = true;
     buildIndex();
     showPage(first);
+    return true;
+}
+
+bool ScintillaDocument::applyPagedFileEdit(PagedFile next) {
+    if (!m_pages || m_pages->saving || m_batchEditing || isReadOnly() || !m_view) return false;
+    cancelPageTask();
+    const qint64 targetStart = std::min<qint64>(pageStart(), next.size);
+    const auto page = next.page(targetStart);
+    if (!page.error.isEmpty()) {
+        emit pageStatus(page.error);
+        return false;
+    }
+    const auto before = pagedSnapshot();
+    if (!before) return false;
+    m_pages->undo.append({*before, m_pages->capturedMarks ? m_pages->previousMarks : m_marks.spans()});
+    m_marks.reset();
+    m_markDirty = true;
+    m_pages->redo.clear();
+    m_pages->file = std::move(next);
+    m_pages->dirty = true;
+    buildIndex();
+    showPage(page);
+    emit selectionChanged();
     return true;
 }
 } // namespace litetext

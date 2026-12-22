@@ -1,9 +1,16 @@
 #include "PagedFile.h"
 #include "FileIO.h"
+#include "core/storage/AppPaths.h"
 #include "core/text/LiteralMatcher.h"
 #include <QCryptographicHash>
+#include <QDir>
+#include <QFileInfo>
 #include <bit>
 #include <cstring>
+#include <future>
+#include <mutex>
+#include <thread>
+#include <vector>
 #if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
 #endif
@@ -24,6 +31,115 @@ PagedFile PagedFile::open(const QString& path) {
     file.size = file.source.fileSize - (file.bom ? 3 : 0);
     if (file.size > 0) file.pieces.append({file.bom ? 3 : 0, file.size, {}});
     return file;
+}
+
+PagedFile::Page PagedFile::readSlice(const QString& path, qint64 offset, qint64 length) {
+    Page result;
+    const auto file = open(path);
+    if (!file.source.exists) {
+        result.error = QStringLiteral("无法打开文件。");
+        return result;
+    }
+    const qint64 first = std::clamp<qint64>(offset, 0, file.size);
+    const qint64 last = std::clamp<qint64>(first + std::max<qint64>(0, length), first, file.size);
+    const qint64 base = std::max<qint64>(0, first - 4);
+    const qint64 count = std::min<qint64>(file.size, last + 4) - base;
+    const auto block = file.read(base, count);
+    if (block.size() != count || !file.unchanged()) {
+        result.error = QStringLiteral("源文件已变化或读取失败，请重新加载。");
+        return result;
+    }
+    auto boundary = [&](qint64 i) {
+        while (i > 0 && i < count && (static_cast<unsigned char>(block.at(i)) & 0xc0) == 0x80) --i;
+        if (i > 0 && i < count && block.at(i - 1) == '\r' && block.at(i) == '\n') --i;
+        return i;
+    };
+    const auto lo = boundary(first - base);
+    const auto hi = boundary(last - base);
+    result.start = base + lo;
+    result.startsMidLine = lo > 0 && block.at(lo - 1) != '\r' && block.at(lo - 1) != '\n';
+    result.bytes = block.mid(lo, std::max<qint64>(0, hi - lo));
+    if (result.bytes.contains('\0') || !result.bytes.isValidUtf8() || (last > first && hi <= lo))
+        result.error = QStringLiteral("当前区间不是有效 UTF-8 文本，已停止加载。");
+    return result;
+}
+
+QString PagedFile::indexCachePath(const QString& path) {
+    const auto key = FileIO::canonicalPathKey(path);
+    const auto id = QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Sha256).toHex();
+    return QDir(AppPaths::localDataDir()).filePath(QStringLiteral("indexes/") + QString::fromLatin1(id) + QStringLiteral(".ltidx"));
+}
+
+bool PagedFile::saveIndexCache(const Index& idx) const {
+    if (!idx.complete || idx.checkpoints.isEmpty() || !isUnmodifiedDisk()) return false;
+    const auto target = indexCachePath(path);
+    if (!QDir().mkpath(QFileInfo(target).absolutePath())) return false;
+    QSaveFile out(target);
+    if (!out.open(QIODevice::WriteOnly)) return false;
+    QDataStream s(&out);
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    auto feed = [&](qint64 v) {
+        s << v;
+        hash.addData(QByteArrayView(reinterpret_cast<const char*>(&v), sizeof(v)));
+    };
+    const auto keyBytes = FileIO::canonicalPathKey(path).toUtf8();
+    hash.addData(keyBytes);
+    const quint32 magic = 0x4c544931u;
+    const quint8 hasBom = bom ? 1 : 0;
+    s << magic << source.fileSize << source.mtime100ns << hasBom;
+    hash.addData(QByteArrayView(reinterpret_cast<const char*>(&source.fileSize), sizeof(source.fileSize)));
+    hash.addData(QByteArrayView(reinterpret_cast<const char*>(&source.mtime100ns), sizeof(source.mtime100ns)));
+    hash.addData(QByteArrayView(reinterpret_cast<const char*>(&hasBom), sizeof(hasBom)));
+    feed(idx.stride);
+    feed(idx.lines);
+    feed(qint64(idx.checkpoints.size()));
+    for (const qint64 cp : idx.checkpoints) feed(cp);
+    if (out.write(hash.result()) != 32) return false;
+    return s.status() == QDataStream::Ok && unchanged() && out.commit();
+}
+
+bool PagedFile::loadIndexCache(Index& out) const {
+    if (!isUnmodifiedDisk()) return false;
+    QFile file(indexCachePath(path));
+    if (!file.exists() || !file.open(QIODevice::ReadOnly)) return false;
+    QDataStream s(&file);
+    quint32 magic = 0;
+    qint64 fsize = 0, stride = 0, lines = 0, count = 0;
+    quint64 stamp = 0;
+    quint8 hasBom = 0;
+    s >> magic >> fsize >> stamp >> hasBom >> stride >> lines >> count;
+    if (s.status() != QDataStream::Ok || magic != 0x4c544931u || fsize != source.fileSize ||
+        stamp != source.mtime100ns || (hasBom != 0) != bom || stride < 1 || lines < 1 ||
+        count < 1 || count > 4 * 1024 * 1024)
+        return false;
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    const auto keyBytes = FileIO::canonicalPathKey(path).toUtf8();
+    hash.addData(keyBytes);
+    hash.addData(QByteArrayView(reinterpret_cast<const char*>(&fsize), sizeof(fsize)));
+    hash.addData(QByteArrayView(reinterpret_cast<const char*>(&stamp), sizeof(stamp)));
+    hash.addData(QByteArrayView(reinterpret_cast<const char*>(&hasBom), sizeof(hasBom)));
+    hash.addData(QByteArrayView(reinterpret_cast<const char*>(&stride), sizeof(stride)));
+    hash.addData(QByteArrayView(reinterpret_cast<const char*>(&lines), sizeof(lines)));
+    hash.addData(QByteArrayView(reinterpret_cast<const char*>(&count), sizeof(count)));
+    QVector<qint64> cps;
+    cps.reserve(qsizetype(count));
+    qint64 prev = -1;
+    for (qint64 i = 0; i < count; ++i) {
+        qint64 cp = 0;
+        s >> cp;
+        if (s.status() != QDataStream::Ok || cp < 0 || cp > size || cp < prev) return false;
+        if (i == 0 && cp != 0) return false;
+        hash.addData(QByteArrayView(reinterpret_cast<const char*>(&cp), sizeof(cp)));
+        cps.append(cp);
+        prev = cp;
+    }
+    if (s.status() != QDataStream::Ok || file.read(32) != hash.result() || !file.atEnd() || !unchanged())
+        return false;
+    out.checkpoints = std::move(cps);
+    out.stride = stride;
+    out.lines = lines;
+    out.complete = true;
+    return true;
 }
 
 bool PagedFile::unchanged() const {
@@ -120,8 +236,6 @@ void PagedFile::replace(qint64 start, qint64 length, const QByteArray& text) {
 PagedFile::Index PagedFile::index(const std::atomic<bool>& stop) const {
     Index idx;
     idx.checkpoints.append(0);
-    qint64 pos = 0;
-    bool cr = false;
     auto newline = [&](qint64 at) {
         if (idx.lines++ % idx.stride == 0) idx.checkpoints.append(at);
         if (idx.checkpoints.size() == 4 * 1024 * 1024) {
@@ -131,6 +245,101 @@ PagedFile::Index PagedFile::index(const std::atomic<bool>& stop) const {
             idx.stride *= 2;
         }
     };
+    constexpr qint64 kParallelThreshold = 16 * 1024 * 1024;
+    if (size >= kParallelThreshold && isUnmodifiedDisk()) {
+        // 4 MiB 分块并行 SIMD 扫描，每块输出 512 KiB 换行位图，总内存严格有界（≤ 64 MiB）。
+        constexpr qint64 kBlockBytes = 4 * 1024 * 1024;
+        constexpr int kWaveBlocks = 32;
+        const qint64 diskBase = pieces.first().offset;
+        const qint64 totalBlocks = (size + kBlockBytes - 1) / kBlockBytes;
+        const int workers = std::clamp(int(std::thread::hardware_concurrency()), 2, 8);
+        bool failed = false;
+        for (qint64 waveStart = 0; waveStart < totalBlocks && !stop && !failed; waveStart += kWaveBlocks) {
+            const int waveCount = int(std::min<qint64>(kWaveBlocks, totalBlocks - waveStart));
+            struct BlockMask {
+                qint64 lo = 0;
+                std::vector<uint64_t> words;
+                bool ok = false;
+            };
+            std::vector<BlockMask> masks(static_cast<size_t>(waveCount));
+            std::atomic<int> nextSlot{0};
+            auto scanWorker = [&] {
+                QFile f(path);
+                if (!f.open(QIODevice::ReadOnly)) return;
+                std::vector<char> buf(size_t(kBlockBytes) + 1);
+                while (!stop) {
+                    const int slot = nextSlot.fetch_add(1, std::memory_order_relaxed);
+                    if (slot >= waveCount) break;
+                    const qint64 b = waveStart + slot;
+                    const qint64 lo = b * kBlockBytes;
+                    const qint64 len = std::min<qint64>(kBlockBytes, size - lo);
+                    const bool hasNext = lo + len < size;
+                    const qint64 toRead = len + (hasNext ? 1 : 0);
+                    if (!f.seek(diskBase + lo) || f.read(buf.data(), toRead) != toRead) break;
+                    auto& out = masks[size_t(slot)];
+                    out.lo = lo;
+                    out.words.assign(size_t((len + 63) / 64), 0);
+                    const char* data = buf.data();
+                    const char nextByte = hasNext ? data[len] : '\0';
+                    qint64 i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+                    const auto lf = _mm_set1_epi8('\n');
+                    const auto cr = _mm_set1_epi8('\r');
+                    for (; i + 16 <= len; i += 16) {
+                        const auto v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
+                        const unsigned lfMask = unsigned(_mm_movemask_epi8(_mm_cmpeq_epi8(v, lf)));
+                        const unsigned crMask = unsigned(_mm_movemask_epi8(_mm_cmpeq_epi8(v, cr)));
+                        unsigned eol = lfMask;
+                        if (crMask) {
+                            const char after16 = (i + 16 < len) ? data[i + 16] : nextByte;
+                            const unsigned nextLf = (lfMask >> 1) | (after16 == '\n' ? 0x8000u : 0u);
+                            eol |= (crMask & ~nextLf);
+                        }
+                        if (eol) out.words[size_t(i >> 6)] |= (uint64_t(eol) << (i & 63));
+                    }
+#endif
+                    for (; i < len; ++i) {
+                        const char c = data[i];
+                        if (c == '\n' || (c == '\r' && ((i + 1 < len) ? data[i + 1] : nextByte) != '\n'))
+                            out.words[size_t(i >> 6)] |= (uint64_t{1} << (i & 63));
+                    }
+                    out.ok = true;
+                }
+            };
+            std::vector<std::future<void>> pool;
+            const int activeWorkers = std::min(workers, waveCount);
+            pool.reserve(size_t(activeWorkers - 1));
+            for (int t = 1; t < activeWorkers; ++t)
+                pool.push_back(std::async(std::launch::async, scanWorker));
+            scanWorker();
+            for (auto& fut : pool) fut.get();
+            for (int slot = 0; slot < waveCount; ++slot) {
+                if (stop || !masks[size_t(slot)].ok) { failed = true; break; }
+                const auto& m = masks[size_t(slot)];
+                for (size_t w = 0; w < m.words.size(); ++w) {
+                    uint64_t bits = m.words[w];
+                    if (!bits) continue;
+                    const int pop = std::popcount(bits);
+                    const qint64 rem = idx.lines % idx.stride;
+                    const qint64 need = rem ? (idx.stride - rem) : 0;
+                    if (need > 0 && pop <= need) {
+                        idx.lines += pop;
+                        continue;
+                    }
+                    while (bits) {
+                        const int bit = std::countr_zero(bits);
+                        bits &= bits - 1;
+                        newline(m.lo + qint64(w) * 64 + bit + 1);
+                    }
+                }
+            }
+        }
+        idx.complete = !stop && !failed && unchanged();
+        return idx;
+    }
+
+    qint64 pos = 0;
+    bool cr = false;
     idx.complete = stream(0, size, [&](const char* data, int n) {
         if (stop) return false;
         int i=0;
@@ -243,6 +452,93 @@ PagedFile::Match PagedFile::search(const QByteArray& needle, qint64 origin, bool
     }
     // 相邻块共享右侧余量，按命中起点归属计数。大小写折叠后使用原始 UTF-8 区间。
     const qint64 overlap=matchCase?needle.size():needle.size()*12+4;
+    constexpr qint64 kParallelThreshold = 16 * 1024 * 1024;
+    if (countOnly && size >= kParallelThreshold && overlap <= 1024 * 1024 && isUnmodifiedDisk()) {
+        constexpr qint64 kBlockBytes = 4 * 1024 * 1024;
+        constexpr int kWaveBlocks = 16;
+        const qint64 diskBase = pieces.first().offset;
+        const qint64 totalBlocks = (size + kBlockBytes - 1) / kBlockBytes;
+        const int workers = std::clamp(int(std::thread::hardware_concurrency()), 2, 8);
+        qint64 consumed = 0;
+        bool failed = false;
+        for (qint64 waveStart = 0; waveStart < totalBlocks && !stop && !failed; waveStart += kWaveBlocks) {
+            const int waveCount = int(std::min<qint64>(kWaveBlocks, totalBlocks - waveStart));
+            struct BlockCount {
+                qint64 count = 0;
+                qint64 lastEnd = 0;
+                bool ok = false;
+            };
+            std::vector<BlockCount> counts(static_cast<size_t>(waveCount));
+            std::atomic<int> nextSlot{0};
+            auto scanWorker = [&] {
+                QFile f(path);
+                if (!f.open(QIODevice::ReadOnly)) return;
+                std::vector<char> buf(size_t(kBlockBytes + overlap + 8));
+                while (!stop) {
+                    const int slot = nextSlot.fetch_add(1, std::memory_order_relaxed);
+                    if (slot >= waveCount) break;
+                    const qint64 b = waveStart + slot;
+                    const qint64 blockLo = b * kBlockBytes;
+                    const qint64 blockHi = std::min<qint64>(size, blockLo + kBlockBytes);
+                    const qint64 readHi = std::min<qint64>(size, blockHi + overlap);
+                    const qint64 toRead = readHi - blockLo;
+                    if (!f.seek(diskBase + blockLo) || f.read(buf.data(), toRead) != toRead) break;
+                    qsizetype skip = 0;
+                    if (!matchCase)
+                        while (skip < toRead && (static_cast<unsigned char>(buf[size_t(skip)]) & 0xc0) == 0x80) ++skip;
+                    auto& out = counts[size_t(slot)];
+                    if (skip < toRead) {
+                        scanLiteralMatches(QByteArrayView(buf.data() + skip, toRead - skip), needle, matchCase,
+                            [&](int64_t a, int64_t end) {
+                                const qint64 at = blockLo + skip + a;
+                                if (at >= blockHi) return false;
+                                ++out.count;
+                                out.lastEnd = blockLo + skip + end;
+                                return true;
+                            }, &stop);
+                    }
+                    out.ok = !stop;
+                }
+            };
+            std::vector<std::future<void>> pool;
+            const int activeWorkers = std::min(workers, waveCount);
+            pool.reserve(size_t(activeWorkers - 1));
+            for (int t = 1; t < activeWorkers; ++t)
+                pool.push_back(std::async(std::launch::async, scanWorker));
+            scanWorker();
+            for (auto& fut : pool) fut.get();
+            for (int slot = 0; slot < waveCount; ++slot) {
+                if (stop || !counts[size_t(slot)].ok) { failed = true; break; }
+                const qint64 b = waveStart + slot;
+                const qint64 blockLo = b * kBlockBytes;
+                const qint64 blockHi = std::min<qint64>(size, blockLo + kBlockBytes);
+                if (consumed <= blockLo) {
+                    result.count += counts[size_t(slot)].count;
+                    if (counts[size_t(slot)].lastEnd > consumed) consumed = counts[size_t(slot)].lastEnd;
+                } else {
+                    // 上一块末尾的匹配跨越块边界，仅从 consumed 精确重扫本块以保非重叠语义一致。
+                    const qint64 readHi = std::min<qint64>(size, blockHi + overlap);
+                    const auto bytes = read(blockLo, readHi - blockLo);
+                    if (bytes.size() != readHi - blockLo) { failed = true; break; }
+                    qsizetype skip = qsizetype(std::max<qint64>(0, consumed - blockLo));
+                    while (skip < bytes.size() && (static_cast<unsigned char>(bytes.at(skip)) & 0xc0) == 0x80) ++skip;
+                    if (skip < bytes.size()) {
+                        scanLiteralMatches(QByteArrayView(bytes).sliced(skip), needle, matchCase,
+                            [&](int64_t a, int64_t end) {
+                                const qint64 at = blockLo + skip + a;
+                                if (at >= blockHi) return false;
+                                ++result.count;
+                                consumed = blockLo + skip + end;
+                                return true;
+                            }, &stop);
+                    }
+                }
+            }
+        }
+        if (failed || stop || !unchanged()) result.count = -1;
+        return result;
+    }
+
     const auto scan=[&](qint64 lo,qint64 hi) {
         qint64 cursor=forward?lo:hi, consumed=lo;
         while (!stop && (forward?cursor<hi:cursor>lo)) {
@@ -285,6 +581,84 @@ PagedFile::Match PagedFile::search(const QByteArray& needle, qint64 origin, bool
 qint64 PagedFile::find(const QByteArray& needle, qint64 start, bool forward, const std::atomic<bool>& stop) const {
     if (needle.isEmpty() || start < 0 || start > size) return -1;
     const qint64 overlap = needle.size() - 1;
+    const qint64 spanLo = forward ? start : 0;
+    const qint64 spanHi = forward ? size : start;
+    constexpr qint64 kParallelThreshold = 16 * 1024 * 1024;
+    if (spanHi - spanLo >= kParallelThreshold && overlap <= 1024 * 1024 && isUnmodifiedDisk()) {
+        // 多线程按搜索方向领取 4 MiB 块，命中即收窄最远有效块并提前收敛。
+        constexpr qint64 kBlockBytes = 4 * 1024 * 1024;
+        const qint64 diskBase = pieces.first().offset;
+        const qint64 totalBlocks = (spanHi - spanLo + kBlockBytes - 1) / kBlockBytes;
+        const int workers = std::clamp(int(std::thread::hardware_concurrency()), 2, 8);
+        std::atomic<qint64> nextStep{0};
+        std::atomic<qint64> bestBlock{forward ? totalBlocks : -1};
+        std::atomic<bool> ioError{false};
+        std::mutex hitMutex;
+        qint64 bestPos = -1;
+        auto worker = [&] {
+            QFile f(path);
+            if (!f.open(QIODevice::ReadOnly)) { ioError = true; return; }
+            std::vector<char> buf(size_t(kBlockBytes + overlap));
+            while (!stop && !ioError.load(std::memory_order_relaxed)) {
+                const qint64 step = nextStep.fetch_add(1, std::memory_order_relaxed);
+                if (step >= totalBlocks) break;
+                const qint64 b = forward ? step : (totalBlocks - 1 - step);
+                const qint64 curBest = bestBlock.load(std::memory_order_relaxed);
+                if (forward ? (b >= curBest) : (b <= curBest)) break;
+                const qint64 blockLo = spanLo + b * kBlockBytes;
+                const qint64 blockHi = std::min<qint64>(spanHi, blockLo + kBlockBytes);
+                const qint64 readHi = std::min<qint64>(spanHi, blockHi + overlap);
+                const qint64 toRead = readHi - blockLo;
+                if (toRead < needle.size()) continue;
+                if (!f.seek(diskBase + blockLo) || f.read(buf.data(), toRead) != toRead) {
+                    ioError = true;
+                    break;
+                }
+                const qsizetype validLen = qsizetype(blockHi - blockLo);
+                qsizetype found = -1;
+                const QByteArrayView view(buf.data(), qsizetype(toRead));
+                if (forward) {
+                    qsizetype offset = 0;
+                    const qsizetype limit = std::min<qsizetype>(validLen, qsizetype(toRead) - needle.size() + 1);
+                    for (int checks = 0; offset < limit; ++checks) {
+                        if (checks >= 128) {
+                            const auto idx = view.indexOf(needle, offset);
+                            if (idx >= 0 && idx < validLen) found = idx;
+                            break;
+                        }
+                        const auto* p = static_cast<const char*>(std::memchr(buf.data() + offset, needle[0], size_t(limit - offset)));
+                        if (!p) break;
+                        if (std::memcmp(p, needle.constData(), size_t(needle.size())) == 0) {
+                            found = qsizetype(p - buf.data());
+                            break;
+                        }
+                        offset = qsizetype(p - buf.data()) + 1;
+                    }
+                } else {
+                    const auto idx = view.lastIndexOf(needle, validLen - 1);
+                    if (idx >= 0 && idx < validLen) found = idx;
+                }
+                if (found >= 0) {
+                    std::lock_guard lock(hitMutex);
+                    const qint64 latest = bestBlock.load(std::memory_order_relaxed);
+                    if (forward ? (b < latest) : (b > latest)) {
+                        bestBlock.store(b, std::memory_order_relaxed);
+                        bestPos = blockLo + found;
+                    }
+                    break;
+                }
+            }
+        };
+        std::vector<std::future<void>> pool;
+        const int activeWorkers = int(std::min<qint64>(workers, totalBlocks));
+        pool.reserve(size_t(activeWorkers - 1));
+        for (int t = 1; t < activeWorkers; ++t)
+            pool.push_back(std::async(std::launch::async, worker));
+        worker();
+        for (auto& fut : pool) fut.get();
+        return (stop || ioError || !unchanged()) ? -1 : bestPos;
+    }
+
     if (forward) {
         QByteArray carry;
         qint64 hit=-1, at=start;

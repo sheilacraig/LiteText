@@ -30,20 +30,27 @@ void format(MainWindow* w, bool xml, bool check) {
     const auto start = sel.isEmpty() ? 0 : sel.startByte;
     const auto end = sel.isEmpty() ? doc->byteLength() : sel.endByte;
     auto text = QString::fromUtf8(doc->readRange(start, end - start));
+    const QString eol = (text.contains("\r\n") || (!text.contains('\n') && doc->encoding().eol == EolStyle::CRLF))
+                            ? QStringLiteral("\r\n")
+                            : QStringLiteral("\n");
     struct LayoutResult {
         QString error, value;
     };
     auto formatted = std::make_shared<LayoutResult>();
+    auto stop = std::make_shared<std::atomic<bool>>(false);
     QProgressDialog progress(check ? "正在校验…" : "正在格式化…", "取消", 0, 0, w);
+    QObject::connect(&progress, &QProgressDialog::canceled, &progress, [stop] { *stop = true; });
     SerialTaskQueue queue;
-    queue.submit([=] { formatted->value = formatText(text, xml, formatted->error); },
+    queue.submit([=] { formatted->value = formatText(text, xml, formatted->error, stop.get(), eol); },
                  [&](bool ok) {
                      if (!ok)
                          formatted->error = "处理失败，请检查文件大小和内容";
                      progress.accept();
                  });
-    if (progress.exec() != QDialog::Accepted)
+    if (progress.exec() != QDialog::Accepted) {
+        *stop = true;
         return;
+    }
     auto& error = formatted->error;
     auto& result = formatted->value;
     if (!error.isEmpty()) {
@@ -54,8 +61,6 @@ void format(MainWindow* w, bool xml, bool check) {
         QMessageBox::information(w, "校验通过", check ? "语法正确" : "无需变更或已保留混合内容");
         return;
     }
-    if (text.contains("\r\n") && !result.contains("\r\n"))
-        result.replace("\n", "\r\n");
     if (w->currentView() != view || view->document()->docId() != id ||
         !doc->replaceRange(start, end, result.toUtf8(), version))
         QMessageBox::warning(w, "格式化", "文档已变化或只读");
@@ -89,6 +94,8 @@ void compare(MainWindow* w) {
     queue.submit(
         [=] {
             auto x = loadText(left, *stop), y = loadText(right, *stop);
+            if (*stop)
+                return;
             if (!x.error.isEmpty() || !y.error.isEmpty()) {
                 *out << x.error << y.error;
                 return;
@@ -99,7 +106,9 @@ void compare(MainWindow* w) {
                 return;
             }
             QString lh, rh;
-            DiffHtmlRenderer::renderSideBySide(x.text, y.text, palette, lh, rh);
+            DiffHtmlRenderer::renderSideBySide(x.text, y.text, palette, lh, rh, stop.get());
+            if (*stop)
+                return;
             *out << lh << rh << "diff";
         },
         [&](bool ok) {
@@ -159,5 +168,6 @@ void install(MainWindow* w) {
     auto* dual = menu->addAction("AI 对比、检索与工具…", w, [w] { showAssistant(w); });
     ai->addSeparator();
     ai->addAction(dual);
+    installLargeFileTools(w);
 }
 } // namespace litetext::data

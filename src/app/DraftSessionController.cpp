@@ -1,6 +1,7 @@
 #include "DraftSessionController.h"
 #include "DocumentManager.h"
 #include "core/io/FileIO.h"
+#include "core/storage/TextMarks.h"
 
 #include <QDir>
 #include <QElapsedTimer>
@@ -167,6 +168,7 @@ void DraftSessionController::onDocumentSaved(const QString& clearedDraftId, cons
     const bool preserveFile = store->isSameDraftFile(clearedDraftId, savedFilePath);
     m_tasks.submit([store, clearedDraftId, preserveFile]() {
         if (!preserveFile) store->removeDraftFile(clearedDraftId);
+        TextMarks::remove(QStringLiteral("draft:") + clearedDraftId);
         store->releaseDraftOwnership(clearedDraftId);
     });
     scheduleFlush();

@@ -14,7 +14,8 @@ namespace litetext {
 namespace {
 // 标注与查找、多词着色使用不同的指示器。字形指示器只参与排版。
 constexpr int foreground=10,background=11,strike=12,fontMask=13;
-constexpr int firstVariant=160,variantStride=12;
+constexpr int firstVariant=160,variantStride=8;
+constexpr int64_t kSyncDraftHashLimit=256*1024;
 
 int bgr(const QColor& color) {
     return color.red() | (color.green()<<8) | (color.blue()<<16);
@@ -25,19 +26,23 @@ QString keyFor(const ScintillaDocument& doc) {
     return doc.draftId().isEmpty()?QString{}:"draft:"+doc.draftId();
 }
 
-QString revisionFor(const ScintillaDocument& doc) {
-    if (doc.filePath().isEmpty()) {
-        QCryptographicHash hash(QCryptographicHash::Sha256);
-        doc.streamAllBytes([&](const char* data,int length) {
-            hash.addData(QByteArrayView(data,length));
-            return true;
-        });
-        return QString::fromLatin1(hash.result().toHex());
-    }
+QString fileRevision(const ScintillaDocument& doc) {
     const auto& disk=doc.diskMeta();
     return QStringLiteral("%1/%2/%3/%4").arg(disk.fileSize).arg(disk.mtimeMsUtc)
         .arg(disk.mtime100ns).arg(doc.encoding().name);
 }
+}
+
+QString ScintillaDocument::draftRevision() {
+    if (m_draftHashVersion==m_contentVersion && !m_draftHash.isEmpty()) return m_draftHash;
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    streamAllBytes([&](const char* data,int length) {
+        hash.addData(QByteArrayView(data,length));
+        return true;
+    });
+    m_draftHash=QString::fromLatin1(hash.result().toHex());
+    m_draftHashVersion=m_contentVersion;
+    return m_draftHash;
 }
 
 void ScintillaDocument::loadMarks() {
@@ -47,30 +52,57 @@ void ScintillaDocument::loadMarks() {
     TextMarks::Spans spans;
     const auto key=keyFor(*this);
     if (!key.isEmpty() && QFile::exists(TextMarks::storagePath(key)) &&
-        !TextMarks::read(key,revisionFor(*this),totalBytes(),spans))
+        !TextMarks::read(key,m_filePath.isEmpty()?draftRevision():fileRevision(*this),totalBytes(),spans))
         emit pageStatus(tr("文件已变化或标注数据无效，未应用旧标注。"));
     m_marks.reset(std::move(spans));
     renderMarks();
 }
 
-void ScintillaDocument::writeMarks(const TextMarks::Spans& spans) {
+void ScintillaDocument::writeMarks(const TextMarks::Spans& spans, bool isCurrent) {
     // 普通文档保存不需要解析标注路径或访问本地数据目录。
     if (!m_markDirty && spans.isEmpty()) return;
     const auto key=keyFor(*this);
     if (key.isEmpty()) return;
     if (spans.isEmpty() && !QFile::exists(TextMarks::storagePath(key))) {
-        m_markDirty=false;
+        if (isCurrent) m_markDirty=false;
         return;
     }
     if (!m_filePath.isEmpty() && hasExternalModification()) {
         emit pageStatus(tr("原文件已变化，未覆盖本地标注。"));
         return;
     }
-    if (!TextMarks::write(key,spans.isEmpty()?QString{}:revisionFor(*this),spans)) {
+    // 大型未命名草稿若尚未缓存哈希，放到后台线程计算并写入，避免阻塞界面。
+    if (m_filePath.isEmpty() && !spans.isEmpty() &&
+        (m_draftHashVersion!=m_contentVersion || m_draftHash.isEmpty()) &&
+        byteLength()>kSyncDraftHashLimit) {
+        auto bytes=allBytes();
+        const auto version=m_contentVersion;
+        auto hashOut=std::make_shared<QString>();
+        auto written=std::make_shared<bool>(false);
+        m_markTasks.submit(
+            [key,spans,bytes=std::move(bytes),hashOut,written] {
+                *hashOut=QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex());
+                *written=TextMarks::write(key,*hashOut,spans);
+            },
+            [this,version,spans,isCurrent,hashOut,written](bool ok) {
+                if (m_filePath.isEmpty() && m_contentVersion==version) {
+                    m_draftHash=*hashOut;
+                    m_draftHashVersion=version;
+                }
+                if (!ok || !*written) {
+                    emit pageStatus(tr("未能保存本地标注，请检查数据目录的权限和剩余空间。"));
+                    return;
+                }
+                if (isCurrent && m_contentVersion==version && m_marks.spans()==spans) m_markDirty=false;
+            });
+        return;
+    }
+    const QString revision=spans.isEmpty()?QString{}:(m_filePath.isEmpty()?draftRevision():fileRevision(*this));
+    if (!TextMarks::write(key,revision,spans)) {
         emit pageStatus(tr("未能保存本地标注，请检查数据目录的权限和剩余空间。"));
         return;
     }
-    m_markDirty=false;
+    if (isCurrent) m_markDirty=false;
 }
 
 void ScintillaDocument::persistMarks() {
@@ -102,6 +134,10 @@ void ScintillaDocument::trackSplice(int type,qint64 pos,qint64 length) {
     const bool undo=type & SC_PERFORMED_UNDO;
     m_marks.splice(pageStart()+pos,length,type & SC_MOD_INSERTTEXT,undoStep()-(undo?0:1),
                    undo,type & SC_PERFORMED_REDO);
+    if (m_pages && !m_view->send(SCI_GETMODIFY)) {
+        m_pages->capturedMarks=false;
+        m_pages->previousMarks.clear();
+    }
     m_markDirty=true;
     if (!m_markTimer.isActive()) m_markTimer.start(0);
 }
@@ -141,6 +177,10 @@ void ScintillaDocument::applyMark(TextMarks::Attribute attribute,int color) {
 }
 
 void ScintillaDocument::marksEdited() {
+    if (m_pages && m_view && !m_view->send(SCI_GETMODIFY)) {
+        m_pages->capturedMarks=false;
+        m_pages->previousMarks.clear();
+    }
     m_markDirty=true;
     renderMarks();
     persistMarks();
@@ -188,6 +228,7 @@ void ScintillaDocument::renderMarks() {
     } else if (fonts || m_markFonts) {
         m_view->send(SCI_STYLESETBOLD,firstVariant,1);
     }
+    if (fonts || m_markFonts) emit markLayoutChanged();
     m_markFonts=fonts;
 }
 
@@ -208,6 +249,7 @@ void ScintillaEditorView::configureMarks(ScintillaEditBase& view) const {
     const QColor colors[]={m_palette.editorFg,m_palette.syntaxKeyword,m_palette.syntaxString,
         m_palette.syntaxComment,m_palette.syntaxNumber,m_palette.syntaxType,
         m_palette.syntaxProperty,m_palette.syntaxOperator};
+    static_assert(std::size(colors)==variantStride);
     for (int flags=1;flags<=7;++flags) {
         for (int k=0;k<int(std::size(colors));++k) {
             const int id=firstVariant+(flags-1)*variantStride+k;

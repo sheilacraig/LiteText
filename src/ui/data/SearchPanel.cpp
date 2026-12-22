@@ -2,8 +2,11 @@
 #include "core/data/Query.h"
 #include "core/async/SerialTaskQueue.h"
 #include "core/io/FileIO.h"
+#include "core/io/LargeFileOps.h"
 #include "core/document/IEditorView.h"
 #include "ui/MainWindow.h"
+#include "ui/editor/ScintillaDocument.h"
+#include "ui/editor/ScintillaEditorView.h"
 #include "app/DocumentManager.h"
 #include <QCheckBox>
 #include <QCloseEvent>
@@ -15,11 +18,14 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 #include <QTimer>
+#include <QHash>
+#include <algorithm>
 #include <mutex>
 #include <optional>
 
@@ -73,8 +79,19 @@ class SearchPanel final : public QDockWidget {
     qint64 start = 0, length = 0, hitCount = 0;
     QString source, output;
     QVector<Edit> edits;
+    QVector<LargeHit> pagedHits;
+    std::shared_ptr<const PagedFile> pagedFile;
+    QMetaObject::Connection locateConn;
+    bool pagedMode = false;
+    bool pagedTruncated = false;
     bool folder = false;
+    bool writing = false;
     int failures = 0;
+    void updateActions() {
+        const bool idle = !stop;
+        apply->setEnabled(idle && std::any_of(files.cbegin(), files.cend(), [](const auto& f) { return f.changed; }));
+        extract->setEnabled(idle && !files.isEmpty() && (!failures || folder) && plan.mode != Mode::Convert);
+    }
     void busy(bool active) {
         conditions->setEnabled(!active);
         preview->setEnabled(!active);
@@ -89,6 +106,7 @@ class SearchPanel final : public QDockWidget {
     void invalidate() {
         if (stop)
             return;
+        QObject::disconnect(locateConn);
         apply->setEnabled(false);
         extract->setEnabled(false);
         list->clear();
@@ -96,6 +114,10 @@ class SearchPanel final : public QDockWidget {
         source.clear();
         output.clear();
         edits.clear();
+        pagedHits.clear();
+        pagedFile.reset();
+        pagedMode = false;
+        pagedTruncated = false;
         status->clear();
     }
     void drain() {
@@ -130,7 +152,7 @@ class SearchPanel final : public QDockWidget {
             hitCount += file.count;
             failures += !file.error.isEmpty();
             const bool complete = file.hits.size() == file.count;
-            const bool choices = plan.mode == Mode::Regex && complete && file.changed;
+            const bool choices = !pagedMode && plan.mode == Mode::Regex && complete && file.changed;
             if (file.changed && file.error.isEmpty()) {
                 parent->setCheckState(0, Qt::Unchecked);
                 if (choices)
@@ -175,13 +197,15 @@ class SearchPanel final : public QDockWidget {
             return;
         }
         auto bytes = std::make_shared<QByteArray>();
+        std::shared_ptr<const PagedFile> pagedSnap;
+        QString pagedTitle;
         if (!folder) {
             auto* view = w->currentView();
             if (!view)
                 return;
             auto* doc = view->document();
-            if (doc->isPaged() || doc->isApplyingReplacement()) {
-                status->setText("请选择普通文档，或等待替换结束");
+            if (doc->isApplyingReplacement()) {
+                status->setText("请等待当前替换结束");
                 return;
             }
             auto sel = doc->selection();
@@ -190,11 +214,29 @@ class SearchPanel final : public QDockWidget {
                 status->setText("请先选择文本");
                 return;
             }
-            start = selected ? sel.startByte : 0;
-            length = selected ? sel.selectedBytes() : doc->byteLength();
-            docId = doc->docId();
-            version = doc->contentVersion();
-            *bytes = doc->readRange(start, length);
+            if (doc->isPaged() && !selected) {
+                if (plan.mode != Mode::Regex && plan.mode != Mode::Filter &&
+                    plan.mode != Mode::Extract && plan.mode != Mode::Frequency) {
+                    status->setText("大文件整文件扫描支持正则查找替换、高级筛选、高频串提取与全部提取；其他模式请先选中片段");
+                    return;
+                }
+                pagedSnap = doc->pagedSnapshot();
+                if (!pagedSnap) {
+                    status->setText("无法读取大文件快照");
+                    return;
+                }
+                pagedMode = true;
+                pagedFile = pagedSnap;
+                pagedTitle = doc->displayName() + QStringLiteral("（大文件全文）");
+                docId = doc->docId();
+                version = doc->contentVersion();
+            } else {
+                start = selected ? sel.startByte : 0;
+                length = selected ? sel.selectedBytes() : doc->byteLength();
+                docId = doc->docId();
+                version = doc->contentVersion();
+                *bytes = doc->readRange(start, length);
+            }
         }
         busy(true);
         status->setText("扫描中…");
@@ -205,16 +247,39 @@ class SearchPanel final : public QDockWidget {
         auto text = std::make_shared<QString>();
         auto out = std::make_shared<QString>();
         auto changes = std::make_shared<RegexPreview>();
-        auto masks = mask->text().split(';', Qt::SkipEmptyParts),
-             exclusions = omit->text().split(';', Qt::SkipEmptyParts);
+        auto largeRes = std::make_shared<LargeQueryResult>();
+        auto splitMasks = [](const QString& text) {
+            QStringList out;
+            for (const auto& part : text.split(';', Qt::SkipEmptyParts))
+                if (const auto item = part.trimmed(); !item.isEmpty())
+                    out << item;
+            return out;
+        };
+        auto masks = splitMasks(mask->text()), exclusions = splitMasks(omit->text());
         bool scan = folder;
-        tick.start(scan ? 40 : 8);
+        const bool isPagedRun = bool(pagedSnap);
+        tick.start(scan || isPagedRun ? 40 : 8);
         tasks.submit(
             [=] {
                 if (scan)
                     scanDirectory(root, masks, exclusions, q, *token,
                                   [box](FilePreview f) { box->post(std::move(f)); });
-                else {
+                else if (isPagedRun) {
+                    *largeRes = LargeFileOps::queryPaged(
+                        *pagedSnap, q, *token, 5000, FileLimits::regularBytes,
+                        [box](const LargeHit& h) {
+                            std::lock_guard lock(box->mutex);
+                            box->first = Hit{0, 0, int(std::min<qint64>(h.line, INT_MAX)), h.before, h.after};
+                        });
+                    QVector<Hit> previewHits;
+                    previewHits.reserve(largeRes->hits.size());
+                    for (const auto& h : largeRes->hits)
+                        previewHits.append({0, 0, int(std::min<qint64>(h.line, INT_MAX)), h.before, h.after});
+                    *out = QString::fromUtf8(largeRes->extracted);
+                    box->post({pagedTitle, largeRes->error, QStringLiteral("UTF-8"), {},
+                               std::move(previewHits), largeRes->count,
+                               q.mode == Mode::Regex && largeRes->changed && largeRes->error.isEmpty()});
+                } else {
                     *text = QString::fromUtf8(*bytes);
                     bytes->clear();
                     changes->first = [box](Hit h) {
@@ -238,12 +303,17 @@ class SearchPanel final : public QDockWidget {
                 source = std::move(*text);
                 output = std::move(*out);
                 edits = std::move(changes->edits);
-                apply->setEnabled(std::any_of(files.cbegin(), files.cend(), [](const auto& f) { return f.changed; }));
-                extract->setEnabled(!files.isEmpty() && (!failures || folder) && q.mode != Mode::Convert);
+                if (isPagedRun) {
+                    pagedHits = std::move(largeRes->hits);
+                    pagedTruncated = largeRes->truncated;
+                }
+                updateActions();
                 if (!folder && files.size() == 1 && files.first().changed)
                     list->topLevelItem(0)->setCheckState(0, Qt::Checked);
                 if (!folder && failures)
                     status->setText(files.first().error);
+                else if (isPagedRun && pagedTruncated)
+                    status->setText(status->text() + QStringLiteral("（提取预览已达上限，点击提取可流式导出到文件）"));
             });
     }
     void applySelected() {
@@ -261,6 +331,93 @@ class SearchPanel final : public QDockWidget {
         }
         if (jobs->isEmpty()) {
             status->setText("请先勾选要应用的变更");
+            return;
+        }
+        if (!folder && pagedMode) {
+            auto* view = w->currentScintillaView();
+            auto doc = view ? view->scintillaDocument() : std::shared_ptr<ScintillaDocument>{};
+            if (!doc || !doc->isPaged() || doc->docId() != docId || doc->contentVersion() != version ||
+                doc->isReadOnly() || doc->isApplyingReplacement()) {
+                status->setText("文档已切换、改变或只读，请重新预览");
+                return;
+            }
+            auto snap = doc->pagedSnapshot();
+            if (!snap) return;
+            busy(true);
+            status->setText("正在执行大文件全文正则替换…");
+            auto token = stop;
+            auto q = plan;
+            auto res = std::make_shared<LargeReplaceResult>();
+            const auto expectedId = docId;
+            const auto expectedVer = version;
+            tasks.submit(
+                [snap, q, token, res] {
+                    *res = LargeFileOps::replaceAll(*snap, q.pattern, q.replacement, true, q.sensitive, {}, *token);
+                },
+                [this, snap, q, token, res, expectedId, expectedVer](bool ok) {
+                    busy(false);
+                    if (!ok || *token) {
+                        status->setText(*token ? "已取消替换，原文未修改" : "大文件替换失败");
+                        updateActions();
+                        return;
+                    }
+                    if (!res->error.isEmpty()) {
+                        if (res->error.contains(QStringLiteral("流式替换并导出到文件")) &&
+                            QMessageBox::question(this, QStringLiteral("大文件流式导出替换"),
+                                                  res->error + QStringLiteral("\n\n是否选择新文件执行流式替换并导出？"),
+                                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) == QMessageBox::Yes) {
+                            const auto outPath = QFileDialog::getSaveFileName(this, QStringLiteral("流式替换导出到文件"));
+                            if (!outPath.isEmpty()) {
+                                writing = true;
+                                busy(true);
+                                status->setText("正在流式替换并导出…");
+                                auto exportToken = stop;
+                                auto exportRes = std::make_shared<LargeReplaceResult>();
+                                tasks.submit(
+                                    [snap, q, outPath, exportToken, exportRes] {
+                                        *exportRes = LargeFileOps::replaceAll(
+                                            *snap, q.pattern, q.replacement, true, q.sensitive, outPath, *exportToken);
+                                    },
+                                    [this, exportToken, exportRes, outPath](bool exportOk) {
+                                        writing = false;
+                                        busy(false);
+                                        updateActions();
+                                        if (exportOk && !*exportToken && exportRes->error.isEmpty())
+                                            status->setText(QStringLiteral("已流式替换 %1 处并导出至 %2")
+                                                                .arg(exportRes->replacedCount)
+                                                                .arg(outPath));
+                                        else
+                                            status->setText(exportRes->error.isEmpty() ? QStringLiteral("流式导出取消或失败")
+                                                                                       : exportRes->error);
+                                    });
+                                return;
+                            }
+                        }
+                        status->setText(res->error);
+                        updateActions();
+                        return;
+                    }
+                    auto* curView = w->currentScintillaView();
+                    auto curDoc = curView ? curView->scintillaDocument() : std::shared_ptr<ScintillaDocument>{};
+                    if (!curDoc || curDoc->docId() != expectedId || curDoc->contentVersion() != expectedVer ||
+                        curDoc->isReadOnly()) {
+                        status->setText("文档已切换或变化，未应用替换");
+                        updateActions();
+                        return;
+                    }
+                    if (res->replacedCount == 0) {
+                        status->setText("全文无匹配项");
+                        updateActions();
+                        return;
+                    }
+                    if (!curDoc->applyPagedFileEdit(std::move(res->patched))) {
+                        status->setText("应用替换失败，请检查源文件状态");
+                        updateActions();
+                        return;
+                    }
+                    invalidate();
+                    status->setText(QStringLiteral("已全文替换 %1 处，可按 Ctrl+Z 一步撤销").arg(res->replacedCount));
+                });
             return;
         }
         if (!folder) {
@@ -329,6 +486,7 @@ class SearchPanel final : public QDockWidget {
         QSet<QString> open;
         for (int i = 0; i < w->tabCount(); ++i)
             open.insert(FileIO::canonicalPathKey(w->viewAt(i)->document()->filePath()));
+        writing = true;
         busy(true);
         list->setEnabled(false);
         status->setText("正在写入…");
@@ -347,6 +505,7 @@ class SearchPanel final : public QDockWidget {
                 }
             },
             [=, this](bool ok) {
+                writing = false;
                 busy(false);
                 list->setEnabled(true);
                 int written = 0;
@@ -361,7 +520,42 @@ class SearchPanel final : public QDockWidget {
             });
     }
     void collect() {
-        if (!folder && plan.mode != Mode::Regex && plan.mode != Mode::Rules) {
+        if (!folder && pagedMode) {
+            if (!pagedTruncated && plan.mode != Mode::Regex) {
+                w->createNewTab("提取结果", output.toUtf8(), false);
+                return;
+            }
+            auto snap = pagedFile;
+            if (!snap) return;
+            auto query = plan;
+            if (query.mode == Mode::Regex) query.mode = Mode::Extract;
+            if (query.mode == Mode::Frequency) {
+                w->createNewTab("高频统计（前段）", output.toUtf8(), false);
+                return;
+            }
+            const QString outPath = QFileDialog::getSaveFileName(this, QStringLiteral("流式导出提取结果"));
+            if (outPath.isEmpty()) return;
+            writing = true;
+            busy(true);
+            status->setText("正在流式导出…");
+            auto token = stop;
+            auto res = std::make_shared<ExternalOpResult>();
+            tasks.submit(
+                [snap, query, outPath, token, res] {
+                    *res = LargeFileOps::filterToFile(*snap, query, outPath, *token);
+                },
+                [this, token, res, outPath](bool ok) {
+                    writing = false;
+                    busy(false);
+                    updateActions();
+                    if (ok && !*token && res->ok)
+                        status->setText(QStringLiteral("已流式导出 %1 条至 %2").arg(res->outputLines).arg(outPath));
+                    else
+                        status->setText(res->error.isEmpty() ? QStringLiteral("流式导出取消或失败") : res->error);
+                });
+            return;
+        }
+        if (!folder && plan.mode != Mode::Regex) {
             w->createNewTab("提取结果", output.toUtf8(), false);
             return;
         }
@@ -377,6 +571,52 @@ class SearchPanel final : public QDockWidget {
         auto token = stop;
         tasks.submit(
             [=]() mutable {
+                if (scan && query.mode == Mode::Frequency) {
+                    auto options = QRegularExpression::UseUnicodePropertiesOption | QRegularExpression::MultilineOption;
+                    if (!query.sensitive)
+                        options |= QRegularExpression::CaseInsensitiveOption;
+                    QRegularExpression re(query.pattern, options);
+                    if (!re.isValid()) {
+                        *error = re.errorString();
+                        return;
+                    }
+                    QHash<QString, qint64> counts;
+                    for (const auto& file : items) {
+                        if (*token)
+                            return;
+                        if (!file.error.isEmpty())
+                            continue;
+                        auto doc = loadText(file.path, *token);
+                        if (!doc.error.isEmpty() || doc.disk != file.disk) {
+                            *error = "文件已变化，请重新扫描";
+                            return;
+                        }
+                        auto it = re.globalMatch(doc.text);
+                        while (it.hasNext()) {
+                            if (*token)
+                                return;
+                            const auto key = it.next().captured();
+                            if (!key.isEmpty())
+                                ++counts[query.sensitive ? key : key.toCaseFolded()];
+                        }
+                        if (!it.isValid()) {
+                            *error = "正则匹配中止，请简化表达式";
+                            return;
+                        }
+                    }
+                    auto keys = counts.keys();
+                    std::sort(keys.begin(), keys.end(), [&](const auto& a, const auto& b) {
+                        return counts.value(a) == counts.value(b) ? a < b : counts.value(a) > counts.value(b);
+                    });
+                    for (const auto& key : keys) {
+                        text->append((QString::number(counts.value(key)) + "\t" + key + "\n").toUtf8());
+                        if (text->size() > FileLimits::regularBytes) {
+                            *error = "提取结果超出普通文档容量";
+                            return;
+                        }
+                    }
+                    return;
+                }
                 for (const auto& file : items) {
                     if (!file.error.isEmpty())
                         continue;
@@ -393,8 +633,12 @@ class SearchPanel final : public QDockWidget {
                         *error = r.error;
                         return;
                     }
+                    if (scan && query.mode == Mode::Rules && !r.changed)
+                        continue;
                     if (!text->isEmpty() && !text->endsWith('\n'))
                         text->append('\n');
+                    if (scan && query.mode == Mode::Rules)
+                        text->append(("=== " + file.path + " ===\n").toUtf8());
                     text->append(r.output.toUtf8());
                     if (text->size() > FileLimits::regularBytes) {
                         *error = "提取结果超出普通文档容量";
@@ -404,6 +648,7 @@ class SearchPanel final : public QDockWidget {
             },
             [=, this](bool ok) {
                 busy(false);
+                updateActions();
                 if (ok && error->isEmpty() && !*token)
                     w->createNewTab("提取结果", *text, false);
                 else
@@ -411,6 +656,8 @@ class SearchPanel final : public QDockWidget {
             });
     }
     void locate(QTreeWidgetItem* item) {
+        if (stop)
+            return;
         auto* parent = item->parent();
         if (!parent)
             return;
@@ -418,6 +665,35 @@ class SearchPanel final : public QDockWidget {
         const auto hit = file.hits.at(parent->indexOfChild(item));
         if (plan.mode == Mode::Rules) {
             status->setText("多轮规则的位置对应各轮中间结果");
+            return;
+        }
+        if (!folder && pagedMode) {
+            const int hitIdx = parent->indexOfChild(item);
+            if (hitIdx < 0 || hitIdx >= pagedHits.size()) return;
+            const auto largeHit = pagedHits.at(hitIdx);
+            auto* scView = w->currentScintillaView();
+            auto scDoc = scView ? scView->scintillaDocument() : std::shared_ptr<ScintillaDocument>{};
+            if (!scDoc || !scDoc->isPaged() || scDoc->docId() != docId || scDoc->contentVersion() != version) {
+                status->setText("请回到原文档或重新预览");
+                return;
+            }
+            if (largeHit.byteStart >= scDoc->pageStart() && largeHit.byteEnd <= scDoc->pageStart() + scDoc->byteLength()) {
+                scDoc->setByteSelection(largeHit.byteStart - scDoc->pageStart(), largeHit.byteEnd - scDoc->pageStart());
+                scView->focusEditor();
+                return;
+            }
+            QObject::disconnect(locateConn);
+            QPointer<ScintillaDocument> docPtr(scDoc.get());
+            QPointer<ScintillaEditorView> viewPtr(scView);
+            locateConn = QObject::connect(scDoc.get(), &ScintillaDocument::stateChanged, this, [this, docPtr, viewPtr, largeHit]() {
+                if (!docPtr || docPtr->pageMoving()) return;
+                if (largeHit.byteStart >= docPtr->pageStart() && largeHit.byteEnd <= docPtr->pageStart() + docPtr->byteLength()) {
+                    QObject::disconnect(locateConn);
+                    docPtr->setByteSelection(largeHit.byteStart - docPtr->pageStart(), largeHit.byteEnd - docPtr->pageStart());
+                    if (viewPtr) viewPtr->focusEditor();
+                }
+            });
+            scDoc->navigate(ScintillaDocument::PageAction::Jump, std::max<qint64>(0, largeHit.byteStart - 4096));
             return;
         }
         auto* view = w->currentView();
@@ -558,6 +834,11 @@ class SearchPanel final : public QDockWidget {
             pattern->setFocus();
         }
     }
+    bool isWriting() const { return writing && bool(stop); }
+    void cancelReadOnlyTask() {
+        if (stop && !writing)
+            *stop = true;
+    }
 };
 } // namespace
 void openSearch(MainWindow* w, int mode, bool directory) {
@@ -569,5 +850,17 @@ void openSearch(MainWindow* w, int mode, bool directory) {
     dock->show();
     dock->raise();
     static_cast<SearchPanel*>(dock)->select(mode, directory);
+}
+bool hasActiveDiskWrite(MainWindow* w) {
+    if (!w)
+        return false;
+    auto* dock = w->findChild<QDockWidget*>("dataSearch");
+    return dock && static_cast<SearchPanel*>(dock)->isWriting();
+}
+void cancelBackgroundTasks(MainWindow* w) {
+    if (!w)
+        return;
+    if (auto* dock = w->findChild<QDockWidget*>("dataSearch"))
+        static_cast<SearchPanel*>(dock)->cancelReadOnlyTask();
 }
 } // namespace litetext::data

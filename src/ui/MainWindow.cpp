@@ -95,6 +95,9 @@ MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent, DraftSession
     connect(m_statusBar, &StatusBarController::languageSelected, this, [this](TextLanguage language) {
         if (auto* view = currentView()) view->document()->setLanguage(language);
     });
+    connect(m_statusBar, &StatusBarController::largeFileModeRequested, this, [this]() {
+        data::showLargeFileController(this);
+    });
     m_fileOpen = new FileOpenQueue(m_docs, this);
     auto* stopOpen = new QPushButton(this);
     statusBar()->addWidget(stopOpen);
@@ -208,6 +211,7 @@ MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent, DraftSession
 }
 
 MainWindow::~MainWindow() {
+    data::cancelBackgroundTasks(this);
     m_tools->unsplit();
     m_findBar->cancelReplacement();
     m_drafts->detachHost();
@@ -658,6 +662,11 @@ void MainWindow::closeEvent(QCloseEvent* event) {
     }
     event->ignore();
     if (m_closePhase != ClosePhase::Idle) return;
+    if (data::hasActiveDiskWrite(this)) {
+        statusBar()->showMessage(tr("目录批量写入正在进行，请等待完成或停止后再关闭窗口。"), 5000);
+        return;
+    }
+    data::cancelBackgroundTasks(this);
     m_findBar->cancelReplacement();
     m_tools->cancelTextJob();
     m_docs->beginCloseAll();
