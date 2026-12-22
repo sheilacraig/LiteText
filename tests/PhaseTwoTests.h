@@ -1131,10 +1131,12 @@ private slots:
             QFile f(big);
             QVERIFY(f.open(QIODevice::WriteOnly));
             const auto chunk=QByteArray("0123456789\n").repeated(100000);
-            for (int i=0;i<92;++i) QCOMPARE(f.write(chunk),chunk.size());
+            for (int i=0;i<2;++i) QCOMPARE(f.write(chunk),chunk.size());
             f.close();
             ScintillaEditorView v;
-            QCOMPARE(v.loadFromFile(big).error,OpenError::None);
+            FileLimits pagedLimits;
+            pagedLimits.forcePaged=true;
+            QCOMPARE(v.loadFromFile(big,pagedLimits).error,OpenError::None);
             auto d=v.scintillaDocument();
             QVERIFY(d->isPaged());
             d->setByteSelection(0,4);

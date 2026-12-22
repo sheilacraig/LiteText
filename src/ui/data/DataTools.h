@@ -9,6 +9,8 @@ void showLargeFileController(MainWindow* w);
 void showTable(MainWindow* w, const QString& path, bool current = false);
 void showAssistant(MainWindow* w);
 bool hasActiveDiskWrite(MainWindow* w);
+void beginBackgroundDiskWrite();
+void endBackgroundDiskWrite();
 void cancelBackgroundTasks(MainWindow* w);
 } // namespace data
 } // namespace litetext

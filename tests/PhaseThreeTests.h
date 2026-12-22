@@ -461,6 +461,9 @@ class PhaseThreeTests : public QObject {
             QCOMPARE(t.cell(t.order[0], 0), QString("invalid"));
             QCOMPARE(t.cell(t.order[1], 0), QString("1960-01-01"));
             QCOMPARE(t.cell(t.order[2], 0), QString("2020-01-01"));
+            // 全部无法解析的日期格式应显式报错返回 false。
+            QVERIFY(!t.sort(0, Sort::Date, false, "HH:mm:ss", stop));
+            QVERIFY(!t.error.isEmpty());
 
             Table c;
             QVERIFY(c.parse("k,v\n1,a\n1,b\n", ',', stop));
@@ -468,7 +471,10 @@ class PhaseThreeTests : public QObject {
             Export spec;
             spec.transform = Transform::Combine;
             spec.argument = "|";
-            QVERIFY(!output(c, spec).isEmpty());
+            const auto combined = output(c, spec);
+            QVERIFY(!combined.isEmpty());
+            QVERIFY(combined.contains(",extra\n"));
+            QVERIFY(!combined.contains(",|extra"));
         }
 
         // 4. SearchPanel 提取后不锁死按钮、文件掩码自动 trim、目录频次跨文件聚合。
@@ -485,7 +491,9 @@ class PhaseThreeTests : public QObject {
             auto* panel = w.findChild<QDockWidget*>("dataSearch");
             QVERIFY(panel);
             w.currentView()->setInitialContent("foo foo", true);
-            panel->findChild<QPlainTextEdit*>()->setPlainText("foo");
+            auto* edit = panel->findChild<QPlainTextEdit*>();
+            QVERIFY(edit);
+            edit->setPlainText("foo");
             for (auto* e : panel->findChildren<QLineEdit*>())
                 if (e->placeholderText().startsWith("替换为"))
                     e->setText("bar");
@@ -495,29 +503,40 @@ class PhaseThreeTests : public QObject {
                         return b;
                 return nullptr;
             };
-            button("查找并预览")->click();
-            QTRY_VERIFY_WITH_TIMEOUT(button("应用勾选")->isEnabled() && button("提取到新标签")->isEnabled(), 3000);
+            auto* searchBtn = button("查找并预览");
+            auto* applyBtn = button("应用勾选");
+            auto* extractBtn = button("提取到新标签");
+            QVERIFY(searchBtn && applyBtn && extractBtn);
+            searchBtn->click();
+            QTRY_VERIFY_WITH_TIMEOUT(applyBtn->isEnabled() && extractBtn->isEnabled(), 3000);
             const int tabsBefore = w.tabCount();
-            button("提取到新标签")->click();
+            extractBtn->click();
             QTRY_VERIFY_WITH_TIMEOUT(w.tabCount() == tabsBefore + 1, 3000);
-            QVERIFY(button("应用勾选")->isEnabled());
-            QVERIFY(button("提取到新标签")->isEnabled());
+            QVERIFY(applyBtn->isEnabled());
+            QVERIFY(extractBtn->isEnabled());
 
             // 切换到目录 + 高频串提取 + 带空格的文件掩码。
-            auto combos = panel->findChildren<QComboBox*>();
-            QVERIFY(combos.size() >= 2);
-            combos[0]->setCurrentIndex(2); // 目录及子目录
-            combos[1]->setCurrentIndex(4); // 高频串提取
-            panel->findChild<QLineEdit*>("searchDirectory")->setText(dir.path());
+            QComboBox *scopeCombo = nullptr, *modeCombo = nullptr;
+            for (auto* cb : panel->findChildren<QComboBox*>()) {
+                if (cb->findText("目录及子目录") >= 0) scopeCombo = cb;
+                if (cb->findText("高频串提取") >= 0) modeCombo = cb;
+            }
+            QVERIFY(scopeCombo && modeCombo);
+            scopeCombo->setCurrentIndex(scopeCombo->findText("目录及子目录"));
+            modeCombo->setCurrentIndex(modeCombo->findText("高频串提取"));
+            auto* dirEdit = panel->findChild<QLineEdit*>("searchDirectory");
+            QVERIFY(dirEdit);
+            dirEdit->setText(dir.path());
             for (auto* e : panel->findChildren<QLineEdit*>())
                 if (e->text().contains("*.txt"))
                     e->setText("*.txt; *.md");
-            panel->findChild<QPlainTextEdit*>()->setPlainText("\\w+");
-            button("查找并预览")->click();
+            edit->setPlainText("\\w+");
+            searchBtn->click();
             auto* tree = panel->findChild<QTreeWidget*>();
+            QVERIFY(tree);
             QTRY_COMPARE_WITH_TIMEOUT(tree->topLevelItemCount(), 2, 3000);
             const int tabs2 = w.tabCount();
-            button("提取到新标签")->click();
+            extractBtn->click();
             QTRY_VERIFY_WITH_TIMEOUT(w.tabCount() == tabs2 + 1, 3000);
             const auto freqOut = w.currentView()->document()->allBytes();
             QVERIFY2(freqOut.contains("3\tfoo\n"), freqOut.constData());

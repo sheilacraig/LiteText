@@ -30,7 +30,28 @@ PagedFile PagedFile::open(const QString& path) {
     file.bom = input.peek(3) == QByteArray::fromHex("efbbbf");
     file.size = file.source.fileSize - (file.bom ? 3 : 0);
     if (file.size > 0) file.pieces.append({file.bom ? 3 : 0, file.size, {}});
+    file.rebuildPieceIndex();
     return file;
+}
+
+bool PagedFile::matchesOriginalDisk() const {
+    if (!source.exists) return false;
+    const qint64 origOffset = bom ? 3 : 0;
+    const qint64 origSize = std::max<qint64>(0, source.fileSize - origOffset);
+    if (size != origSize) return false;
+    if (origSize == 0) return pieces.isEmpty();
+    return pieces.size() == 1 && pieces.first().added.isEmpty() &&
+           pieces.first().offset == origOffset && pieces.first().length == origSize;
+}
+
+void PagedFile::rebuildPieceIndex() {
+    pieceEnds.clear();
+    pieceEnds.reserve(pieces.size());
+    qint64 acc = 0;
+    for (const auto& p : pieces) {
+        acc += p.length;
+        pieceEnds.append(acc);
+    }
 }
 
 PagedFile::Page PagedFile::readSlice(const QString& path, qint64 offset, qint64 length) {
@@ -40,8 +61,9 @@ PagedFile::Page PagedFile::readSlice(const QString& path, qint64 offset, qint64 
         result.error = QStringLiteral("无法打开文件。");
         return result;
     }
+    const qint64 clampedLen = std::clamp<qint64>(length, 0, FileLimits::regularBytes);
     const qint64 first = std::clamp<qint64>(offset, 0, file.size);
-    const qint64 last = std::clamp<qint64>(first + std::max<qint64>(0, length), first, file.size);
+    const qint64 last = std::clamp<qint64>(first + clampedLen, first, file.size);
     const qint64 base = std::max<qint64>(0, first - 4);
     const qint64 count = std::min<qint64>(file.size, last + 4) - base;
     const auto block = file.read(base, count);
@@ -95,7 +117,21 @@ bool PagedFile::saveIndexCache(const Index& idx) const {
     feed(qint64(idx.checkpoints.size()));
     for (const qint64 cp : idx.checkpoints) feed(cp);
     if (out.write(hash.result()) != 32) return false;
-    return s.status() == QDataStream::Ok && unchanged() && out.commit();
+    if (!(s.status() == QDataStream::Ok && unchanged() && out.commit())) return false;
+    // LRU 清理索引缓存目录，限制最多 64 个文件且总大小 ≤ 256 MiB，防止长期无限膨胀。
+    const QDir cacheDir(QFileInfo(target).absolutePath());
+    auto entries = cacheDir.entryInfoList({QStringLiteral("*.ltidx")}, QDir::Files, QDir::Time);
+    constexpr int kMaxFiles = 64;
+    constexpr qint64 kMaxTotalBytes = 256LL * 1024 * 1024;
+    qint64 totalBytes = 0;
+    for (int i = 0; i < entries.size(); ++i) {
+        totalBytes += entries[i].size();
+        if (i >= kMaxFiles || totalBytes > kMaxTotalBytes) {
+            if (FileIO::canonicalPathKey(entries[i].absoluteFilePath()) != FileIO::canonicalPathKey(target))
+                QFile::remove(entries[i].absoluteFilePath());
+        }
+    }
+    return true;
 }
 
 bool PagedFile::loadIndexCache(Index& out) const {
@@ -148,11 +184,22 @@ bool PagedFile::unchanged() const {
 
 bool PagedFile::stream(qint64 start, qint64 length, const Sink& sink) const {
     if (start < 0 || start > size || length < 0 || length > size - start || !unchanged()) return false;
+    if (length == 0) return true;
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) return false;
-    for (const auto& piece : pieces) {
-        if (!length) break;
-        if (start >= piece.length) { start -= piece.length; continue; }
+    qsizetype idx = 0;
+    if (pieceEnds.size() == pieces.size() && !pieces.isEmpty()) {
+        auto it = std::upper_bound(pieceEnds.cbegin(), pieceEnds.cend(), start);
+        idx = qsizetype(it - pieceEnds.cbegin());
+        if (idx > 0) start -= pieceEnds[idx - 1];
+    } else {
+        while (idx < pieces.size() && start >= pieces[idx].length) {
+            start -= pieces[idx].length;
+            ++idx;
+        }
+    }
+    for (; idx < pieces.size() && length > 0; ++idx) {
+        const auto& piece = pieces[idx];
         auto left = std::min(piece.length - start, length);
         if (piece.added.isEmpty() && !file.seek(piece.offset + start)) return false;
         while (left > 0) {
@@ -231,6 +278,7 @@ void PagedFile::replace(qint64 start, qint64 length, const QByteArray& text) {
     append(start + length, size);
     pieces.swap(next);
     size += text.size() - length;
+    rebuildPieceIndex();
 }
 
 PagedFile::Index PagedFile::index(const std::atomic<bool>& stop) const {
@@ -266,7 +314,7 @@ PagedFile::Index PagedFile::index(const std::atomic<bool>& stop) const {
             auto scanWorker = [&] {
                 QFile f(path);
                 if (!f.open(QIODevice::ReadOnly)) return;
-                std::vector<char> buf(size_t(kBlockBytes) + 1);
+                QByteArray buf(qsizetype(kBlockBytes + 1), Qt::Uninitialized);
                 while (!stop) {
                     const int slot = nextSlot.fetch_add(1, std::memory_order_relaxed);
                     if (slot >= waveCount) break;
@@ -473,7 +521,7 @@ PagedFile::Match PagedFile::search(const QByteArray& needle, qint64 origin, bool
             auto scanWorker = [&] {
                 QFile f(path);
                 if (!f.open(QIODevice::ReadOnly)) return;
-                std::vector<char> buf(size_t(kBlockBytes + overlap + 8));
+                QByteArray buf(qsizetype(kBlockBytes + overlap + 8), Qt::Uninitialized);
                 while (!stop) {
                     const int slot = nextSlot.fetch_add(1, std::memory_order_relaxed);
                     if (slot >= waveCount) break;
@@ -598,7 +646,7 @@ qint64 PagedFile::find(const QByteArray& needle, qint64 start, bool forward, con
         auto worker = [&] {
             QFile f(path);
             if (!f.open(QIODevice::ReadOnly)) { ioError = true; return; }
-            std::vector<char> buf(size_t(kBlockBytes + overlap));
+            QByteArray buf(qsizetype(kBlockBytes + overlap), Qt::Uninitialized);
             while (!stop && !ioError.load(std::memory_order_relaxed)) {
                 const qint64 step = nextStep.fetch_add(1, std::memory_order_relaxed);
                 if (step >= totalBlocks) break;
@@ -768,6 +816,7 @@ bool PagedFile::readDiff(const QString& diff) {
     if (s.status()!=QDataStream::Ok || file.read(32)!=hash.result() || !file.atEnd() || !unchanged()) return false;
     pieces.swap(next);
     size = total;
+    rebuildPieceIndex();
     return true;
 }
 } // namespace litetext

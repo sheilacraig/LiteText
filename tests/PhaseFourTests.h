@@ -5,12 +5,14 @@
 #include "core/io/PagedFile.h"
 #include "core/io/TextCodec.h"
 #include "core/storage/AppPaths.h"
+#include "core/text/DiffEngine.h"
 #include "ui/MainWindow.h"
 #include "ui/data/DataTools.h"
 #include "ui/editor/ScintillaDocument.h"
 #include "ui/editor/ScintillaEditorView.h"
 #include "ui/widgets/FindReplaceBar.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QDockWidget>
 #include <QElapsedTimer>
@@ -26,6 +28,8 @@
 #include <QTreeWidget>
 #include <QtTest/QtTest>
 #include <atomic>
+#include <future>
+#include <thread>
 
 namespace litetext {
 
@@ -120,7 +124,34 @@ private slots:
         QCOMPARE(cached.stride, idx.stride);
         QCOMPARE(cached.checkpoints, idx.checkpoints);
 
-        // 修改磁盘文件 1 字节 -> 旧缓存必须失效
+        // 1) 位翻转损坏 .ltidx -> 校验失败拒绝
+        const QString cacheFile = pf.indexCachePath();
+        {
+            QByteArray rawCache = readAll(cacheFile);
+            QVERIFY(rawCache.size() > 64);
+            QByteArray flipped = rawCache;
+            flipped[flipped.size() - 1] = char(flipped[flipped.size() - 1] ^ 0xFF);
+            QVERIFY(writeBytes(cacheFile, flipped));
+            PagedFile::Index corrupt;
+            QVERIFY(!pf.loadIndexCache(corrupt));
+            // 2) 截断 .ltidx -> 校验失败拒绝
+            QVERIFY(writeBytes(cacheFile, rawCache.left(rawCache.size() / 2)));
+            QVERIFY(!pf.loadIndexCache(corrupt));
+            // 恢复有效缓存后测试 3) 同尺寸 mtime 变化 -> 旧缓存失效
+            QVERIFY(writeBytes(cacheFile, rawCache));
+            QVERIFY(pf.loadIndexCache(corrupt));
+            QFile touch(path);
+            QVERIFY(touch.open(QIODevice::ReadWrite));
+            const auto oldTime = QFileInfo(path).lastModified();
+            QVERIFY(touch.setFileTime(oldTime.addSecs(5), QFileDevice::FileModificationTime));
+            touch.close();
+            const auto pfTouched = PagedFile::open(path);
+            PagedFile::Index staleTime;
+            QVERIFY(!pfTouched.loadIndexCache(staleTime));
+            QVERIFY(pfTouched.saveIndexCache(idx));
+        }
+
+        // 4) 修改磁盘文件 1 字节 -> 旧缓存必须失效
         QFile mutate(path);
         QVERIFY(mutate.open(QIODevice::Append));
         QCOMPARE(mutate.write("!"), qint64(1));
@@ -188,13 +219,24 @@ private slots:
         QCOMPARE(pf.search(QByteArrayLiteral("aa"), 0, true, false, true, stop).count, qint64(3));
         QCOMPARE(pf.search(QByteArrayLiteral("NO_SUCH_TOKEN"), 0, true, true, false, stop).start, qint64(-1));
 
-        // 取消令牌立即中止
+        // 预置取消令牌立即中止 + 真实运行中途异步取消
         std::atomic<bool> cancelled{true};
         QElapsedTimer t;
         t.start();
         auto mc = pf.search(QByteArrayLiteral("NO_SUCH_TOKEN"), 0, true, true, true, cancelled);
         QVERIFY(t.elapsed() < 200);
         QCOMPARE(mc.count, qint64(-1));
+
+        std::atomic<bool> liveStop{false};
+        auto fut = std::async(std::launch::async, [&] {
+            return pf.search(QByteArrayLiteral("NO_SUCH_TOKEN"), 0, true, false, true, liveStop);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        t.restart();
+        liveStop = true;
+        const auto liveRes = fut.get();
+        QVERIFY(t.elapsed() < 500);
+        QVERIFY(liveRes.count <= 0);
     }
 
     // 3. 按字节区间切片读取（UTF-8/CRLF 边界对齐）与强制快速浏览模式
@@ -206,12 +248,21 @@ private slots:
         const QString path = dir.filePath(QStringLiteral("slice_utf8.txt"));
         QVERIFY(writeBytes(path, bom + body));
 
-        // 刻意从中文 3 字节字符内部（offset = 1）和 \r\n 中间切片
-        const auto s1 = PagedFile::readSlice(path, 1, 13);
+        // 刻意从中文 3 字节字符内部（offset = 1）和 \r\n 正中间（last = 13，即 '\n' 处）切片
+        // "你好世界" 占 0..11，'\r' 在 12，'\n' 在 13 -> boundary(13) 必须回退到 12，避免劈开 CRLF！
+        const auto s1 = PagedFile::readSlice(path, 1, 12);
         QVERIFY(s1.error.isEmpty());
         QVERIFY(s1.bytes.isValidUtf8());
         QCOMPARE(s1.start, qint64(0)); // 向前对齐到 "你" 的首字节
-        QVERIFY(!s1.bytes.endsWith('\r')); // 不在 \r 与 \n 之间劈开
+        QCOMPARE(s1.bytes, QByteArrayLiteral("你好世界"));
+        QVERIFY(!s1.startsMidLine);
+        QVERIFY(!s1.bytes.endsWith('\r'));
+
+        // 从行中切入验证 startsMidLine == true
+        const auto sMid = PagedFile::readSlice(path, 4, 8);
+        QVERIFY(sMid.error.isEmpty());
+        QCOMPARE(sMid.start, qint64(3)); // 对齐到 "好"
+        QVERIFY(sMid.startsMidLine);
 
         // TextCodec::inspect: forcePaged
         FileLimits forceLimits;
@@ -221,10 +272,11 @@ private slots:
         QVERIFY(prePaged.paged);
         QVERIFY(prePaged.encoding.hasBom);
 
-        // TextCodec::inspect: sliceLength
+        // TextCodec::inspect: sliceLength（即便同时设了很小的 maxFileBytes 也不应误杀 slice）
         FileLimits sliceLimits;
+        sliceLimits.maxFileBytes = 8;
         sliceLimits.sliceStart = 1;
-        sliceLimits.sliceLength = 13;
+        sliceLimits.sliceLength = 12;
         const auto preSlice = TextCodec::inspect(path, sliceLimits, nullptr);
         QCOMPARE(preSlice.error, OpenError::None);
         QVERIFY(!preSlice.paged);
@@ -497,7 +549,7 @@ private slots:
         QVERIFY2(mRes.ok, qPrintable(mRes.error));
         QCOMPARE(readAll(mOpts.outputPath), bom + body);
 
-        // 按行数拆分（每份 50 行 -> 121 行拆为 3 份）
+        // 按行数拆分（每份 50 行 -> 121 行拆为 3 份）并合并回比
         const QString lineDir = dir.filePath(QStringLiteral("by_lines"));
         SplitOptions lOpts;
         lOpts.mode = SplitMode::ByLines;
@@ -507,8 +559,14 @@ private slots:
         const auto lRes = LargeFileOps::splitFile(pf, lOpts, stop);
         QVERIFY2(lRes.ok, qPrintable(lRes.error));
         QCOMPARE(lRes.outputFiles.size(), 3);
+        MergeOptions mlOpts;
+        mlOpts.inputPaths = lRes.outputFiles;
+        mlOpts.outputPath = dir.filePath(QStringLiteral("merged_lines.txt"));
+        mlOpts.ensureNewlineBetween = false;
+        QVERIFY(LargeFileOps::mergeFiles(mlOpts, stop).ok);
+        QCOMPARE(readAll(mlOpts.outputPath), body);
 
-        // 按份数拆分（拆为 4 份）
+        // 按份数拆分（拆为 4 份）并合并回比
         const QString partDir = dir.filePath(QStringLiteral("by_parts"));
         SplitOptions pOpts;
         pOpts.mode = SplitMode::ByParts;
@@ -518,6 +576,12 @@ private slots:
         const auto pRes = LargeFileOps::splitFile(pf, pOpts, stop);
         QVERIFY2(pRes.ok, qPrintable(pRes.error));
         QVERIFY(pRes.outputFiles.size() >= 3 && pRes.outputFiles.size() <= 4);
+        MergeOptions mpOpts;
+        mpOpts.inputPaths = pRes.outputFiles;
+        mpOpts.outputPath = dir.filePath(QStringLiteral("merged_parts.txt"));
+        mpOpts.ensureNewlineBetween = false;
+        QVERIFY(LargeFileOps::mergeFiles(mpOpts, stop).ok);
+        QCOMPARE(readAll(mpOpts.outputPath), body);
 
         // 合并缺少结尾换行的两个文件（自动补换行）
         const QString f1 = dir.filePath(QStringLiteral("a.txt"));
@@ -538,6 +602,13 @@ private slots:
     void uiPagedReplaceUndoModeToggleAndSearchPanel() {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
+        const QString prevBase = AppPaths::portableBaseDir();
+        AppPaths::setPortableBaseDir(dir.path());
+        struct RestoreBase {
+            QString prev;
+            ~RestoreBase() { AppPaths::setPortableBaseDir(prev); }
+        } guard{prevBase};
+
         QByteArray content;
         for (int i = 0; i < 200; ++i)
             content += QStringLiteral("item_%1 alpha_token value=%2\n").arg(i, 3, 10, QLatin1Char('0')).arg(i).toUtf8();
@@ -547,7 +618,8 @@ private slots:
         MainWindow win(false);
         // 回归守卫：绝不引入名为 pagedControls 的控件
         QVERIFY(!win.findChild<QWidget*>(QStringLiteral("pagedControls")));
-        QVERIFY(win.menuBar()->findChild<QMenu*>(QStringLiteral("largeFileMenu")) != nullptr);
+        auto* largeMenu = win.menuBar()->findChild<QMenu*>(QStringLiteral("largeFileMenu"));
+        QVERIFY(largeMenu != nullptr);
 
         FileLimits limits;
         limits.forcePaged = true;
@@ -580,14 +652,17 @@ private slots:
         doc->undo();
         const auto afterUndo = doc->pagedSnapshot();
         QCOMPARE(afterUndo->read(0, afterUndo->size), content);
+        QVERIFY(!doc->isModified());
 
         // SearchPanel 支持大文件全文正则预览与全文替换
-        for (auto* act : win.menuBar()->findChild<QMenu*>(QStringLiteral("largeFileMenu"))->actions()) {
+        for (auto* act : largeMenu->actions()) {
             if (act->objectName() == QStringLiteral("largeFile.search")) act->trigger();
         }
         auto* panel = win.findChild<QDockWidget*>(QStringLiteral("dataSearch"));
         QVERIFY(panel != nullptr);
-        panel->findChild<QPlainTextEdit*>()->setPlainText(QStringLiteral(R"(value=(\d+))"));
+        auto* patternEdit = panel->findChild<QPlainTextEdit*>();
+        QVERIFY(patternEdit != nullptr);
+        patternEdit->setPlainText(QStringLiteral(R"(value=(\d+))"));
         for (auto* e : panel->findChildren<QLineEdit*>()) {
             if (e->placeholderText().startsWith(QStringLiteral("替换为"))) e->setText(QStringLiteral("V[$1]"));
         }
@@ -600,6 +675,7 @@ private slots:
         searchBtn->click();
         QTRY_VERIFY_WITH_TIMEOUT(searchBtn->isEnabled() && applyBtn->isEnabled(), 10000);
         auto* tree = panel->findChild<QTreeWidget*>();
+        QVERIFY(tree != nullptr);
         QCOMPARE(tree->topLevelItemCount(), 1);
         QCOMPARE(tree->topLevelItem(0)->text(1), QStringLiteral("200"));
 
@@ -612,6 +688,206 @@ private slots:
         // 同样支持一步撤销
         doc->undo();
         QCOMPARE(doc->pagedSnapshot()->read(0, doc->pagedSnapshot()->size), content);
+    }
+
+    // 10. 评审缺陷专项回归：#27/#44 分页单点替换、#36/#63/#73 取消不报成功且无残余文件、#37 数字+去重不丢行、
+    //     #38 递归哈希子桶、#39/#40 频次默认输出与非法模式拒绝、#52 替换撤销保留脏标记、#56 拒绝非 UTF-8、#1/#2 Diff 取消
+    void reviewRegressionFixes() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString prevBase = AppPaths::portableBaseDir();
+        AppPaths::setPortableBaseDir(dir.path());
+        struct RestoreBase {
+            QString prev;
+            ~RestoreBase() { AppPaths::setPortableBaseDir(prev); }
+        } guard{prevBase};
+
+        // 1) #27 & #44 & #52: 分页单点替换只替换当前选中命中 + 只读守卫 + 替换前有未保存修改撤销后仍为 modified
+        {
+            const QByteArray orig = QByteArrayLiteral("alpha alpha alpha\n");
+            const QString p = dir.filePath(QStringLiteral("replace_one.txt"));
+            QVERIFY(writeBytes(p, orig));
+            MainWindow win(false);
+            FileLimits lim;
+            lim.forcePaged = true;
+            QVERIFY(win.openFile(p, false, lim) != nullptr);
+            auto doc = win.currentScintillaView()->scintillaDocument();
+            QVERIFY(doc->isPaged());
+            auto* bar = win.findReplaceBar();
+            bar->openReplace();
+            bar->setQueryText(QStringLiteral("alpha"));
+            bar->setReplaceText(QStringLiteral("BETA"));
+            bar->setMatchCase(true);
+            doc->setByteSelection(0, 5);
+            bar->replaceOneAction();
+            // 只能替换第 1 处，绝不能替换整篇文档！
+            QCOMPARE(doc->pagedSnapshot()->read(0, doc->pagedSnapshot()->size),
+                     QByteArrayLiteral("BETA alpha alpha\n"));
+
+            // 只读模式下单次替换无效
+            doc->setReadOnlyMode(true);
+            doc->setByteSelection(5, 10);
+            bar->replaceOneAction();
+            QCOMPARE(doc->pagedSnapshot()->read(0, doc->pagedSnapshot()->size),
+                     QByteArrayLiteral("BETA alpha alpha\n"));
+            doc->setReadOnlyMode(false);
+
+            // #52: 当前页有未保存改动（undo 栈此时为空），再执行全文件替换并 Ctrl+Z 撤销 -> 必须保持 isModified()==true！
+            QVERIFY(doc->isModified());
+            bar->replaceAllAction();
+            QTRY_VERIFY_WITH_TIMEOUT(!bar->isReplacing() && bar->lastReplacementCount() == 2, 10000);
+            QCOMPARE(doc->pagedSnapshot()->read(0, doc->pagedSnapshot()->size),
+                     QByteArrayLiteral("BETA BETA BETA\n"));
+            doc->undo();
+            QCOMPARE(doc->pagedSnapshot()->read(0, doc->pagedSnapshot()->size),
+                     QByteArrayLiteral("BETA alpha alpha\n"));
+            QVERIFY(doc->isModified());
+        }
+
+        // 2) #36 & #63 & #73: 运行中途取消必须返回 ok=false，且不残留输出文件或已提交分片
+        {
+            QByteArray raw;
+            for (int i = 0; i < 4000; ++i) raw += QStringLiteral("line_%1_payload_abcdef\n").arg(i).toUtf8();
+            const QString src = dir.filePath(QStringLiteral("cancel_src.txt"));
+            QVERIFY(writeBytes(src, raw));
+            const auto pf = PagedFile::open(src);
+
+            // 取消 sortExternal
+            std::atomic<bool> stopSort{false};
+            const QString sortOut = dir.filePath(QStringLiteral("cancel_sort.txt"));
+            ExternalSortOptions sOpts;
+            sOpts.runBudgetBytes = 32 * 1024;
+            const auto sr = LargeFileOps::sortExternal(pf, sortOut, sOpts, stopSort,
+                [&](qint64, qint64) { stopSort = true; });
+            QVERIFY(!sr.ok);
+            QVERIFY(!sr.error.isEmpty());
+            QVERIFY(!QFileInfo::exists(sortOut));
+
+            // 取消 dedupeExternal
+            std::atomic<bool> stopDedupe{false};
+            const QString dedupeOut = dir.filePath(QStringLiteral("cancel_dedupe.txt"));
+            const auto dr = LargeFileOps::dedupeExternal(pf, dedupeOut, {}, stopDedupe,
+                [&](qint64, qint64) { stopDedupe = true; });
+            QVERIFY(!dr.ok);
+            QVERIFY(!dr.error.isEmpty());
+            QVERIFY(!QFileInfo::exists(dedupeOut));
+
+            // 取消 filterToFile
+            std::atomic<bool> stopFilt{false};
+            const QString filtOut = dir.filePath(QStringLiteral("cancel_filter.txt"));
+            data::Query fq;
+            fq.mode = data::Mode::Filter;
+            fq.pattern = QStringLiteral("line_");
+            const auto fr = LargeFileOps::filterToFile(pf, fq, filtOut, stopFilt,
+                [&](qint64, qint64) { stopFilt = true; });
+            QVERIFY(!fr.ok);
+            QVERIFY(!fr.error.isEmpty());
+            QVERIFY(!QFileInfo::exists(filtOut));
+
+            // 取消 splitFile（先产生至少 1 个已提交分片再取消，确认回滚清理全部残余分片）
+            std::atomic<bool> stopSplit{false};
+            const QString splitDir = dir.filePath(QStringLiteral("cancel_split"));
+            SplitOptions spOpts;
+            spOpts.mode = SplitMode::ByLines;
+            spOpts.value = 10;
+            spOpts.outputDir = splitDir;
+            const auto spr = LargeFileOps::splitFile(pf, spOpts, stopSplit,
+                [&](qint64, qint64) { stopSplit = true; });
+            QVERIFY(!spr.ok);
+            QVERIFY(spr.outputFiles.isEmpty());
+            QVERIFY(QDir(splitDir).entryList(QDir::NoDotAndDotDot | QDir::AllEntries).isEmpty());
+        }
+
+        // 3) #37: 数值排序 + 去重绝不能把不同非数字行或 "1"/"1.0"/" 1 " 静默合并
+        {
+            const QString p = dir.filePath(QStringLiteral("num_unique.txt"));
+            QVERIFY(writeBytes(p, QByteArrayLiteral("foo\nbar\nfoo\n1\n1.0\n 1 \n1\n2\n")));
+            const auto pf = PagedFile::open(p);
+            ExternalSortOptions opts;
+            opts.numeric = true;
+            opts.unique = true;
+            std::atomic<bool> stop{false};
+            const QString out = dir.filePath(QStringLiteral("num_unique_out.txt"));
+            const auto r = LargeFileOps::sortExternal(pf, out, opts, stop);
+            QVERIFY2(r.ok, qPrintable(r.error));
+            const auto lines = QString::fromUtf8(readAll(out)).split('\n', Qt::SkipEmptyParts);
+            // 仅去除完全重复的 "foo" 和 "1"，保留 "bar", "foo", " 1 ", "1", "1.0", "2" 共 6 行
+            QCOMPARE(lines.size(), 6);
+            QVERIFY(lines.contains(QStringLiteral("foo")));
+            QVERIFY(lines.contains(QStringLiteral("bar")));
+            QVERIFY(lines.contains(QStringLiteral("1")));
+            QVERIFY(lines.contains(QStringLiteral("1.0")));
+            QVERIFY(lines.contains(QStringLiteral(" 1 ")));
+            QVERIFY(lines.contains(QStringLiteral("2")));
+        }
+
+        // 4) #38: 极小内存预算触发外部去重递归子桶拆分，严格保持首次出现顺序且无临时残留
+        {
+            QByteArray raw;
+            QStringList expected;
+            QSet<QString> seen;
+            for (int i = 0; i < 4000; ++i) {
+                const int id = (i * 997 + 3) % 3000;
+                const QString line = QStringLiteral("uniq_key_%1_payload_0123456789abcdef").arg(id);
+                raw += line.toUtf8() + '\n';
+                if (!seen.contains(line)) {
+                    seen.insert(line);
+                    expected.append(line);
+                }
+            }
+            const QString p = dir.filePath(QStringLiteral("subbucket_src.txt"));
+            QVERIFY(writeBytes(p, raw));
+            const QString tmpParent = dir.filePath(QStringLiteral("subbucket_tmp"));
+            QVERIFY(QDir().mkpath(tmpParent));
+            ExternalDedupeOptions opts;
+            opts.memoryBudgetBytes = 4 * 1024; // 强制触发递归子桶拆分
+            opts.tempDir = tmpParent;
+            std::atomic<bool> stop{false};
+            const QString out = dir.filePath(QStringLiteral("subbucket_out.txt"));
+            const auto r = LargeFileOps::dedupeExternal(PagedFile::open(p), out, opts, stop);
+            QVERIFY2(r.ok, qPrintable(r.error));
+            QCOMPARE(r.outputLines, qint64(expected.size()));
+            QCOMPARE(QString::fromUtf8(readAll(out)).split('\n', Qt::SkipEmptyParts), expected);
+            QVERIFY(QDir(tmpParent).entryList(QDir::NoDotAndDotDot | QDir::AllEntries).isEmpty());
+        }
+
+        // 5) #39 & #40: queryPaged 频次统计默认 extractByteLimit==0 正常输出 + 拒绝不支持模式
+        {
+            const QString p = dir.filePath(QStringLiteral("freq_default.txt"));
+            QVERIFY(writeBytes(p, QByteArrayLiteral("cat dog cat\n")));
+            const auto pf = PagedFile::open(p);
+            std::atomic<bool> stop{false};
+            data::Query q;
+            q.mode = data::Mode::Frequency;
+            q.pattern = QStringLiteral("[a-z]+");
+            const auto fr = LargeFileOps::queryPaged(pf, q, stop); // default extractByteLimit = 0
+            QVERIFY(fr.error.isEmpty());
+            QVERIFY(fr.extracted.contains("2\tcat\n"));
+            QVERIFY(fr.extracted.contains("1\tdog\n"));
+
+            q.mode = data::Mode::Rules;
+            QVERIFY(!LargeFileOps::queryPaged(pf, q, stop).error.isEmpty());
+            q.mode = data::Mode::Fuzzy;
+            QVERIFY(!LargeFileOps::queryPaged(pf, q, stop).error.isEmpty());
+        }
+
+        // 6) #56: 非 UTF-8（UTF-16LE 与非法字节）被 TextCodec::inspect(forcePaged=true) 拒绝
+        {
+            const QString u16 = dir.filePath(QStringLiteral("utf16.txt"));
+            QVERIFY(writeBytes(u16, QByteArray::fromHex("fffe41004200")));
+            const QString gb = dir.filePath(QStringLiteral("gb18030.txt"));
+            QVERIFY(writeBytes(gb, QByteArray::fromHex("d6d0cec40a"))); // "中文\n" in GBK
+            FileLimits lim;
+            lim.forcePaged = true;
+            QVERIFY(TextCodec::inspect(u16, lim, nullptr).error != OpenError::None);
+            QVERIFY(TextCodec::inspect(gb, lim, nullptr).error != OpenError::None);
+        }
+
+        // 7) #1/#2: DiffEngine 取消契约
+        {
+            std::atomic<bool> stop{true};
+            QVERIFY(DiffEngine::compute(QStringLiteral("abc"), QStringLiteral("xyz"), &stop).isEmpty());
+        }
     }
 };
 

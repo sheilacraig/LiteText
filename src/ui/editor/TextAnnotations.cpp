@@ -23,7 +23,7 @@ int bgr(const QColor& color) {
 
 QString keyFor(const ScintillaDocument& doc) {
     if (!doc.filePath().isEmpty()) return "file:"+FileIO::canonicalPathKey(doc.filePath());
-    return doc.draftId().isEmpty()?QString{}:"draft:"+doc.draftId();
+    return doc.draftId().isEmpty()?QString{}:TextMarks::draftKey(doc.draftId());
 }
 
 QString fileRevision(const ScintillaDocument& doc) {
@@ -47,14 +47,18 @@ QString ScintillaDocument::draftRevision() {
 
 void ScintillaDocument::loadMarks() {
     m_markTimer.stop();
+    m_markWriteGen->fetch_add(1, std::memory_order_acq_rel);
+    m_markWritePending = false;
     m_markDirty=false;
     m_savingMarks.clear();
+    m_lastFontSpans.clear();
     TextMarks::Spans spans;
     const auto key=keyFor(*this);
     if (!key.isEmpty() && QFile::exists(TextMarks::storagePath(key)) &&
         !TextMarks::read(key,m_filePath.isEmpty()?draftRevision():fileRevision(*this),totalBytes(),spans))
         emit pageStatus(tr("文件已变化或标注数据无效，未应用旧标注。"));
     m_marks.reset(std::move(spans));
+    ++m_markVersion;
     renderMarks();
 }
 
@@ -64,6 +68,7 @@ void ScintillaDocument::writeMarks(const TextMarks::Spans& spans, bool isCurrent
     const auto key=keyFor(*this);
     if (key.isEmpty()) return;
     if (spans.isEmpty() && !QFile::exists(TextMarks::storagePath(key))) {
+        m_markWriteGen->fetch_add(1, std::memory_order_acq_rel);
         if (isCurrent) m_markDirty=false;
         return;
     }
@@ -71,32 +76,48 @@ void ScintillaDocument::writeMarks(const TextMarks::Spans& spans, bool isCurrent
         emit pageStatus(tr("原文件已变化，未覆盖本地标注。"));
         return;
     }
-    // 大型未命名草稿若尚未缓存哈希，放到后台线程计算并写入，避免阻塞界面。
+    // 大型未命名草稿若尚未缓存哈希，放到后台线程计算并写入，避免阻塞界面；
+    // 通过代次号 + 队列忙节流，避免连续修改重复拷贝全文以及过期任务回写覆盖新状态。
     if (m_filePath.isEmpty() && !spans.isEmpty() &&
         (m_draftHashVersion!=m_contentVersion || m_draftHash.isEmpty()) &&
         byteLength()>kSyncDraftHashLimit) {
+        if (m_markTasks.isBusy()) {
+            m_markWritePending = true;
+            return;
+        }
         auto bytes=allBytes();
         const auto version=m_contentVersion;
+        const auto expectedDraft=m_draftId;
+        const uint64_t myGen = m_markWriteGen->fetch_add(1, std::memory_order_acq_rel) + 1;
+        auto genRef = m_markWriteGen;
         auto hashOut=std::make_shared<QString>();
         auto written=std::make_shared<bool>(false);
+        auto skipped=std::make_shared<bool>(false);
         m_markTasks.submit(
-            [key,spans,bytes=std::move(bytes),hashOut,written] {
+            [key,spans,bytes=std::move(bytes),myGen,genRef,hashOut,written,skipped] {
+                if (genRef->load(std::memory_order_acquire) != myGen) { *skipped = true; return; }
                 *hashOut=QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex());
+                if (genRef->load(std::memory_order_acquire) != myGen) { *skipped = true; return; }
                 *written=TextMarks::write(key,*hashOut,spans);
             },
-            [this,version,spans,isCurrent,hashOut,written](bool ok) {
-                if (m_filePath.isEmpty() && m_contentVersion==version) {
+            [this,version,expectedDraft,spans,isCurrent,myGen,hashOut,written,skipped](bool ok) {
+                const bool retry = std::exchange(m_markWritePending, false);
+                if (!*skipped && m_filePath.isEmpty() && m_draftId == expectedDraft && m_contentVersion==version) {
                     m_draftHash=*hashOut;
                     m_draftHashVersion=version;
                 }
-                if (!ok || !*written) {
+                if (!*skipped && (!ok || !*written)) {
                     emit pageStatus(tr("未能保存本地标注，请检查数据目录的权限和剩余空间。"));
-                    return;
+                } else if (!*skipped && isCurrent && m_filePath.isEmpty() && m_draftId == expectedDraft &&
+                           m_contentVersion==version && m_marks.spans()==spans &&
+                           m_markWriteGen->load(std::memory_order_acquire) == myGen) {
+                    m_markDirty=false;
                 }
-                if (isCurrent && m_contentVersion==version && m_marks.spans()==spans) m_markDirty=false;
+                if (retry) persistMarks();
             });
         return;
     }
+    m_markWriteGen->fetch_add(1, std::memory_order_acq_rel);
     const QString revision=spans.isEmpty()?QString{}:(m_filePath.isEmpty()?draftRevision():fileRevision(*this));
     if (!TextMarks::write(key,revision,spans)) {
         emit pageStatus(tr("未能保存本地标注，请检查数据目录的权限和剩余空间。"));
@@ -134,6 +155,8 @@ void ScintillaDocument::trackSplice(int type,qint64 pos,qint64 length) {
     const bool undo=type & SC_PERFORMED_UNDO;
     m_marks.splice(pageStart()+pos,length,type & SC_MOD_INSERTTEXT,undoStep()-(undo?0:1),
                    undo,type & SC_PERFORMED_REDO);
+    ++m_markVersion;
+    m_markWriteGen->fetch_add(1, std::memory_order_acq_rel);
     if (m_pages && !m_view->send(SCI_GETMODIFY)) {
         m_pages->capturedMarks=false;
         m_pages->previousMarks.clear();
@@ -182,6 +205,8 @@ void ScintillaDocument::marksEdited() {
         m_pages->previousMarks.clear();
     }
     m_markDirty=true;
+    ++m_markVersion;
+    m_markWriteGen->fetch_add(1, std::memory_order_acq_rel);
     renderMarks();
     persistMarks();
     emit stateChanged();
@@ -198,6 +223,7 @@ void ScintillaDocument::renderMarks() {
         m_view->send(SCI_INDICATORCLEARRANGE,0,size);
     }
     bool fonts=false;
+    TextMarks::Spans visibleFontSpans;
     const auto& spans=m_marks.spans();
     auto it=std::lower_bound(spans.cbegin(),spans.cend(),base,
         [](const TextMarks::Span& s,qint64 pos) {return s.end<=pos;});
@@ -216,19 +242,24 @@ void ScintillaDocument::renderMarks() {
         const auto flags=(style.flags>>1)&7;
         if (flags) {
             fonts=true;
+            visibleFontSpans.append({a,b,{-1,-1,int(flags)}});
             fill(fontMask,flags);
         }
     }
     m_view->send(SCI_SETINDICATORCURRENT,previous);
     m_view->send(SCI_SETINDICATORVALUE,value);
+    const bool fontLayoutChanged = (visibleFontSpans != m_lastFontSpans);
     // 字形改变会影响字宽和折行，通知视图重新排版，保留词法器原有字节。
     if (fonts && !m_markFonts) {
         if (auto* editor=qobject_cast<ScintillaEditorView*>(m_view.data()))
             editor->configureMarks(*editor);
-    } else if (fonts || m_markFonts) {
+    } else if (fontLayoutChanged) {
         m_view->send(SCI_STYLESETBOLD,firstVariant,1);
     }
-    if (fonts || m_markFonts) emit markLayoutChanged();
+    if (fontLayoutChanged) {
+        m_lastFontSpans = std::move(visibleFontSpans);
+        emit markLayoutChanged();
+    }
     m_markFonts=fonts;
 }
 

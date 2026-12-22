@@ -64,7 +64,7 @@ Source loadText(const QString& path, const std::atomic<bool>& stop) {
     return src;
 }
 
-static QString expand(const QString& value, const QRegularExpressionMatch& match, QString& error) {
+QString expandReplacement(const QString& value, const QRegularExpressionMatch& match, QString& error) {
     QString out;
     for (int i = 0; i < value.size(); ++i) {
         QChar c = value[i];
@@ -239,10 +239,7 @@ Result analyze(const QString& text, const Query& query, const std::atomic<bool>&
                     auto matches = [&](const Condition& condition) {
                         if (!condition.literal.isEmpty())
                             return content.contains(condition.literal);
-                        auto match = condition.expression.matchView(content);
-                        if (!match.isValid())
-                            error = "筛选匹配中止，请简化表达式";
-                        return match.hasMatch();
+                        return condition.expression.matchView(content).hasMatch();
                     };
                     if (!(query.any ? std::any_of(tests.begin(), tests.end(), matches)
                                     : std::all_of(tests.begin(), tests.end(), matches))) {
@@ -292,7 +289,7 @@ Result analyze(const QString& text, const Query& query, const std::atomic<bool>&
         }
         auto replacement = query.mode == Mode::Extract || skipped.contains(int(result.count))
                                ? m.captured()
-                               : expand(query.replacement, m, error);
+                               : expandReplacement(query.replacement, m, error);
         if (!error.isEmpty())
             return result;
         if (result.count < limit) {

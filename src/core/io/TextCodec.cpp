@@ -56,7 +56,7 @@ QByteArray TextCodec::encode(const QString& text, const QString& name, bool* val
 PreflightResult TextCodec::inspect(const QString& path, const FileLimits& limits, const std::atomic<bool>* cancel) {
     const auto disk = FileIO::queryDiskMeta(path);
     QFile file(path);
-    if (!disk.exists || (limits.maxFileBytes > 0 && disk.fileSize > limits.maxFileBytes) ||
+    if (!disk.exists || (limits.sliceLength <= 0 && limits.maxFileBytes > 0 && disk.fileSize > limits.maxFileBytes) ||
         !file.open(QIODevice::ReadOnly) || (cancel && *cancel))
         return FileIO::preflightCheck(path, limits, cancel);
     auto name = limits.requestedEncoding;

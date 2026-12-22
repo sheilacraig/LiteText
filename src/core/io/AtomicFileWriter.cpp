@@ -124,6 +124,10 @@ SaveResult AtomicFileWriter::writeStream(const QString& targetPath,
 
     if (!ok) {
         DeleteFileW(tmpW.c_str());
+        if (res.error == SaveError::None) {
+            res.error = SaveError::Aborted;
+            if (res.errorMessage.isEmpty()) res.errorMessage = QStringLiteral("写入已中止。");
+        }
         return res;
     }
 
@@ -183,6 +187,10 @@ SaveResult AtomicFileWriter::writeStream(const QString& targetPath,
     tmpFile.close();
     if (!ok) {
         QFile::remove(tmpPath);
+        if (res.error == SaveError::None) {
+            res.error = SaveError::Aborted;
+            if (res.errorMessage.isEmpty()) res.errorMessage = QStringLiteral("写入已中止。");
+        }
         return res;
     }
     if (preReplaceCheck && !preReplaceCheck(res)) {

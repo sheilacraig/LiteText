@@ -25,64 +25,7 @@ namespace {
 constexpr qint64 kMaxLineBytes = 64 * 1024 * 1024;
 constexpr qint64 kMaxPatchAddedBytes = 64 * 1024 * 1024;
 constexpr qint64 kMaxPatchEdits = 200'000;
-
-QString expandCapture(const QString& value, const QRegularExpressionMatch& match, QString& error) {
-    QString out;
-    auto isAsciiDigit = [](QChar ch) { return ch >= QLatin1Char('0') && ch <= QLatin1Char('9'); };
-    for (int i = 0; i < value.size(); ++i) {
-        QChar c = value[i];
-        if ((c != '$' && c != '\\') || i + 1 == value.size()) {
-            out += c;
-            continue;
-        }
-        auto next = value[i + 1];
-        if (next == c) {
-            out += c;
-            ++i;
-            continue;
-        }
-        if (isAsciiDigit(next) || (c == '$' && next == '{')) {
-            int index = -1;
-            if (next == '{') {
-                int end = value.indexOf('}', i + 2);
-                if (end < 0) {
-                    error = QStringLiteral("捕获组缺少右花括号");
-                    return {};
-                }
-                const auto name = value.mid(i + 2, end - i - 2);
-                if (name.isEmpty()) {
-                    error = QStringLiteral("替换表达式引用了不存在的捕获组");
-                    return {};
-                }
-                bool numeric = std::all_of(name.cbegin(), name.cend(), isAsciiDigit);
-                if (numeric) {
-                    index = name.toInt(&numeric);
-                    if (!numeric) index = -1;
-                } else {
-                    index = match.regularExpression().namedCaptureGroups().indexOf(name);
-                }
-                i = end;
-            } else {
-                int start = i + 1;
-                while (i + 1 < value.size() && isAsciiDigit(value[i + 1])) ++i;
-                bool ok = false;
-                index = value.mid(start, i - start + 1).toInt(&ok);
-                if (!ok) index = -1;
-            }
-            if (index < 0 || index > match.regularExpression().captureCount()) {
-                error = QStringLiteral("替换表达式引用了不存在的捕获组");
-                return {};
-            }
-            out += match.captured(index);
-        } else if (c == '\\' && (next == 'n' || next == 'r' || next == 't')) {
-            out += next == 'n' ? '\n' : next == 'r' ? '\r' : '\t';
-            ++i;
-        } else {
-            out += c;
-        }
-    }
-    return out;
-}
+constexpr int kMaxSplitParts = 10'000;
 
 struct LineView {
     qint64 byteStart = 0;
@@ -215,7 +158,8 @@ struct FilterCondition {
 };
 
 bool compileFilterLevels(const data::Query& query, QVector<QVector<FilterCondition>>& levels, QString& error) {
-    QRegularExpression::PatternOptions options = QRegularExpression::UseUnicodePropertiesOption;
+    QRegularExpression::PatternOptions options =
+        QRegularExpression::UseUnicodePropertiesOption | QRegularExpression::MultilineOption;
     if (!query.sensitive) options |= QRegularExpression::CaseInsensitiveOption;
     static const QString special = QStringLiteral("\\^$.|?*+()[]{}");
     for (const auto& group : query.pattern.split(QStringLiteral("\n\n"), Qt::SkipEmptyParts)) {
@@ -239,28 +183,34 @@ bool compileFilterLevels(const data::Query& query, QVector<QVector<FilterConditi
     return true;
 }
 
-bool matchFilterLevels(QStringView line, const QVector<QVector<FilterCondition>>& levels, bool any, QString& error) {
+bool matchFilterLevels(QStringView line, const QVector<QVector<FilterCondition>>& levels, bool any) {
     for (const auto& tests : levels) {
         auto matches = [&](const FilterCondition& c) {
             if (!c.literal.isEmpty()) return line.contains(c.literal);
-            const auto m = c.regex.matchView(line);
-            if (!m.isValid()) error = QStringLiteral("筛选匹配中止，请简化表达式");
-            return m.hasMatch();
+            return c.regex.matchView(line).hasMatch();
         };
         const bool ok = any ? std::any_of(tests.cbegin(), tests.cend(), matches)
                             : std::all_of(tests.cbegin(), tests.cend(), matches);
-        if (!error.isEmpty()) return false;
         if (!ok) return false;
     }
     return true;
 }
 
-bool readBinRecord(QFile& f, QByteArray& out) {
+bool readBinRecord(QFile& f, QByteArray& out, bool& ioError) {
     quint32 len = 0;
-    if (f.read(reinterpret_cast<char*>(&len), sizeof(len)) != sizeof(len)) return false;
+    const qint64 gotLen = f.read(reinterpret_cast<char*>(&len), sizeof(len));
+    if (gotLen == 0 && f.atEnd() && f.error() == QFileDevice::NoError) return false;
+    if (gotLen != sizeof(len) || qint64(len) > kMaxLineBytes) {
+        ioError = true;
+        return false;
+    }
     out.resize(qsizetype(len));
     if (len == 0) return true;
-    return f.read(out.data(), qint64(len)) == qint64(len);
+    if (f.read(out.data(), qint64(len)) != qint64(len)) {
+        ioError = true;
+        return false;
+    }
+    return true;
 }
 
 bool writeBinRecord(QFile& f, QByteArrayView data) {
@@ -272,6 +222,7 @@ bool writeBinRecord(QFile& f, QByteArrayView data) {
 struct SortKey {
     QByteArray raw;
     double num = 0.0;
+    bool numValid = false;
     QString folded;
 };
 
@@ -281,8 +232,10 @@ SortKey makeSortKey(QByteArray raw, const ExternalSortOptions& opts) {
     if (opts.numeric) {
         bool ok = false;
         const double v = QString::fromUtf8(k.raw).trimmed().toDouble(&ok);
-        k.num = (ok && std::isfinite(v)) ? v : -INFINITY;
-    } else if (!opts.caseSensitive) {
+        k.numValid = ok && std::isfinite(v);
+        k.num = k.numValid ? v : -INFINITY;
+    }
+    if (!opts.caseSensitive) {
         k.folded = QString::fromUtf8(k.raw).toCaseFolded();
     }
     return k;
@@ -291,7 +244,15 @@ SortKey makeSortKey(QByteArray raw, const ExternalSortOptions& opts) {
 int compareKeys(const SortKey& a, const SortKey& b, const ExternalSortOptions& opts) {
     int cmp = 0;
     if (opts.numeric) {
-        cmp = (a.num < b.num) ? -1 : (a.num > b.num) ? 1 : 0;
+        if (a.numValid != b.numValid) {
+            cmp = a.numValid ? 1 : -1;
+        } else if (a.numValid) {
+            cmp = (a.num < b.num) ? -1 : (a.num > b.num) ? 1 : 0;
+        }
+        // 数值相等或双侧均非数值时回落到文本比较，绝不把不同非数字行或 "1"/"1.0" 静默合并。
+        if (cmp == 0) {
+            cmp = opts.caseSensitive ? a.raw.compare(b.raw) : a.folded.compare(b.folded);
+        }
     } else if (!opts.caseSensitive) {
         cmp = a.folded.compare(b.folded);
     } else {
@@ -346,8 +307,7 @@ LargeQueryResult LargeFileOps::queryPaged(const PagedFile& file,
         if (!compileFilterLevels(query, levels, result.error)) return result;
         streamLines(file, stop, result.error, onProgress, [&](const LineView& lv) {
             const QString lineStr = QString::fromUtf8(lv.body);
-            const bool matched = matchFilterLevels(lineStr, levels, query.any, result.error);
-            if (!result.error.isEmpty()) return false;
+            const bool matched = matchFilterLevels(lineStr, levels, query.any);
             if (matched != query.exclude) {
                 if (result.count < hitLimit) {
                     LargeHit hit{lv.byteStart, lv.byteStart + lv.body.size(), lv.lineNumber, lineStr.left(256), {}};
@@ -370,7 +330,13 @@ LargeQueryResult LargeFileOps::queryPaged(const PagedFile& file,
         return result;
     }
 
-    QRegularExpression::PatternOptions options = QRegularExpression::UseUnicodePropertiesOption;
+    if (query.mode != data::Mode::Regex && query.mode != data::Mode::Extract && query.mode != data::Mode::Frequency) {
+        result.error = QStringLiteral("大文件流式查询不支持该模式，请改用正则、筛选、提取或高频统计。");
+        return result;
+    }
+
+    QRegularExpression::PatternOptions options =
+        QRegularExpression::UseUnicodePropertiesOption | QRegularExpression::MultilineOption;
     if (!query.sensitive) options |= QRegularExpression::CaseInsensitiveOption;
     QRegularExpression re(query.pattern, options);
     if (!re.isValid()) {
@@ -405,7 +371,7 @@ LargeQueryResult LargeFileOps::queryPaged(const PagedFile& file,
             const qint64 matchBytes = m.capturedView().toUtf8().size();
             const QString repl = query.mode == data::Mode::Extract
                                      ? m.captured()
-                                     : expandCapture(query.replacement, m, result.error);
+                                     : data::expandReplacement(query.replacement, m, result.error);
             if (!result.error.isEmpty()) return false;
             if (query.mode == data::Mode::Regex)
                 result.changed |= (m.capturedView() != repl);
@@ -441,13 +407,11 @@ LargeQueryResult LargeFileOps::queryPaged(const PagedFile& file,
         result.count = keys.size();
         for (const auto& k : keys) {
             const QByteArray line = (QString::number(counts.value(k)) + QLatin1Char('\t') + k + QLatin1Char('\n')).toUtf8();
-            if (extractByteLimit > 0) {
-                if (result.extracted.size() + line.size() <= extractByteLimit)
-                    result.extracted.append(line);
-                else {
-                    result.truncated = true;
-                    break;
-                }
+            if (extractByteLimit <= 0 || result.extracted.size() + line.size() <= extractByteLimit) {
+                result.extracted.append(line);
+            } else {
+                result.truncated = true;
+                break;
             }
         }
     }
@@ -473,7 +437,8 @@ ExternalOpResult LargeFileOps::filterToFile(const PagedFile& file,
     if (query.mode == data::Mode::Filter) {
         if (!compileFilterLevels(query, levels, res.error)) return res;
     } else if (query.mode == data::Mode::Extract) {
-        QRegularExpression::PatternOptions options = QRegularExpression::UseUnicodePropertiesOption;
+        QRegularExpression::PatternOptions options =
+            QRegularExpression::UseUnicodePropertiesOption | QRegularExpression::MultilineOption;
         if (!query.sensitive) options |= QRegularExpression::CaseInsensitiveOption;
         extractRe = QRegularExpression(query.pattern, options);
         if (!extractRe.isValid()) {
@@ -498,8 +463,7 @@ ExternalOpResult LargeFileOps::filterToFile(const PagedFile& file,
             ++res.inputLines;
             const QString lineStr = QString::fromUtf8(lv.body);
             if (query.mode == data::Mode::Filter) {
-                const bool matched = matchFilterLevels(lineStr, levels, query.any, res.error);
-                if (!res.error.isEmpty()) return false;
+                const bool matched = matchFilterLevels(lineStr, levels, query.any);
                 if (matched != query.exclude) {
                     ++res.outputLines;
                     outBuf.append(lv.body.constData(), lv.body.size());
@@ -525,8 +489,8 @@ ExternalOpResult LargeFileOps::filterToFile(const PagedFile& file,
         });
         return ok && flush();
     });
-    if (saved.error != SaveError::None) {
-        if (res.error.isEmpty()) res.error = saved.errorMessage;
+    if (saved.error != SaveError::None || !res.error.isEmpty() || stop) {
+        if (res.error.isEmpty()) res.error = stop ? QStringLiteral("已取消") : saved.errorMessage;
         return res;
     }
     res.ok = true;
@@ -558,7 +522,8 @@ LargeReplaceResult LargeFileOps::replaceAll(const PagedFile& file,
 
     QRegularExpression re;
     if (regex) {
-        QRegularExpression::PatternOptions opts = QRegularExpression::UseUnicodePropertiesOption;
+        QRegularExpression::PatternOptions opts =
+            QRegularExpression::UseUnicodePropertiesOption | QRegularExpression::MultilineOption;
         if (!matchCase) opts |= QRegularExpression::CaseInsensitiveOption;
         re = QRegularExpression(pattern, opts);
         if (!re.isValid()) {
@@ -611,6 +576,7 @@ LargeReplaceResult LargeFileOps::replaceAll(const PagedFile& file,
     auto appendAddedBytes = [&](const QByteArray& bytes, bool sharedLiteral = false) -> bool {
         if (bytes.isEmpty()) return true;
         if (totalAdded + bytes.size() > kMaxPatchAddedBytes) {
+            res.exceededInMemoryLimit = true;
             res.error = QStringLiteral("替换新增内容超过 64 MiB，请改用「流式替换并导出到文件」。");
             return false;
         }
@@ -701,6 +667,7 @@ LargeReplaceResult LargeFileOps::replaceAll(const PagedFile& file,
                                 }
                             } else {
                                 if (res.replacedCount > kMaxPatchEdits) {
+                                    res.exceededInMemoryLimit = true;
                                     res.error = QStringLiteral("命中超过 20 万处，请改用「流式替换并导出到文件」。");
                                     okScan = false;
                                     return false;
@@ -750,7 +717,7 @@ LargeReplaceResult LargeFileOps::replaceAll(const PagedFile& file,
                 if (stop) { res.error = QStringLiteral("已取消"); return false; }
                 const auto m = it.next();
                 const auto begin = m.capturedStart(), end = m.capturedEnd();
-                const QString repl = expandCapture(replacement, m, res.error);
+                const QString repl = data::expandReplacement(replacement, m, res.error);
                 if (!res.error.isEmpty()) return false;
                 ++res.replacedCount;
                 if (toFile) {
@@ -758,6 +725,7 @@ LargeReplaceResult LargeFileOps::replaceAll(const PagedFile& file,
                     replacedLine += repl;
                 } else {
                     if (res.replacedCount > kMaxPatchEdits) {
+                        res.exceededInMemoryLimit = true;
                         res.error = QStringLiteral("命中超过 20 万处，请改用「流式替换并导出到文件」。");
                         return false;
                     }
@@ -791,8 +759,8 @@ LargeReplaceResult LargeFileOps::replaceAll(const PagedFile& file,
 
     if (toFile) {
         const auto saved = FileIO::atomicSave(outputPath, file.bom, nullptr, runPipeline);
-        if (saved.error != SaveError::None && res.error.isEmpty())
-            res.error = saved.errorMessage;
+        if ((saved.error != SaveError::None || stop) && res.error.isEmpty())
+            res.error = stop ? QStringLiteral("已取消") : saved.errorMessage;
         return res;
     }
 
@@ -807,6 +775,7 @@ LargeReplaceResult LargeFileOps::replaceAll(const PagedFile& file,
     res.patched = file;
     res.patched.pieces = std::move(outPieces);
     res.patched.size = newSize;
+    res.patched.rebuildPieceIndex();
     res.appliedInMemory = true;
     return res;
 }
@@ -933,8 +902,8 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
             if (!run.empty() && hadTrailingEol) buf.append(defaultEol);
             return flush();
         });
-        if (saved.error != SaveError::None) {
-            if (res.error.isEmpty()) res.error = saved.errorMessage;
+        if (saved.error != SaveError::None || !res.error.isEmpty() || stop) {
+            if (res.error.isEmpty()) res.error = stop ? QStringLiteral("已取消") : saved.errorMessage;
             return res;
         }
         res.ok = true;
@@ -977,7 +946,12 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
                     return res;
                 }
                 QByteArray rec;
-                if (readBinRecord(*f, rec)) heap.push({r - start, makeSortKey(std::move(rec), options)});
+                bool ioErr = false;
+                if (readBinRecord(*f, rec, ioErr)) heap.push({r - start, makeSortKey(std::move(rec), options)});
+                if (ioErr) {
+                    res.error = QStringLiteral("临时排序分块数据损坏或读取失败。");
+                    return res;
+                }
                 inputs.push_back(std::move(f));
             }
             bool hasPrev = false;
@@ -997,8 +971,13 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
                     }
                 }
                 QByteArray nextRec;
-                if (readBinRecord(*inputs[size_t(top.idx)], nextRec))
+                bool ioErr = false;
+                if (readBinRecord(*inputs[size_t(top.idx)], nextRec, ioErr))
                     heap.push({top.idx, makeSortKey(std::move(nextRec), options)});
+                if (ioErr) {
+                    res.error = QStringLiteral("临时排序分块数据损坏或读取失败。");
+                    return res;
+                }
             }
             merged.close();
             inputs.clear();
@@ -1032,7 +1011,12 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
                 return false;
             }
             QByteArray rec;
-            if (readBinRecord(*f, rec)) heap.push({r, makeSortKey(std::move(rec), options)});
+            bool ioErr = false;
+            if (readBinRecord(*f, rec, ioErr)) heap.push({r, makeSortKey(std::move(rec), options)});
+            if (ioErr) {
+                res.error = QStringLiteral("临时排序分块数据损坏或读取失败。");
+                return false;
+            }
             inputs.push_back(std::move(f));
         }
         QByteArray outBuf;
@@ -1060,14 +1044,19 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
                 if (outBuf.size() >= 256 * 1024 && !flush()) return false;
             }
             QByteArray nextRec;
-            if (readBinRecord(*inputs[size_t(top.idx)], nextRec))
+            bool ioErr = false;
+            if (readBinRecord(*inputs[size_t(top.idx)], nextRec, ioErr))
                 heap.push({top.idx, makeSortKey(std::move(nextRec), options)});
+            if (ioErr) {
+                res.error = QStringLiteral("临时排序分块数据损坏或读取失败。");
+                return false;
+            }
         }
         if (res.outputLines > 0 && hadTrailingEol) outBuf.append(defaultEol);
         return flush();
     });
-    if (saved.error != SaveError::None) {
-        if (res.error.isEmpty()) res.error = saved.errorMessage;
+    if (saved.error != SaveError::None || !res.error.isEmpty() || stop) {
+        if (res.error.isEmpty()) res.error = stop ? QStringLiteral("已取消") : saved.errorMessage;
         return res;
     }
     res.ok = true;
@@ -1094,7 +1083,7 @@ ExternalOpResult LargeFileOps::dedupeExternal(const PagedFile& file,
         return res;
     }
 
-    const qint64 budget = std::max<qint64>(64 * 1024, options.memoryBudgetBytes);
+    const qint64 budget = std::max<qint64>(4 * 1024, options.memoryBudgetBytes);
     auto makeKey = [&](QByteArrayView body) -> QByteArray {
         return options.caseSensitive ? body.toByteArray() : QString::fromUtf8(body).toCaseFolded().toUtf8();
     };
@@ -1136,8 +1125,8 @@ ExternalOpResult LargeFileOps::dedupeExternal(const PagedFile& file,
         if (!spilled) {
             res.inputLines = inLines;
             res.outputLines = outLines;
-            if (saved.error != SaveError::None) {
-                if (res.error.isEmpty()) res.error = saved.errorMessage;
+            if (saved.error != SaveError::None || !res.error.isEmpty() || stop) {
+                if (res.error.isEmpty()) res.error = stop ? QStringLiteral("已取消") : saved.errorMessage;
                 return res;
             }
             res.ok = true;
@@ -1199,39 +1188,115 @@ ExternalOpResult LargeFileOps::dedupeExternal(const PagedFile& file,
     res.tempPeakBytes = tempBytes;
     if (!pass1Ok) return res;
 
-    // 逐桶识别重复行号并记录在紧凑位图中（每 1 亿行仅占 12.5 MiB，无需排序），每处理完一个桶即删除释放临时空间。
+    // 逐桶识别重复行号并记录在紧凑位图中（每 1 亿行仅占 12.5 MiB）。
+    // 若单桶唯一键超出内存预算，自动用新哈希种子递归再分区（最多 4 层），保证 20–50 GB 高基数仍严守内存上限。
     std::vector<uint64_t> dupBits(static_cast<size_t>((totalLines + 63) / 64), 0);
-    for (int b = 0; b < buckets; ++b) {
-        if (stop) { res.error = QStringLiteral("已取消"); return res; }
-        QFile bf(bucketPaths[b]);
+    int subSeq = 0;
+    std::function<bool(const QString&, int, size_t)> processBucket =
+        [&](const QString& bucketPath, int depth, size_t seed) -> bool {
+        if (stop) { res.error = QStringLiteral("已取消"); return false; }
+        QFile bf(bucketPath);
         if (!bf.open(QIODevice::ReadOnly)) {
             res.error = QStringLiteral("无法读取临时哈希桶文件。");
-            return res;
+            return false;
         }
         QSet<QByteArray> bucketSeen;
+        qint64 seenBytes = 0;
+        bool exceeded = false;
         quint64 lineIdx = 0;
         quint32 len = 0;
         QByteArray key;
-        while (bf.read(reinterpret_cast<char*>(&lineIdx), sizeof(lineIdx)) == sizeof(lineIdx)) {
-            if (stop) { res.error = QStringLiteral("已取消"); return res; }
-            if (bf.read(reinterpret_cast<char*>(&len), sizeof(len)) != sizeof(len)) {
+        while (true) {
+            if (stop) { res.error = QStringLiteral("已取消"); return false; }
+            const qint64 nIdx = bf.read(reinterpret_cast<char*>(&lineIdx), sizeof(lineIdx));
+            if (nIdx == 0 && bf.atEnd() && bf.error() == QFileDevice::NoError) break;
+            if (nIdx != sizeof(lineIdx) || bf.read(reinterpret_cast<char*>(&len), sizeof(len)) != sizeof(len) ||
+                qint64(len) > kMaxLineBytes) {
                 res.error = QStringLiteral("临时哈希桶数据损坏。");
-                return res;
+                return false;
             }
             key.resize(qsizetype(len));
             if (len > 0 && bf.read(key.data(), qint64(len)) != qint64(len)) {
                 res.error = QStringLiteral("临时哈希桶数据损坏。");
-                return res;
+                return false;
             }
-            if (bucketSeen.contains(key)) {
-                if (lineIdx < quint64(totalLines))
-                    dupBits[size_t(lineIdx >> 6)] |= (uint64_t{1} << (lineIdx & 63));
-            } else {
+            if (!bucketSeen.contains(key)) {
+                seenBytes += key.size() + 48;
+                if (seenBytes > budget && depth < 4) {
+                    exceeded = true;
+                    break;
+                }
                 bucketSeen.insert(key);
+            } else if (lineIdx < quint64(totalLines)) {
+                dupBits[size_t(lineIdx >> 6)] |= (uint64_t{1} << (lineIdx & 63));
+            }
+        }
+        if (!exceeded) {
+            bf.close();
+            QFile::remove(bucketPath);
+            return true;
+        }
+        bucketSeen.clear();
+        bucketSeen.squeeze();
+        if (!bf.seek(0)) {
+            res.error = QStringLiteral("临时哈希桶重读失败。");
+            return false;
+        }
+        constexpr int kSubBuckets = 32;
+        std::vector<std::unique_ptr<QFile>> subFiles(static_cast<size_t>(kSubBuckets));
+        QStringList subPaths;
+        subPaths.reserve(kSubBuckets);
+        const int groupId = ++subSeq;
+        for (int s = 0; s < kSubBuckets; ++s) {
+            const QString sp = tempDir.filePath(QStringLiteral("sub_%1_%2.bin").arg(groupId).arg(s));
+            auto f = std::make_unique<QFile>(sp);
+            if (!f->open(QIODevice::WriteOnly)) {
+                res.error = QStringLiteral("无法创建临时子桶文件：%1").arg(f->errorString());
+                return false;
+            }
+            subFiles[size_t(s)] = std::move(f);
+            subPaths.append(sp);
+        }
+        while (true) {
+            if (stop) { res.error = QStringLiteral("已取消"); return false; }
+            const qint64 nIdx = bf.read(reinterpret_cast<char*>(&lineIdx), sizeof(lineIdx));
+            if (nIdx == 0 && bf.atEnd() && bf.error() == QFileDevice::NoError) break;
+            if (nIdx != sizeof(lineIdx) || bf.read(reinterpret_cast<char*>(&len), sizeof(len)) != sizeof(len) ||
+                qint64(len) > kMaxLineBytes) {
+                res.error = QStringLiteral("临时哈希桶数据损坏。");
+                return false;
+            }
+            key.resize(qsizetype(len));
+            if (len > 0 && bf.read(key.data(), qint64(len)) != qint64(len)) {
+                res.error = QStringLiteral("临时哈希桶数据损坏。");
+                return false;
+            }
+            const size_t s = size_t(qHash(key, seed) % size_t(kSubBuckets));
+            auto& sf = *subFiles[s];
+            if (sf.write(reinterpret_cast<const char*>(&lineIdx), sizeof(lineIdx)) != sizeof(lineIdx) ||
+                sf.write(reinterpret_cast<const char*>(&len), sizeof(len)) != sizeof(len) ||
+                (len > 0 && sf.write(key.constData(), qint64(len)) != qint64(len))) {
+                res.error = QStringLiteral("写入临时子桶失败：%1").arg(sf.errorString());
+                return false;
             }
         }
         bf.close();
-        QFile::remove(bucketPaths[b]);
+        QFile::remove(bucketPath);
+        qint64 subTotal = 0;
+        for (int s = 0; s < kSubBuckets; ++s) {
+            subFiles[size_t(s)]->close();
+            subTotal += QFileInfo(subPaths[s]).size();
+        }
+        subFiles.clear();
+        res.tempPeakBytes = std::max(res.tempPeakBytes, tempBytes + subTotal);
+        for (int s = 0; s < kSubBuckets; ++s) {
+            if (!processBucket(subPaths[s], depth + 1, seed * 1315423911u + 2654435761u))
+                return false;
+        }
+        return true;
+    };
+    for (int b = 0; b < buckets; ++b) {
+        if (!processBucket(bucketPaths[b], 0, 0x9e3779b9u)) return res;
     }
 
     // Pass 3: 按原顺序流式写出所有非重复行。
@@ -1255,8 +1320,8 @@ ExternalOpResult LargeFileOps::dedupeExternal(const PagedFile& file,
         });
         return ok && flush();
     });
-    if (saved.error != SaveError::None) {
-        if (res.error.isEmpty()) res.error = saved.errorMessage;
+    if (saved.error != SaveError::None || !res.error.isEmpty() || stop) {
+        if (res.error.isEmpty()) res.error = stop ? QStringLiteral("已取消") : saved.errorMessage;
         return res;
     }
     res.ok = true;
@@ -1274,6 +1339,10 @@ ExternalOpResult LargeFileOps::splitFile(const PagedFile& file,
     }
     if (options.value <= 0 || options.outputDir.isEmpty()) {
         res.error = QStringLiteral("请指定有效的拆分参数和输出目录。");
+        return res;
+    }
+    if (options.mode == SplitMode::ByParts && options.value > kMaxSplitParts) {
+        res.error = QStringLiteral("拆分份数不能超过 %1 份。").arg(kMaxSplitParts);
         return res;
     }
     if (!QDir().mkpath(options.outputDir)) {
@@ -1314,6 +1383,10 @@ ExternalOpResult LargeFileOps::splitFile(const PagedFile& file,
 
     auto openNextPart = [&]() -> bool {
         if (!closePart()) return false;
+        if (partNo >= kMaxSplitParts) {
+            res.error = QStringLiteral("拆分生成的文件数超过上限（%1 份），已中止并清理部分产物。").arg(kMaxSplitParts);
+            return false;
+        }
         ++partNo;
         currentPath = QDir(options.outputDir).filePath(
             QStringLiteral("%1_%2%3").arg(stem).arg(partNo, 3, 10, QLatin1Char('0')).arg(ext));
@@ -1388,12 +1461,25 @@ ExternalOpResult LargeFileOps::splitFile(const PagedFile& file,
         return true;
     });
 
-    if (!ok) {
-        if (currentOut) currentOut->cancelWriting();
+    auto cleanupCommittedParts = [&] {
+        if (currentOut) {
+            currentOut->cancelWriting();
+            currentOut.reset();
+        }
+        for (const QString& p : res.outputFiles) QFile::remove(p);
+        res.outputFiles.clear();
+    };
+    if (!ok || stop) {
+        cleanupCommittedParts();
+        if (res.error.isEmpty()) res.error = QStringLiteral("已取消");
         return res;
     }
-    if (!closePart()) return res;
+    if (!closePart()) {
+        cleanupCommittedParts();
+        return res;
+    }
     if (!file.unchanged()) {
+        cleanupCommittedParts();
         res.error = QStringLiteral("源文件在拆分期间发生变化。");
         return res;
     }
@@ -1476,8 +1562,8 @@ ExternalOpResult LargeFileOps::mergeFiles(const MergeOptions& options,
         }
         return true;
     });
-    if (saved.error != SaveError::None) {
-        if (res.error.isEmpty()) res.error = saved.errorMessage;
+    if (saved.error != SaveError::None || !res.error.isEmpty() || stop) {
+        if (res.error.isEmpty()) res.error = stop ? QStringLiteral("已取消") : saved.errorMessage;
         return res;
     }
     res.ok = true;

@@ -127,11 +127,17 @@ FindReplaceBar::FindReplaceBar(QWidget* parent)
         hide();
         if (m_view) m_view->focusEditor();
     });
+    m_pagedProgressTimer.setInterval(50);
+    connect(&m_pagedProgressTimer, &QTimer::timeout, this, [this]() {
+        if (m_stopPagedReplace && m_pagedReplacePct)
+            setStatusMessage(tr("正在全文替换 %1%").arg(m_pagedReplacePct->load(std::memory_order_relaxed)));
+    });
 
     hide();
 }
 
 FindReplaceBar::~FindReplaceBar() {
+    m_pagedProgressTimer.stop();
     if (m_stopCount) *m_stopCount=true;
     if (m_stopPagedReplace) *m_stopPagedReplace=true;
     m_orchestrator.cancel();
@@ -425,8 +431,8 @@ void FindReplaceBar::setReplacing(bool active) {
 }
 
 void FindReplaceBar::requestCancellation() {
-    if (m_pagedReplacing) {
-        if (m_stopPagedReplace) *m_stopPagedReplace = true;
+    if (m_stopPagedReplace) {
+        *m_stopPagedReplace = true;
         setStatusMessage(tr("正在取消替换…"));
         return;
     }
@@ -434,10 +440,11 @@ void FindReplaceBar::requestCancellation() {
 }
 
 void FindReplaceBar::cancelReplacement() {
-    if (m_pagedReplacing) {
-        if (m_stopPagedReplace) *m_stopPagedReplace = true;
-        m_pagedReplacing = false;
+    if (m_stopPagedReplace) {
+        *m_stopPagedReplace = true;
+        m_pagedProgressTimer.stop();
         m_stopPagedReplace.reset();
+        m_pagedReplacePct.reset();
         setReplacing(false);
     }
     if (m_orchestrator.isReplacing()) m_orchestrator.cancel();
@@ -527,82 +534,9 @@ void FindReplaceBar::replaceAllAction() {
 
 void FindReplaceBar::onReplaceOneClicked() {
     if (isReplacing()) return;
-    auto* searchable = m_view ? m_view->searchableDocument() : nullptr;
+    if (!m_view || !m_view->document() || m_view->document()->isReadOnly()) return;
+    auto* searchable = m_view->searchableDocument();
     if (!searchable || m_findEdit->text().isEmpty()) return;
-
-    if (m_editor && m_editor->isPaged() && !selectionOnly()) {
-        const auto snapshot = m_editor->pagedSnapshot();
-        if (!snapshot) return;
-        const uint64_t expectedDocId = m_editor->docId();
-        const uint64_t expectedVer = m_editor->contentVersion();
-        const QString query = queryText();
-        const QString repl = replaceText();
-        const bool cs = matchCase();
-        invalidateCache();
-        m_lastReplacementCount = 0;
-        m_pagedReplacing = true;
-        auto stop = m_stopPagedReplace = std::make_shared<std::atomic<bool>>(false);
-        auto result = std::make_shared<LargeReplaceResult>();
-        auto lastPct = std::make_shared<std::atomic<int>>(-1);
-        setReplacing(true);
-        m_previewLabel->clear();
-        setStatusMessage(tr("正在全文替换 0%"));
-        QPointer<FindReplaceBar> self(this);
-        m_pagedReplaceQueue.submit(
-            [snapshot, query, repl, cs, stop, result, lastPct, self]() {
-                *result = LargeFileOps::replaceAll(
-                    *snapshot, query, repl, false, cs, {}, *stop,
-                    [self, stop, lastPct](qint64 done, qint64 total) {
-                        if (*stop || total <= 0) return;
-                        const int pct = int(std::min<qint64>(100, done * 100 / total));
-                        int prev = lastPct->load(std::memory_order_relaxed);
-                        if (pct > prev && lastPct->compare_exchange_strong(prev, pct)) {
-                            QMetaObject::invokeMethod(self, [self, pct, stop]() {
-                                if (self && self->m_pagedReplacing && self->m_stopPagedReplace == stop)
-                                    self->setStatusMessage(tr("正在全文替换 %1%").arg(pct));
-                            }, Qt::QueuedConnection);
-                        }
-                    });
-            },
-            [this, stop, result, expectedDocId, expectedVer](bool ok) {
-                if (m_stopPagedReplace != stop) return;
-                m_pagedReplacing = false;
-                m_stopPagedReplace.reset();
-                setReplacing(false);
-                if (*stop) {
-                    setStatusMessage(tr("已取消替换，原文未修改"));
-                    updatePreviewLabel();
-                    return;
-                }
-                if (!ok || !result->error.isEmpty()) {
-                    setStatusMessage(ok ? result->error : tr("大文件替换失败"));
-                    updatePreviewLabel();
-                    return;
-                }
-                if (!m_editor || m_editor->docId() != expectedDocId || m_editor->contentVersion() != expectedVer ||
-                    m_editor->isReadOnly()) {
-                    setStatusMessage(tr("文档已变化或只读，未应用替换"));
-                    updatePreviewLabel();
-                    return;
-                }
-                m_lastReplacementCount = result->replacedCount;
-                if (result->replacedCount == 0) {
-                    invalidateCache();
-                    refreshMatchStatus();
-                    setStatusMessage(tr("全文无匹配项"));
-                    return;
-                }
-                QScopedValueRollback<bool> applying(m_editing, true);
-                if (!m_editor->applyPagedFileEdit(std::move(result->patched))) {
-                    setStatusMessage(tr("未能应用替换，请检查源文件状态"));
-                    return;
-                }
-                invalidateCache();
-                refreshMatchStatus();
-                m_previewLabel->setText(tr("已完成：全文共替换 %1 处（可按 Ctrl+Z 一步撤销）").arg(m_lastReplacementCount));
-            });
-        return;
-    }
 
     SearchOptions opts;
     opts.matchCase = m_caseCheck->isChecked();
@@ -638,34 +572,28 @@ void FindReplaceBar::onReplaceAllClicked() {
         const bool cs = matchCase();
         invalidateCache();
         m_lastReplacementCount = 0;
-        m_pagedReplacing = true;
         auto stop = m_stopPagedReplace = std::make_shared<std::atomic<bool>>(false);
+        auto pctAtomic = m_pagedReplacePct = std::make_shared<std::atomic<int>>(0);
         auto result = std::make_shared<LargeReplaceResult>();
-        auto lastPct = std::make_shared<std::atomic<int>>(-1);
         setReplacing(true);
         m_previewLabel->clear();
         setStatusMessage(tr("正在全文替换 0%"));
-        QPointer<FindReplaceBar> self(this);
+        m_pagedProgressTimer.start();
         m_pagedReplaceQueue.submit(
-            [snapshot, query, repl, cs, stop, result, lastPct, self]() {
+            [snapshot, query, repl, cs, stop, pctAtomic, result]() {
                 *result = LargeFileOps::replaceAll(
                     *snapshot, query, repl, false, cs, {}, *stop,
-                    [self, stop, lastPct](qint64 done, qint64 total) {
+                    [stop, pctAtomic](qint64 done, qint64 total) {
                         if (*stop || total <= 0) return;
-                        const int pct = int(std::min<qint64>(100, done * 100 / total));
-                        int prev = lastPct->load(std::memory_order_relaxed);
-                        if (pct > prev && lastPct->compare_exchange_strong(prev, pct)) {
-                            QMetaObject::invokeMethod(self, [self, pct, stop]() {
-                                if (self && self->m_pagedReplacing && self->m_stopPagedReplace == stop)
-                                    self->setStatusMessage(tr("正在全文替换 %1%").arg(pct));
-                            }, Qt::QueuedConnection);
-                        }
+                        const int pct = int(std::min<qint64>(99, done * 100 / total));
+                        pctAtomic->store(pct, std::memory_order_relaxed);
                     });
             },
             [this, stop, result, expectedDocId, expectedVer](bool ok) {
                 if (m_stopPagedReplace != stop) return;
-                m_pagedReplacing = false;
+                m_pagedProgressTimer.stop();
                 m_stopPagedReplace.reset();
+                m_pagedReplacePct.reset();
                 setReplacing(false);
                 if (*stop) {
                     setStatusMessage(tr("已取消替换，原文未修改"));

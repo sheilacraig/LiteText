@@ -61,7 +61,7 @@ public:
     // Zero-copy streaming persistence (avoids duplicating large untitled documents into a contiguous QByteArray)
     bool saveDraftStream(const QString& draftId, const AtomicFileWriter::ChunkProvider& provideChunks);
     bool loadDraftContent(const QString& draftId, QByteArray& outBytes) const;
-    void removeDraftFile(const QString& draftId);
+    bool removeDraftFile(const QString& draftId);
     // Detaches draftId from LiteText ownership & manifest WITHOUT deleting the file on disk
     // (critical when user Saves As directly onto the draft's own file path).
     bool releaseDraftOwnership(const QString& draftId);

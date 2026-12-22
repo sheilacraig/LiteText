@@ -39,6 +39,7 @@ public:
     void applyMark(TextMarks::Attribute attribute,int color=-1);
     bool hasMark(TextMarks::Attribute attribute) const;
     const TextMarks::Spans& marks() const { return m_marks.spans(); }
+    uint64_t markVersion() const { return m_markVersion; }
     void captureSaveMetadata() override;
     static std::shared_ptr<Scintilla::ILoader> createLoader(int64_t reserve);
 
@@ -138,6 +139,7 @@ public:
         return isUntitled() && !m_draftId.isEmpty() && m_lastSavedDraftVersion == m_contentVersion;
     }
     void clearDraftIdentity() {
+        m_markWriteGen->fetch_add(1, std::memory_order_acq_rel);
         m_draftId.clear();
         m_lastSavedDraftVersion = 0;
         m_draftHash.clear();
@@ -185,6 +187,10 @@ private:
     };
     TextMarks m_marks;
     TextMarks::Spans m_savingMarks;
+    TextMarks::Spans m_lastFontSpans;
+    uint64_t m_markVersion = 0;
+    std::shared_ptr<std::atomic<uint64_t>> m_markWriteGen = std::make_shared<std::atomic<uint64_t>>(0);
+    bool m_markWritePending = false;
     bool m_markDirty=false, m_markFonts=false, m_marksRendered=false;
     bool m_resettingText=false;
     QString m_draftHash;

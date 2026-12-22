@@ -99,8 +99,12 @@ bool Table::write(const Export& spec, const PagedFile::Sink& sink, const Stop& s
             if (dest.size() < r.size())
                 dest.resize(r.size());
             for (int i = 0; i < r.size(); ++i)
-                if (i != a)
-                    dest[i] += spec.argument + r[i];
+                if (i != a && !r[i].isEmpty()) {
+                    if (dest[i].isEmpty())
+                        dest[i] = r[i];
+                    else
+                        dest[i] += spec.argument + r[i];
+                }
         }
         if (!put(header))
             return false;

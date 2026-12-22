@@ -53,6 +53,7 @@ struct PreflightResult {
 
 enum class SaveError {
     None,
+    Aborted,
     ExternallyModified,
     ReadOnlyTarget,
     TempFileFailed,

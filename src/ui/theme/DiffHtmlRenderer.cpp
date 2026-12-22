@@ -5,12 +5,16 @@ namespace litetext {
 
 namespace {
 
+bool pollStop(const std::atomic<bool>* stop, qsizetype step) {
+    return (step & 4095) == 0 && stop && stop->load(std::memory_order_relaxed);
+}
+
 QString escapeHtmlPreservingSpaces(const QString& s, const std::atomic<bool>* stop) {
     QString out;
     out.reserve(s.size() + 16);
     qsizetype step = 0;
     for (QChar ch : s) {
-        if ((++step & 4095) == 0 && stop && stop->load(std::memory_order_relaxed)) return {};
+        if (pollStop(stop, step++)) return {};
         if (ch == QLatin1Char('&')) out += QStringLiteral("&amp;");
         else if (ch == QLatin1Char('<')) out += QStringLiteral("&lt;");
         else if (ch == QLatin1Char('>')) out += QStringLiteral("&gt;");
@@ -31,6 +35,8 @@ void DiffHtmlRenderer::renderSideBySide(const QString& original,
                                         QString& leftHtml,
                                         QString& rightHtml,
                                         const std::atomic<bool>* stop) {
+    leftHtml.clear();
+    rightHtml.clear();
     const auto segs = DiffEngine::compute(original, suggested, stop);
     if (stop && stop->load(std::memory_order_relaxed)) return;
     QString left;

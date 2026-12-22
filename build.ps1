@@ -86,19 +86,43 @@ if ($Toolchain -eq "MinGW" -and (-not $CompilerDir -or -not (Test-Path -LiteralP
 }
 
 # 同一构建子目录不能并发构建：ninja 的 .ninja_deps/.ninja_log 与产物会被互相破坏。
-# 锁文件放在 build/ 下（位于 $BuildDir 外），既允许 -Clean 删除 $BuildDir，也允许不同子目录并行构建。
+# 锁文件放在 build/ 下（位于 $BuildDir 外），用规范化路径哈希命名，避免大小写/斜杠写法绕过互斥。
 New-Item -ItemType Directory -Force -Path $BuildRoot | Out-Null
-$SafeSub = ($Sub -replace '[^A-Za-z0-9._-]', '_')
-$LockPath = Join-Path $BuildRoot ".build.$SafeSub.lock"
+$NormDirBytes = [Text.Encoding]::UTF8.GetBytes($BuildDir.TrimEnd('\', '/').ToLowerInvariant())
+$Sha = [Security.Cryptography.SHA256]::Create()
+try {
+    $HashHex = ([BitConverter]::ToString($Sha.ComputeHash($NormDirBytes)) -replace '-', '').Substring(0, 12).ToLowerInvariant()
+} finally {
+    $Sha.Dispose()
+}
+$LockPath = Join-Path $BuildRoot ".build.$HashHex.lock"
 $LockStream = $null
 try {
-    $LockStream = [IO.File]::Open($LockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    # 使用 FileShare::Read 以便并发进程能读取占用者 PID 给出明确提示；写锁依然排他。
+    $LockStream = [IO.File]::Open($LockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
     $LockStream.SetLength(0)
     $PidBytes = [Text.Encoding]::ASCII.GetBytes("$PID`n")
     $LockStream.Write($PidBytes, 0, $PidBytes.Length)
     $LockStream.Flush()
 } catch [IO.IOException] {
-    throw "构建目录正被占用：另一个构建仍在运行（$BuildDir）。请等待其结束，或先结束占用进程再重试。"
+    if ($LockStream) { $LockStream.Dispose(); $LockStream = $null }
+    $HResult = $_.Exception.HResult
+    if ($HResult -eq -2147024864 -or $HResult -eq -2147024863) {
+        $OwnerPid = ""
+        try {
+            $ReaderStream = [IO.File]::Open($LockPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+            try {
+                $Sr = New-Object IO.StreamReader($ReaderStream)
+                $OwnerPid = $Sr.ReadToEnd().Trim()
+            } finally { $ReaderStream.Dispose() }
+        } catch {}
+        $PidNote = if ($OwnerPid) { "，占用 PID: $OwnerPid" } else { "" }
+        throw "构建目录正被占用：另一个构建仍在运行（$BuildDir$PidNote）。请等待其结束，或先结束占用进程再重试。"
+    }
+    throw "无法创建或写入构建锁文件（$LockPath，可能磁盘空间不足或权限受限）：$($_.Exception.Message)"
+} catch {
+    if ($LockStream) { $LockStream.Dispose(); $LockStream = $null }
+    throw
 }
 
 $TempRoot = Join-Path $BuildDir "_tmp"
@@ -182,18 +206,18 @@ exit /b %errorlevel%
         $env:TEMP = $BuildTempDir
         $env:TMP = $BuildTempDir
         try {
-            & (Join-Path $BuildDir "LiteText_bench.exe")
+            $BenchExe = Join-Path $BuildDir "LiteText_bench.exe"
+            if (-not (Test-Path -LiteralPath $BenchExe -PathType Leaf)) { throw "找不到基准程序：$BenchExe" }
+            & $BenchExe
             if ($LASTEXITCODE -ne 0) { throw "性能基准失败，退出码：$LASTEXITCODE" }
             $DataBench = Join-Path $BuildDir "LiteText_data_bench.exe"
-            if (Test-Path -LiteralPath $DataBench) {
-                & $DataBench --quick
-                if ($LASTEXITCODE -ne 0) { throw "数据性能基准失败，退出码：$LASTEXITCODE" }
-            }
+            if (-not (Test-Path -LiteralPath $DataBench -PathType Leaf)) { throw "找不到数据基准程序：$DataBench" }
+            & $DataBench --quick
+            if ($LASTEXITCODE -ne 0) { throw "数据性能基准失败，退出码：$LASTEXITCODE" }
             $LargeBench = Join-Path $BuildDir "LiteText_large_bench.exe"
-            if (Test-Path -LiteralPath $LargeBench) {
-                & $LargeBench --quick
-                if ($LASTEXITCODE -ne 0) { throw "超大文件性能基准失败，退出码：$LASTEXITCODE" }
-            }
+            if (-not (Test-Path -LiteralPath $LargeBench -PathType Leaf)) { throw "找不到大文件基准程序：$LargeBench" }
+            & $LargeBench --quick
+            if ($LASTEXITCODE -ne 0) { throw "超大文件性能基准失败，退出码：$LASTEXITCODE" }
         } finally {
             $env:TEMP = $SavedTemp
             $env:TMP = $SavedTmp

@@ -39,7 +39,7 @@ bool TextMarks::covers(const QVector<Range>& ranges,Attribute flag) const {
 
 bool TextMarks::apply(QVector<Range> ranges,Attribute attribute,int color,int step) {
     if (ranges.isEmpty()) return false;
-    const bool remove=attribute>=Bold && attribute!=Clear && covers(ranges,attribute);
+    const bool shouldRemove=attribute>=Bold && attribute!=Clear && covers(ranges,attribute);
     std::sort(ranges.begin(),ranges.end());
     // 合并重叠选区后按左右边界扫描，保留选区内其它独立属性。
     QVector<Range> merged;
@@ -64,7 +64,7 @@ bool TextMarks::apply(QVector<Range> ranges,Attribute attribute,int color,int st
             if (attribute==Clear) style={};
             else if (attribute==Foreground) style.fore=color;
             else if (attribute==Background) style.back=color;
-            else if (remove) style.flags &= ~attribute;
+            else if (shouldRemove) style.flags &= ~attribute;
             else style.flags |= attribute;
         }
         append(next,pos,end,style);

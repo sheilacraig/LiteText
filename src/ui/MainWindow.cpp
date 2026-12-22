@@ -20,6 +20,7 @@
 
 #include <QCloseEvent>
 #include <QAction>
+#include <QDockWidget>
 #include <QDragEnterEvent>
 #include <QDragMoveEvent>
 #include <QDropEvent>
@@ -96,6 +97,7 @@ MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent, DraftSession
         if (auto* view = currentView()) view->document()->setLanguage(language);
     });
     connect(m_statusBar, &StatusBarController::largeFileModeRequested, this, [this]() {
+        if (m_closePhase != ClosePhase::Idle) return;
         data::showLargeFileController(this);
     });
     m_fileOpen = new FileOpenQueue(m_docs, this);
@@ -641,6 +643,8 @@ void MainWindow::setClosePending(bool pending) {
     centralWidget()->setEnabled(!pending);
     menuBar()->setEnabled(!pending);
     m_mainToolBar->setEnabled(!pending);
+    for (auto* dock : findChildren<QDockWidget*>()) dock->setEnabled(!pending);
+    if (auto* modeBtn = findChild<QWidget*>(QStringLiteral("documentModeButton"))) modeBtn->setEnabled(!pending);
     m_cancelClose->setVisible(pending);
     m_drafts->setAutomaticFlushEnabled(!pending);
 }
@@ -701,6 +705,10 @@ void MainWindow::handleCloseFlush(quint64 requestId, bool ok) {
     } else if (m_closePhase == ClosePhase::Draining) {
         if (!ok) {
             resetClose(tr("草稿清理失败，窗口保持打开，请检查草稿目录"));
+            return;
+        }
+        if (data::hasActiveDiskWrite(this)) {
+            resetClose(tr("后台磁盘写入正在进行，请等待完成后再关闭窗口。"));
             return;
         }
         m_closePhase = ClosePhase::Ready;

@@ -190,10 +190,10 @@ void EditorTools::undoPanel() {
     int target=first+list->currentRow();
     int at=now;
     while ((now>target && at>target) || (now<target && at<target)) {
-        const auto prevMarks = v->scintillaDocument()->marks();
+        const auto prevMarkVer = v->scintillaDocument()->markVersion();
         if (at>target) v->document()->undo(); else v->document()->redo();
         int next=int(v->send(SCI_GETUNDOCURRENT));
-        if (next==at && v->scintillaDocument()->marks()==prevMarks) break;
+        if (next==at && v->scintillaDocument()->markVersion()==prevMarkVer) break;
         at=next;
     }
 }

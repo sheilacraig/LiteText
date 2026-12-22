@@ -35,6 +35,7 @@ public:
     FileDiskMeta source;
     bool bom = false;
     QVector<Piece> pieces;
+    QVector<qint64> pieceEnds;
     qint64 size = 0;
 
     static PagedFile open(const QString& path);
@@ -43,7 +44,9 @@ public:
     QString indexCachePath() const { return indexCachePath(path); }
     bool valid() const { return source.exists && !path.isEmpty(); }
     bool unchanged() const;
-    bool isUnmodifiedDisk() const { return pieces.size() == 1 && pieces.first().added.isEmpty() && unchanged(); }
+    bool matchesOriginalDisk() const;
+    bool isUnmodifiedDisk() const { return matchesOriginalDisk() && unchanged(); }
+    void rebuildPieceIndex();
     bool loadIndexCache(Index& out) const;
     bool saveIndexCache(const Index& idx) const;
     bool stream(qint64 start, qint64 length, const Sink& sink) const;

@@ -5,6 +5,7 @@
 #include <QWidget>
 #include "core/async/SerialTaskQueue.h"
 #include <QPointer>
+#include <QTimer>
 #include <atomic>
 #include <memory>
 #include <cstdint>
@@ -35,7 +36,7 @@ public:
     void countMatchesAction();
     void replaceOneAction();
     void replaceAllAction();
-    bool isReplacing() const { return m_orchestrator.isReplacing() || m_pagedReplacing; }
+    bool isReplacing() const { return m_orchestrator.isReplacing() || bool(m_stopPagedReplace); }
     void cancelReplacement();
     int64_t lastReplacementCount() const { return m_lastReplacementCount; }
 
@@ -103,7 +104,8 @@ private:
     SerialTaskQueue m_pagedReplaceQueue;
     std::shared_ptr<std::atomic<bool>> m_stopCount;
     std::shared_ptr<std::atomic<bool>> m_stopPagedReplace;
-    bool m_pagedReplacing = false;
+    std::shared_ptr<std::atomic<int>> m_pagedReplacePct;
+    QTimer m_pagedProgressTimer;
 
     QLineEdit* m_findEdit = nullptr;
     QLineEdit* m_replaceEdit = nullptr;

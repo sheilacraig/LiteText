@@ -34,6 +34,7 @@ struct LargeReplaceResult {
     QString error;
     qint64 replacedCount = 0;
     bool appliedInMemory = false;
+    bool exceededInMemoryLimit = false;
     PagedFile patched;
 };
 
@@ -84,6 +85,8 @@ public:
     using Progress = std::function<void(qint64 done, qint64 total)>;
     using FirstHit = std::function<void(const LargeHit&)>;
 
+    // 逐行流式查询分页大文件（仅支持 Regex / Filter / Extract / Frequency；
+    // 正则匹配按单行执行，不支持跨行模式；Frequency 模式 extractByteLimit<=0 表示不截断）。
     static LargeQueryResult queryPaged(const PagedFile& file,
                                        const data::Query& query,
                                        const std::atomic<bool>& stop,

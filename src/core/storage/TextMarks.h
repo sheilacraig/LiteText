@@ -31,6 +31,7 @@ public:
     void move(int step, bool redo);
     void resetHistory();
     void reset(Spans spans={});
+    static QString draftKey(const QString& draftId) { return QStringLiteral("draft:") + draftId; }
     static QString storagePath(const QString& key);
     static bool remove(const QString& key);
     static bool write(const QString& key, const QString& revision, const Spans& spans);

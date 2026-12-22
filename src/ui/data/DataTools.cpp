@@ -30,9 +30,11 @@ void format(MainWindow* w, bool xml, bool check) {
     const auto start = sel.isEmpty() ? 0 : sel.startByte;
     const auto end = sel.isEmpty() ? doc->byteLength() : sel.endByte;
     auto text = QString::fromUtf8(doc->readRange(start, end - start));
-    const QString eol = (text.contains("\r\n") || (!text.contains('\n') && doc->encoding().eol == EolStyle::CRLF))
-                            ? QStringLiteral("\r\n")
-                            : QStringLiteral("\n");
+    QString eol = QStringLiteral("\n");
+    if (text.contains(QStringLiteral("\r\n")) || (!text.contains(QLatin1Char('\n')) && doc->encoding().eol == EolStyle::CRLF))
+        eol = QStringLiteral("\r\n");
+    else if (!text.contains(QLatin1Char('\n')) && (text.contains(QLatin1Char('\r')) || doc->encoding().eol == EolStyle::CR))
+        eol = QStringLiteral("\r");
     struct LayoutResult {
         QString error, value;
     };

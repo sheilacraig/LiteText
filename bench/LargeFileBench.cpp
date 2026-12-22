@@ -10,8 +10,8 @@
 #include <QFileInfo>
 #include <QTemporaryDir>
 #include <QTextStream>
+#include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <thread>
 
 using namespace litetext;
@@ -180,17 +180,18 @@ int main(int argc, char** argv) {
         << " count_GBps=" << QString::number(gbPerSec(actualBytes, countNs), 'f', 2)
         << " cancel_latency_ms=" << cancelLatencyMs << Qt::endl;
 
-    // 4. 大文件流式筛选导出 & 全文件替换（对前 32 MB 子集或 quick 全集验证外部排序与保序去重）
+    // 4. 大文件外部排序与外部保序去重（对前 16/64 MB 子集强制多路外排与两趟分桶，校验精确行数与顺序）
     const qint64 extSize = std::min<qint64>(actualBytes, quick ? (16LL * 1024 * 1024) : (64LL * 1024 * 1024));
     const QString extSrcPath = dir.filePath(QStringLiteral("ext_sub.log"));
+    qint64 extLines = 0;
     {
-        QFile in(dataPath), outSub(extSrcPath);
-        if (!in.open(QIODevice::ReadOnly) || !outSub.open(QIODevice::WriteOnly)) return 10;
+        QFile outSub(extSrcPath);
+        if (!outSub.open(QIODevice::WriteOnly)) return 10;
         const auto slice = PagedFile::readSlice(dataPath, 0, extSize);
         if (!slice.error.isEmpty()) return 11;
-        // 截断到完整行
         const auto lastNl = slice.bytes.lastIndexOf('\n');
         if (lastNl <= 0 || outSub.write(slice.bytes.constData(), lastNl + 1) != lastNl + 1) return 12;
+        extLines = slice.bytes.left(lastNl + 1).count('\n');
     }
     const auto extPf = PagedFile::open(extSrcPath);
 
@@ -200,9 +201,30 @@ int main(int argc, char** argv) {
     clock.restart();
     const auto sortRes = LargeFileOps::sortExternal(extPf, sortedPath, sOpts, stop);
     const qint64 sortMs = clock.elapsed();
-    if (!sortRes.ok) {
-        out << "ERROR: external sort failed: " << sortRes.error << Qt::endl;
+    if (!sortRes.ok || sortRes.outputLines != extLines) {
+        out << "ERROR: external sort failed or line mismatch got=" << sortRes.outputLines
+            << " expected=" << extLines << " err=" << sortRes.error << Qt::endl;
         return 13;
+    }
+    // 校验排序后首行与末行键序
+    {
+        QFile sf(sortedPath);
+        if (!sf.open(QIODevice::ReadOnly)) return 13;
+        const QByteArray firstLine = sf.readLine();
+        if (!firstLine.startsWith("0000000000 ")) {
+            out << "ERROR: sorted first line invalid: " << firstLine << Qt::endl;
+            return 13;
+        }
+        if (sf.size() > 256) sf.seek(sf.size() - 256);
+        const auto tailLines = sf.readAll().split('\n');
+        QByteArray lastNonEmpty;
+        for (auto it = tailLines.crbegin(); it != tailLines.crend(); ++it) {
+            if (!it->isEmpty()) { lastNonEmpty = *it; break; }
+        }
+        if (!lastNonEmpty.startsWith("0000049999 ")) {
+            out << "ERROR: sorted last line invalid: " << lastNonEmpty << Qt::endl;
+            return 13;
+        }
     }
 
     const QString dedupedPath = dir.filePath(QStringLiteral("deduped.log"));
@@ -211,8 +233,9 @@ int main(int argc, char** argv) {
     clock.restart();
     const auto dedupeRes = LargeFileOps::dedupeExternal(extPf, dedupedPath, dOpts, stop);
     const qint64 dedupeMs = clock.elapsed();
-    if (!dedupeRes.ok) {
-        out << "ERROR: external dedupe failed: " << dedupeRes.error << Qt::endl;
+    if (!dedupeRes.ok || dedupeRes.outputLines != 50001) {
+        out << "ERROR: external dedupe failed or unique mismatch got=" << dedupeRes.outputLines
+            << " expected=50001 err=" << dedupeRes.error << Qt::endl;
         return 14;
     }
 

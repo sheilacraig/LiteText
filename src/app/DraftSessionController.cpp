@@ -167,9 +167,13 @@ void DraftSessionController::onDocumentSaved(const QString& clearedDraftId, cons
     abandonSnapshot(true);
     const bool preserveFile = store->isSameDraftFile(clearedDraftId, savedFilePath);
     m_tasks.submit([store, clearedDraftId, preserveFile]() {
-        if (!preserveFile) store->removeDraftFile(clearedDraftId);
-        TextMarks::remove(QStringLiteral("draft:") + clearedDraftId);
-        store->releaseDraftOwnership(clearedDraftId);
+        if (!preserveFile) {
+            store->removeDraftFile(clearedDraftId);
+            store->releaseDraftOwnership(clearedDraftId);
+        } else {
+            if (store->releaseDraftOwnership(clearedDraftId))
+                TextMarks::remove(TextMarks::draftKey(clearedDraftId));
+        }
     });
     scheduleFlush();
 }

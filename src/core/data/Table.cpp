@@ -221,7 +221,10 @@ QString Table::cell(int id, int col) const {
         return edited->value(id);
     return QString::fromUtf8(field(record(id), separator, col, nullptr));
 }
-void Table::edit(int id, int col, const QString& text) { changes[col].insert(id, text); }
+void Table::edit(int id, int col, const QString& text) {
+    if (id <= 0 || col < 0) return;
+    changes[col].insert(id, text);
+}
 bool Table::filter(int col, const QRegularExpression& re, bool exclude, const Stop& stop) {
     if (!re.isValid()) {
         error = re.errorString();
@@ -263,6 +266,7 @@ bool Table::sort(int col, Sort mode, bool desc, const QString& format, const Sto
     QVector<bool> used(rows());
     for (int id : order)
         used[id] = true;
+    int validDates = 0;
     for (int id = 1; id < rows(); ++id) {
         if (stop)
             return false;
@@ -285,12 +289,25 @@ bool Table::sort(int col, Sort mode, bool desc, const QString& format, const Sto
             key[id] = ipKey(value);
         else if (mode == Sort::Date) {
             const auto dt = QDateTime::fromString(value, format);
-            key[id] = dt.isValid() ? double(dt.toMSecsSinceEpoch()) : -INFINITY;
+            if (dt.isValid()) {
+                ++validDates;
+                key[id] = double(dt.toMSecsSinceEpoch());
+            } else {
+                key[id] = -INFINITY;
+            }
         } else {
             labels[id] = value;
-            if (mode == Sort::Frequency)
+            if (mode == Sort::Date && !order.isEmpty() && validDates == 0) {
+        error = QStringLiteral("日期格式「%1」未能解析任何行，未进行排序。").arg(format);
+        return false;
+    }
+    if (mode == Sort::Frequency)
                 ++frequency[value];
         }
+    }
+    if (mode == Sort::Date && !order.isEmpty() && validDates == 0) {
+        error = QStringLiteral("日期格式「%1」未能解析任何行，未进行排序。").arg(format);
+        return false;
     }
     if (mode == Sort::Frequency)
         for (int id : order)

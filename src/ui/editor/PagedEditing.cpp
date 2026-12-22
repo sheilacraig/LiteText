@@ -267,7 +267,7 @@ void ScintillaDocument::pageUndo(bool redo) {
     m_pages->file=std::move(snapshot.file);
     m_marks.reset(std::move(snapshot.marks));
     m_markDirty=true;
-    m_pages->dirty = !m_pages->undo.isEmpty();
+    m_pages->dirty = !m_pages->file.matchesOriginalDisk();
     buildIndex();
     showPage(page);
     persistMarks();
@@ -289,7 +289,7 @@ bool ScintillaDocument::loadDiff(const QString& path) {
     m_markDirty=true;
     m_pages->redo.clear();
     m_pages->file = next;
-    m_pages->dirty = true;
+    m_pages->dirty = !m_pages->file.matchesOriginalDisk();
     buildIndex();
     showPage(first);
     return true;
@@ -311,7 +311,7 @@ bool ScintillaDocument::applyPagedFileEdit(PagedFile next) {
     m_markDirty = true;
     m_pages->redo.clear();
     m_pages->file = std::move(next);
-    m_pages->dirty = true;
+    m_pages->dirty = !m_pages->file.matchesOriginalDisk();
     buildIndex();
     showPage(page);
     emit selectionChanged();

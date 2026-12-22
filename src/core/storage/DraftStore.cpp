@@ -322,29 +322,30 @@ bool DraftStore::loadDraftContent(const QString& draftId, QByteArray& outBytes) 
     return f.error() == QFileDevice::NoError && outBytes.size() == f.size();
 }
 
-void DraftStore::removeDraftFile(const QString& draftId) {
-    if (draftId.isEmpty()) return;
+bool DraftStore::removeDraftFile(const QString& draftId) {
+    if (draftId.isEmpty()) return false;
     std::lock_guard<std::mutex> lock(m_mutex);
 #ifdef _WIN32
     Win32FileLockGuard dirLock(dirLockPath());
-    if (!dirLock.isLocked()) return;
+    if (!dirLock.isLocked()) return false;
 #endif
-    if (!validDraftId(draftId) || !m_managedDraftIds.contains(draftId)) return;
+    if (!validDraftId(draftId) || !m_managedDraftIds.contains(draftId)) return false;
     const auto maybeRoot = JsonConfigStore::readObject(sessionFilePath());
-    if (QFileInfo::exists(sessionFilePath()) && (!maybeRoot || !isLiteTextV2Manifest(*maybeRoot))) return;
+    if (QFileInfo::exists(sessionFilePath()) && (!maybeRoot || !isLiteTextV2Manifest(*maybeRoot))) return false;
     if (maybeRoot && isLiteTextV2Manifest(*maybeRoot)) {
         const QJsonObject instances = maybeRoot->value(QStringLiteral("instances")).toObject();
         for (auto it = instances.constBegin(); it != instances.constEnd(); ++it) {
             if (it.key() == m_instanceId) continue;
             if (extractIdsFromSession(it.value().toObject()).contains(draftId)) {
                 m_managedDraftIds.remove(draftId);
-                return;
+                return false;
             }
         }
     }
     QFile::remove(draftFilePath(draftId));
-    TextMarks::remove(QStringLiteral("draft:") + draftId);
+    TextMarks::remove(TextMarks::draftKey(draftId));
     m_managedDraftIds.remove(draftId);
+    return true;
 }
 
 bool DraftStore::releaseDraftOwnership(const QString& draftId) {
@@ -478,7 +479,7 @@ bool DraftStore::saveSession(const DraftSession& current) {
     for (const QString& id : m_managedDraftIds) {
         if (!id.isEmpty() && !keepAcrossAllInstances.contains(id)) {
             QFile::remove(draftFilePath(id));
-            TextMarks::remove(QStringLiteral("draft:") + id);
+            TextMarks::remove(TextMarks::draftKey(id));
         }
     }
 

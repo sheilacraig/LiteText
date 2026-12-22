@@ -9,9 +9,22 @@ static QString json(const QString& input, QString& error, const std::atomic<bool
         error = "已取消";
         return {};
     }
+    constexpr qsizetype kMaxJsonFormatChars = 32 * 1024 * 1024;
+    if (input.size() > kMaxJsonFormatChars) {
+        error = "JSON 文本过大（超过 3200 万字符），请先缩小选区再校验或格式化";
+        return {};
+    }
     auto bytes = input.toUtf8();
+    if (stop && stop->load(std::memory_order_relaxed)) {
+        error = "已取消";
+        return {};
+    }
     QJsonParseError parse;
     auto check = QJsonDocument::fromJson("[" + bytes + "]", &parse);
+    if (stop && stop->load(std::memory_order_relaxed)) {
+        error = "已取消";
+        return {};
+    }
     if (parse.error != QJsonParseError::NoError || check.array().size() != 1) {
         error = QString("JSON 字节 %1 · %2")
                     .arg(std::max(0, parse.offset - 1))

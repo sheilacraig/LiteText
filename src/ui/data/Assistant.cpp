@@ -137,17 +137,26 @@ class Assistant final : public QDialog {
             }
             if (name == "find") {
                 QStringList lines;
+                constexpr int kMaxPreviewHits = 200;
+                constexpr qsizetype kContextRadius = 256;
+                int shown = 0;
                 for (const auto& hit : r.hits) {
+                    if (shown >= kMaxPreviewHits) break;
+                    const qsizetype minStart = std::max<qsizetype>(0, hit.pos - kContextRadius);
                     qsizetype lineStart = hit.pos;
-                    while (lineStart > 0 && before[lineStart - 1] != '\n' && before[lineStart - 1] != '\r')
+                    while (lineStart > minStart && before[lineStart - 1] != '\n' && before[lineStart - 1] != '\r')
                         --lineStart;
+                    const qsizetype maxEnd = std::min<qsizetype>(before.size(), hit.pos + hit.len + kContextRadius);
                     qsizetype lineEnd = hit.pos + hit.len;
-                    while (lineEnd < before.size() && before[lineEnd] != '\n' && before[lineEnd] != '\r')
+                    while (lineEnd < maxEnd && before[lineEnd] != '\n' && before[lineEnd] != '\r')
                         ++lineEnd;
                     lines << QString("第 %1 行 · %2")
                                  .arg(hit.line)
                                  .arg(QStringView(before).sliced(lineStart, lineEnd - lineStart).left(256));
+                    ++shown;
                 }
+                if (r.count > shown)
+                    lines << QString("…（共 %1 处，仅展示前 %2 处）").arg(r.count).arg(shown);
                 result = QString("匹配 %1 处\n").arg(r.count) + lines.join('\n');
             } else {
                 result = QString("匹配 %1 处\n").arg(r.count) + r.output;
@@ -208,6 +217,14 @@ class Assistant final : public QDialog {
                 return;
             }
             const auto filterNeedle = lookup->text();
+            constexpr qint64 kMaxAiFileBytes = 4 * 1024 * 1024;
+            if (filterNeedle.isEmpty()) {
+                const QFileInfo fi(filePath);
+                if (fi.exists() && fi.size() > kMaxAiFileBytes) {
+                    warn("待发送文件超过 4 MiB，请先填写本地检索词缩小范围");
+                    return;
+                }
+            }
             struct FileLoadResult {
                 QString error, text;
             };
@@ -253,7 +270,6 @@ class Assistant final : public QDialog {
                 warn(loaded->error);
                 return;
             }
-            constexpr qint64 kMaxAiFileBytes = 4 * 1024 * 1024;
             const auto utf8 = loaded->text.toUtf8();
             if (utf8.size() > kMaxAiFileBytes) {
                 warn("待发送文件内容超过 4 MiB，请先用本地检索词缩小范围");

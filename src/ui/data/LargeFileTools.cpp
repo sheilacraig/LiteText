@@ -5,6 +5,7 @@
 #include "core/io/FileIO.h"
 #include "core/io/LargeFileOps.h"
 #include "core/io/PagedFile.h"
+#include "core/io/TextCodec.h"
 #include "ui/MainWindow.h"
 #include "ui/editor/ScintillaDocument.h"
 #include "ui/editor/ScintillaEditorView.h"
@@ -26,11 +27,13 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QPointer>
 #include <QProgressDialog>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QSpinBox>
 #include <QStatusBar>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <atomic>
@@ -90,6 +93,15 @@ std::shared_ptr<const PagedFile> resolveSourceFile(MainWindow* w, const QString&
             return doc->pagedSnapshot();
         }
     }
+    FileLimits limits;
+    limits.forcePaged = true;
+    const auto pre = TextCodec::inspect(path, limits, nullptr);
+    if (pre.error != OpenError::None) {
+        err = pre.errorMessage.isEmpty()
+                  ? QStringLiteral("仅支持有效 UTF-8 文本文件，非 UTF-8 文件请先转码后再操作。")
+                  : pre.errorMessage;
+        return {};
+    }
     auto opened = std::make_shared<PagedFile>(PagedFile::open(path));
     if (!opened->valid()) {
         err = QStringLiteral("无法打开源文件（仅支持存在的 UTF-8 本地文件）。");
@@ -104,35 +116,50 @@ bool runWithProgress(MainWindow* w,
                      std::function<ExternalOpResult(const std::atomic<bool>&, const LargeFileOps::Progress&)> work,
                      ExternalOpResult& outResult) {
     auto stop = std::make_shared<std::atomic<bool>>(false);
+    auto pctAtomic = std::make_shared<std::atomic<int>>(0);
     auto res = std::make_shared<ExternalOpResult>();
+    auto finished = std::make_shared<bool>(false);
     QProgressDialog progress(label, QStringLiteral("取消"), 0, 100, w);
     progress.setWindowTitle(title);
     progress.setWindowModality(Qt::WindowModal);
+    progress.setAutoReset(false);
+    progress.setAutoClose(false);
     progress.setMinimumDuration(150);
     progress.setValue(0);
     QObject::connect(&progress, &QProgressDialog::canceled, &progress, [stop] { *stop = true; });
 
-    auto lastPct = std::make_shared<std::atomic<int>>(-1);
+    QTimer poll(&progress);
+    poll.setInterval(40);
+    QObject::connect(&poll, &QTimer::timeout, &progress, [&progress, pctAtomic] {
+        progress.setValue(pctAtomic->load(std::memory_order_relaxed));
+    });
+    poll.start();
+
+    QPointer<QProgressDialog> dlgPtr(&progress);
     SerialTaskQueue queue;
     queue.submit(
-        [work = std::move(work), stop, res, lastPct, &progress]() {
-            *res = work(*stop, [&progress, stop, lastPct](qint64 done, qint64 total) {
+        [work = std::move(work), stop, pctAtomic, res]() {
+            struct WriteGuard {
+                WriteGuard() { beginBackgroundDiskWrite(); }
+                ~WriteGuard() { endBackgroundDiskWrite(); }
+            } guard;
+            *res = work(*stop, [stop, pctAtomic](qint64 done, qint64 total) {
                 if (*stop || total <= 0) return;
-                const int pct = int(std::min<qint64>(100, done * 100 / total));
-                int prev = lastPct->load(std::memory_order_relaxed);
-                if (pct > prev && lastPct->compare_exchange_strong(prev, pct)) {
-                    QMetaObject::invokeMethod(&progress, [&progress, pct, stop]() {
-                        if (!*stop) progress.setValue(pct);
-                    }, Qt::QueuedConnection);
-                }
+                const int pct = int(std::min<qint64>(99, done * 100 / total));
+                pctAtomic->store(pct, std::memory_order_relaxed);
             });
+            if (!*stop && res->ok) pctAtomic->store(100, std::memory_order_relaxed);
         },
-        [&progress, res](bool ok) {
+        [dlgPtr, finished, res](bool ok) {
             if (!ok && res->error.isEmpty()) res->error = QStringLiteral("后台任务执行异常。");
-            progress.accept();
+            *finished = true;
+            if (dlgPtr) {
+                dlgPtr->setValue(100);
+                dlgPtr->accept();
+            }
         });
 
-    if (progress.exec() != QDialog::Accepted) {
+    if (progress.exec() != QDialog::Accepted || !*finished) {
         *stop = true;
         return false;
     }
@@ -253,25 +280,26 @@ void showExternalSortDedupeDialog(MainWindow* w) {
             return;
         }
         const bool isSort = modeCombo->currentIndex() == 0;
+        // 在 GUI 线程提取全部控件参数，禁止工作线程访问任何 QWidget。
+        ExternalSortOptions sortOpts;
+        sortOpts.caseSensitive = caseCheck->isChecked();
+        sortOpts.descending = descCheck->isChecked();
+        sortOpts.numeric = numCheck->isChecked();
+        sortOpts.unique = uniqueCheck->isChecked();
+        sortOpts.tempDir = tmpEdit->text().trimmed();
+        ExternalDedupeOptions dedupeOpts;
+        dedupeOpts.caseSensitive = sortOpts.caseSensitive;
+        dedupeOpts.tempDir = sortOpts.tempDir;
+
         ExternalOpResult result;
         const bool completed = runWithProgress(
             w,
             isSort ? QStringLiteral("大文件外部排序") : QStringLiteral("大文件外部去重"),
             isSort ? QStringLiteral("正在执行外部归并排序…") : QStringLiteral("正在执行外部保序去重…"),
-            [=](const std::atomic<bool>& stop, const LargeFileOps::Progress& prog) {
-                if (isSort) {
-                    ExternalSortOptions opts;
-                    opts.caseSensitive = caseCheck->isChecked();
-                    opts.descending = descCheck->isChecked();
-                    opts.numeric = numCheck->isChecked();
-                    opts.unique = uniqueCheck->isChecked();
-                    opts.tempDir = tmpEdit->text().trimmed();
-                    return LargeFileOps::sortExternal(*source, outPath, opts, stop, prog);
-                }
-                ExternalDedupeOptions opts;
-                opts.caseSensitive = caseCheck->isChecked();
-                opts.tempDir = tmpEdit->text().trimmed();
-                return LargeFileOps::dedupeExternal(*source, outPath, opts, stop, prog);
+            [source, outPath, isSort, sortOpts, dedupeOpts](const std::atomic<bool>& stop,
+                                                            const LargeFileOps::Progress& prog) {
+                if (isSort) return LargeFileOps::sortExternal(*source, outPath, sortOpts, stop, prog);
+                return LargeFileOps::dedupeExternal(*source, outPath, dedupeOpts, stop, prog);
             },
             result);
         if (!completed) return;
@@ -375,11 +403,20 @@ void showSplitFileDialog(MainWindow* w) {
                 QMessageBox::warning(&dlg, QStringLiteral("拆分大文件"), QStringLiteral("请输入有效的每份大小（如 50 MB）。"));
                 return;
             }
+            if (source->size / opts.value > 10'000) {
+                QMessageBox::warning(&dlg, QStringLiteral("拆分大文件"),
+                                     QStringLiteral("按当前分片大小预计将超过 10,000 个文件，请调大分片大小。"));
+                return;
+            }
         } else {
             bool okVal = false;
             opts.value = valEdit->text().trimmed().toLongLong(&okVal);
             if (!okVal || opts.value <= 0) {
                 QMessageBox::warning(&dlg, QStringLiteral("拆分大文件"), QStringLiteral("请输入大于 0 的整数。"));
+                return;
+            }
+            if (opts.mode == SplitMode::ByParts && opts.value > 10'000) {
+                QMessageBox::warning(&dlg, QStringLiteral("拆分大文件"), QStringLiteral("拆分份数不能超过 10,000 份。"));
                 return;
             }
         }
@@ -580,8 +617,10 @@ void showLargeFileController(MainWindow* w) {
             switchModeBtn->setEnabled(false);
         } else if (paged) {
             const bool canRegular = total <= FileLimits::regularBytes;
-            switchModeBtn->setText(canRegular ? QStringLiteral("切换为常规模式")
-                                              : QStringLiteral("文件超过 32 MiB（请使用下方切片打开）"));
+            switchModeBtn->setText(canRegular
+                                       ? QStringLiteral("切换为常规模式")
+                                       : QStringLiteral("文件超过 %1（请使用下方切片打开）")
+                                             .arg(formatBytes(FileLimits::regularBytes)));
             switchModeBtn->setEnabled(canRegular);
         } else {
             switchModeBtn->setText(QStringLiteral("切换为快速浏览模式"));
@@ -719,6 +758,17 @@ void showLargeFileController(MainWindow* w) {
             return;
         }
         sLen = std::min<qint64>(sLen, FileLimits::regularBytes);
+        const auto opened = PagedFile::open(path);
+        if (!opened.valid()) {
+            QMessageBox::warning(&dlg, QStringLiteral("切片读取失败"), QStringLiteral("无法打开目标文件。"));
+            return;
+        }
+        if (opened.size > 0 && sStart >= opened.size) {
+            QMessageBox::warning(&dlg, QStringLiteral("字节切片"),
+                                 QStringLiteral("起始偏移（%1）已超过文件正文长度（%2）。")
+                                     .arg(formatBytes(sStart), formatBytes(opened.size)));
+            return;
+        }
         const auto slice = PagedFile::readSlice(path, sStart, sLen);
         if (!slice.error.isEmpty()) {
             QMessageBox::warning(&dlg, QStringLiteral("切片读取失败"), slice.error);

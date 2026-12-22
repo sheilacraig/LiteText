@@ -362,7 +362,7 @@ class SearchPanel final : public QDockWidget {
                         return;
                     }
                     if (!res->error.isEmpty()) {
-                        if (res->error.contains(QStringLiteral("流式替换并导出到文件")) &&
+                        if (res->exceededInMemoryLimit &&
                             QMessageBox::question(this, QStringLiteral("大文件流式导出替换"),
                                                   res->error + QStringLiteral("\n\n是否选择新文件执行流式替换并导出？"),
                                                   QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) == QMessageBox::Yes) {
@@ -596,8 +596,13 @@ class SearchPanel final : public QDockWidget {
                             if (*token)
                                 return;
                             const auto key = it.next().captured();
-                            if (!key.isEmpty())
+                            if (!key.isEmpty()) {
                                 ++counts[query.sensitive ? key : key.toCaseFolded()];
+                                if (counts.size() > 2'000'000) {
+                                    *error = "唯一词条超过 200 万上限，请缩小正则范围";
+                                    return;
+                                }
+                            }
                         }
                         if (!it.isValid()) {
                             *error = "正则匹配中止，请简化表达式";
@@ -851,7 +856,14 @@ void openSearch(MainWindow* w, int mode, bool directory) {
     dock->raise();
     static_cast<SearchPanel*>(dock)->select(mode, directory);
 }
+namespace {
+std::atomic<int> g_bgDiskWrites{0};
+} // namespace
+void beginBackgroundDiskWrite() { g_bgDiskWrites.fetch_add(1, std::memory_order_acq_rel); }
+void endBackgroundDiskWrite() { g_bgDiskWrites.fetch_sub(1, std::memory_order_acq_rel); }
 bool hasActiveDiskWrite(MainWindow* w) {
+    if (g_bgDiskWrites.load(std::memory_order_acquire) > 0)
+        return true;
     if (!w)
         return false;
     auto* dock = w->findChild<QDockWidget*>("dataSearch");
