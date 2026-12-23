@@ -17,6 +17,8 @@
 #include "ui/commands/CommandRegistry.h"
 #include "ui/theme/ThemeManager.h"
 #include <QMenu>
+#include <QToolBar>
+#include <QToolButton>
 #include <QScopeGuard>
 #include <QFontDatabase>
 #include <QDialogButtonBox>
@@ -45,6 +47,73 @@ class PhaseTwoTests : public QObject {
         return h.result();
     }
 private slots:
+    void textStylesToolBar() {
+        MainWindow win(false);
+        win.disableDraftAutoSave();
+        win.createNewTab({}, "abc def");
+        win.show();
+        auto* bar = win.findChild<QToolBar*>("textStylesToolBar");
+        auto* menu = win.findChild<QMenu*>("textStylesMenu");
+        QVERIFY(bar && menu && win.toolBarBreak(bar));
+        auto doc = win.currentScintillaView()->scintillaDocument();
+        QList<QToolButton*> buttons;
+        for (auto* action : bar->actions()) {
+            if (action->isSeparator()) continue;
+            auto* button = qobject_cast<QToolButton*>(bar->widgetForAction(action));
+            QVERIFY(button && !button->icon().isNull());
+            QVERIFY(!button->isEnabled());
+            buttons.append(button);
+        }
+        QCOMPARE(buttons.size(),7);
+        doc->setByteSelection(0,3);
+        const TextMarks::Attribute attrs[] = {TextMarks::Bold,TextMarks::Italic,TextMarks::Underline,TextMarks::Strike};
+        for (int i=0; i<4; ++i) {
+            QVERIFY(menu->actions().contains(buttons[i]->defaultAction()));
+            QTest::mouseClick(buttons[i],Qt::LeftButton);
+            QVERIFY(doc->hasMark(attrs[i]));
+            QVERIFY(buttons[i]->isChecked());
+        }
+        auto* fore = buttons[4];
+        auto* back = buttons[5];
+        for (auto* button : {fore,back}) {
+            QCOMPARE(button->popupMode(),QToolButton::MenuButtonPopup);
+            QVERIFY(button->menu() && menu->actions().contains(button->menu()->menuAction()));
+            QTest::mouseClick(button,Qt::LeftButton);
+        }
+        QCOMPARE(doc->marks().first().style.fore,0x4444ed);
+        QCOMPARE(doc->marks().first().style.back,0x47daff);
+        // 点击右侧箭头应展开同一个颜色菜单，不能直接套用颜色。
+        QSignalSpy popup(fore->menu(),&QMenu::aboutToShow);
+        QTimer::singleShot(0,fore->menu(),&QMenu::close);
+        QTest::mouseClick(fore,Qt::LeftButton,Qt::NoModifier,QPoint(fore->width()-5,fore->height()/2));
+        QCOMPARE(popup.size(),1);
+        fore->menu()->actions().at(4)->trigger();
+        QCOMPARE(doc->marks().first().style.fore,0xfd8b38);
+        doc->setByteSelection(4,7);
+        QVERIFY(!buttons.first()->isChecked());
+        QTest::mouseClick(fore,Qt::LeftButton);
+        QCOMPARE(doc->marks().last().style.fore,0xfd8b38);
+        fore->menu()->actions().last()->trigger();
+        QCOMPARE(doc->marks().size(),1);
+        doc->setByteSelection(0,3);
+        win.setCurrentTabIndex(0);
+        QVERIFY(!buttons.first()->isEnabled());
+        win.setCurrentTabIndex(1);
+        QVERIFY(buttons.first()->isChecked());
+        QTest::mouseClick(buttons.last(),Qt::LeftButton);
+        QVERIFY(doc->marks().isEmpty());
+        QVERIFY(!buttons.first()->isChecked());
+        doc->undo();
+        QVERIFY(buttons.first()->isChecked());
+        QCOMPARE(doc->allBytes(),QByteArray("abc def"));
+        QVERIFY(!doc->isModified());
+        auto settings = win.appSettings();
+        settings.showToolbarLabels = true;
+        win.setAppSettings(settings);
+        QCOMPARE(bar->toolButtonStyle(),Qt::ToolButtonTextUnderIcon);
+        QCOMPARE(fore->toolButtonStyle(),Qt::ToolButtonTextUnderIcon);
+    }
+
     void localStyles() {
         QTemporaryDir dir;
         const auto previous=AppPaths::portableBaseDir();
@@ -74,8 +143,11 @@ private slots:
             d->setByteSelection(start,end);
             QTest::keyClick(v,Qt::Key_B,Qt::ControlModifier);
             QTRY_VERIFY(d->hasMark(TextMarks::Bold));
+            auto* bar = win.findChild<QToolBar*>("textStylesToolBar");
+            QVERIFY(bar && bar->actions().first()->isChecked());
             QTest::keyClick(v,Qt::Key_Z,Qt::ControlModifier);
             QTRY_VERIFY(d->marks().isEmpty());
+            QVERIFY(!bar->actions().first()->isChecked());
             QTest::keyClick(v,Qt::Key_Y,Qt::ControlModifier);
             QTRY_VERIFY(d->hasMark(TextMarks::Bold));
             d->applyMark(TextMarks::Italic);

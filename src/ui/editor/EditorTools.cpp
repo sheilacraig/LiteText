@@ -16,8 +16,8 @@ using Jump = ScintillaDocument::PageAction;
 static constexpr int bookmark = 1;
 static constexpr int mask = 1 << bookmark;
 
-EditorTools::EditorTools(MainWindow* w, QVBoxLayout* layout, QTabWidget* tabs)
-    : QObject(w), m_window(w) {
+EditorTools::EditorTools(MainWindow* w, QVBoxLayout* layout, QTabWidget* tabs, QToolBar* styleToolBar)
+    : QObject(w), m_window(w), m_styleToolBar(styleToolBar) {
     m_split = new QSplitter(Qt::Horizontal);
     delete layout->replaceWidget(tabs, m_split);
     m_split->addWidget(tabs);
@@ -30,6 +30,7 @@ EditorTools::EditorTools(MainWindow* w, QVBoxLayout* layout, QTabWidget* tabs)
     installPanels(menu("editMenu"), menu("viewMenu"));
     installAi(menu("aiMenu"));
     connect(tabs, &QTabWidget::currentChanged, this, &EditorTools::unsplit);
+    connect(tabs, &QTabWidget::currentChanged, this, &EditorTools::syncMarks);
 }
 
 EditorTools::~EditorTools() {
@@ -40,6 +41,9 @@ ScintillaEditorView* EditorTools::current() const { return m_window->currentScin
 void EditorTools::message(const QString& text) { m_window->statusBar()->showMessage(text, 5000); }
 
 void EditorTools::bind(ScintillaEditorView* v) {
+    auto refreshMarks = [this, v] { if (v == current()) syncMarks(); };
+    connect(v, &ScintillaEditorView::selectionOrCaretChanged, this, refreshMarks);
+    connect(v, &ScintillaEditorView::documentStateChanged, this, refreshMarks);
     // 限定样式快捷键只在文本编辑区生效，避免占用查找框、表格和 AI 输入框。
     if (auto* styles=m_window->findChild<QMenu*>("textStylesMenu")) {
         for (auto* action:styles->actions())

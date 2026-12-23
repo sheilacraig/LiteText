@@ -160,6 +160,7 @@ private:
 
     // UI widgets
     QToolBar* m_mainToolBar = nullptr;
+    QToolBar* m_styleToolBar = nullptr;
     QSplitter* m_mainSplitter = nullptr;
     ExternalChangeBanner* m_extChangeBanner = nullptr;
     FindReplaceBar* m_findBar = nullptr;

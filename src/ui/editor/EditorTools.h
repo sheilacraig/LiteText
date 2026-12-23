@@ -9,6 +9,7 @@
 class QMenu;
 class QSplitter;
 class QTabWidget;
+class QToolBar;
 class QVBoxLayout;
 class QTimer;
 class QProgressDialog;
@@ -20,7 +21,7 @@ class ScintillaEditorView;
 
 class EditorTools final : public QObject {
 public:
-    EditorTools(MainWindow* window, QVBoxLayout* layout, QTabWidget* tabs);
+    EditorTools(MainWindow* window, QVBoxLayout* layout, QTabWidget* tabs, QToolBar* styleToolBar);
     ~EditorTools() override;
     void bind(ScintillaEditorView* view);
     void run(TextAction action, const QString& argument = {});
@@ -34,6 +35,7 @@ private:
     ScintillaEditorView* current() const;
     void message(const QString& text);
     void installMarks(QMenu* edit);
+    void syncMarks();
     void installEditing(QMenu* edit, QMenu* search, QMenu* view);
     void installText(QMenu* file, QMenu* menu);
     void installPanels(QMenu* edit, QMenu* view);
@@ -51,6 +53,7 @@ private:
     void spellCheck();
     void armCompletion(ScintillaEditorView* view);
     MainWindow* m_window;
+    QToolBar* m_styleToolBar;
     QSplitter* m_split = nullptr;
     ScintillaEditBase* m_second = nullptr;
     QPointer<ScintillaEditorView> m_splitSource;

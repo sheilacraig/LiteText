@@ -156,6 +156,9 @@ QString ThemeManager::mainToolBarStyle() const {
     return QStringLiteral(
         "QToolBar { background: %1; border-bottom: 1px solid %2; spacing: 3px; padding: 3px 6px; }"
         "QToolButton { padding: 4px 6px; border: 1px solid transparent; border-radius: 5px; color: %3; }"
+        "QToolBar#textStylesToolBar QToolButton[popupMode=\"1\"] { padding-right: 20px; }"
+        "QToolBar#textStylesToolBar QToolButton::menu-button { width: 15px; border-left: 1px solid %2; }"
+        "QToolBar#textStylesToolBar QToolButton::menu-button:hover { background: %5; }"
         "QToolButton:hover { background: %4; border-color: %2; }"
         "QToolButton:checked { background: %5; border-color: %6; color: %7; }")
         .arg(p.surfaceBg.name(), p.border.name(), p.textPrimary.name(),

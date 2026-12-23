@@ -1,13 +1,17 @@
 #include "ScintillaEditorView.h"
 #include "EditorTools.h"
 #include "ui/MainWindow.h"
+#include "ui/theme/ThemeManager.h"
 #include "core/io/FileIO.h"
 
 #include <QColorDialog>
 #include <QCryptographicHash>
 #include <QFile>
 #include <QMenu>
+#include <QPainter>
 #include <QPixmap>
+#include <QToolBar>
+#include <QToolButton>
 #include <algorithm>
 
 namespace litetext {
@@ -19,6 +23,54 @@ constexpr int64_t kSyncDraftHashLimit=256*1024;
 
 int bgr(const QColor& color) {
     return color.red() | (color.green()<<8) | (color.blue()<<16);
+}
+
+QIcon markIcon(TextMarks::Attribute attr, const QColor& color) {
+    const auto& theme = ThemeManager::instance().palette();
+    QPixmap pixmap(40, 40);
+    pixmap.setDevicePixelRatio(2);
+    pixmap.fill(Qt::transparent);
+    QPainter p(&pixmap);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setPen(QPen(theme.iconInk, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    if (attr == TextMarks::Clear) {
+        p.setBrush(theme.accentTint);
+        p.drawPolygon(QPolygonF{{2,12}, {12,2}, {18,8}, {8,18}, {6,18}});
+        p.drawLine(6,8,12,14);
+        p.drawLine(7,18,18,18);
+    } else if (attr == TextMarks::Background) {
+        p.drawPolygon(QPolygonF{{4,10}, {13,1}, {18,6}, {9,15}});
+        p.fillRect(1,17,18,3,color);
+        p.setBrush(theme.iconInk);
+        p.drawPolygon(QPolygonF{{3,15}, {5,11}, {8,14}});
+    } else {
+        const bool fg = attr == TextMarks::Foreground;
+        QString glyph;
+        switch (attr) {
+        case TextMarks::Bold: glyph = "B"; break;
+        case TextMarks::Italic: glyph = "I"; break;
+        case TextMarks::Underline: glyph = "U"; break;
+        case TextMarks::Strike: glyph = "S"; break;
+        default: glyph = "A"; break;
+        }
+        QFont font(QStringLiteral("Segoe UI"));
+        font.setPixelSize(fg ? 17 : 19);
+        font.setWeight(attr == TextMarks::Bold ? QFont::ExtraBold : QFont::DemiBold);
+        font.setItalic(attr == TextMarks::Italic);
+        p.setFont(font);
+        p.drawText(QRect(0,0,20,fg ? 16 : 19),Qt::AlignCenter | Qt::TextDontClip,glyph);
+        if (fg) p.fillRect(1,17,18,3,color);
+        if (attr == TextMarks::Underline) p.drawLine(3,18,17,18);
+        if (attr == TextMarks::Strike) p.drawLine(2,10,18,10);
+    }
+    p.end();
+    return QIcon(pixmap);
+}
+
+void bindMarkIcon(QAction* action, TextMarks::Attribute attr) {
+    auto refresh = [action,attr] { action->setIcon(markIcon(attr,action->data().value<QColor>())); };
+    refresh();
+    QObject::connect(&ThemeManager::instance(), &ThemeManager::themeChanged, action, refresh);
 }
 
 QString keyFor(const ScintillaDocument& doc) {
@@ -332,35 +384,62 @@ void ScintillaEditorView::configureMarks(ScintillaEditBase& view) const {
     }
 }
 
+void EditorTools::syncMarks() {
+    auto* view = current();
+    const bool selected = view && !view->send(SCI_GETSELECTIONEMPTY);
+    const auto* doc = selected ? view->scintillaDocument().get() : nullptr;
+    for (auto* action : m_styleToolBar->actions()) {
+        if (action->isSeparator()) continue;
+        action->setEnabled(selected);
+        if (action->isCheckable()) {
+            const auto attr = static_cast<TextMarks::Attribute>(action->data().toInt());
+            action->setChecked(doc && !doc->marks().isEmpty() && doc->hasMark(attr));
+        }
+    }
+}
+
 void EditorTools::installMarks(QMenu* edit) {
     auto* menu=edit->addMenu(tr("文本样式"));
     menu->setObjectName("textStylesMenu");
+    connect(menu,&QMenu::aboutToShow,this,&EditorTools::syncMarks);
     auto addColor=[this,menu](TextMarks::Attribute attr,const QString& title) {
         auto* colors=menu->addMenu(title);
         const bool fg=attr==TextMarks::Foreground;
         const QStringList names{tr("红色"),tr("橙色"),tr("黄色"),tr("绿色"),tr("蓝色"),tr("紫色")};
         const QColor palette[]={QColor("#ed4444"),QColor("#f18423"),QColor("#ffda47"),
             QColor("#22b573"),QColor("#388bfd"),QColor("#b174ec")};
+        auto* action = new QAction(title,m_styleToolBar);
+        action->setData(palette[fg ? 0 : 2]);
+        action->setToolTip(tr("%1（点击应用，展开选择颜色）").arg(title));
+        bindMarkIcon(action,attr);
+        connect(action,&QAction::enabledChanged,colors,&QMenu::setEnabled);
+        connect(action,&QAction::triggered,this,[this,attr,action] {
+            if (auto* v=current()) v->scintillaDocument()->applyMark(attr,bgr(action->data().value<QColor>()));
+        });
+        auto choose = [attr,action](const QColor& color) {
+            action->setData(color);
+            action->setIcon(markIcon(attr,color));
+            action->trigger();
+        };
         for (int i=0;i<names.size();++i) {
             QPixmap sample(16,16);
             sample.fill(palette[i]);
-            colors->addAction(QIcon(sample),names[i],this,[this,attr,color=bgr(palette[i])] {
-                if (auto* v=current()) v->scintillaDocument()->applyMark(attr,color);
-            });
+            colors->addAction(QIcon(sample),names[i],this,[choose,color=palette[i]] { choose(color); });
         }
         colors->addSeparator();
-        colors->addAction(tr("自定义颜色…"),this,[this,attr,title,fg] {
+        colors->addAction(tr("自定义颜色…"),this,[this,action,title,choose] {
             if (!current()) return;
             const auto doc=current()->scintillaDocument();
-            const auto color=QColorDialog::getColor(fg?Qt::red:Qt::yellow,m_window,title);
-            if (color.isValid() && current() && current()->scintillaDocument()==doc) doc->applyMark(attr,bgr(color));
+            const auto color=QColorDialog::getColor(action->data().value<QColor>(),m_window,title);
+            if (color.isValid() && current() && current()->scintillaDocument()==doc) choose(color);
         });
         colors->addAction(fg?tr("恢复默认前景色"):tr("清除背景色"),this,[this,attr] {
             if (auto* v=current()) v->scintillaDocument()->applyMark(attr);
         });
+        return qMakePair(action,colors);
     };
-    addColor(TextMarks::Foreground,tr("前景色"));
-    addColor(TextMarks::Background,tr("背景色"));
+    const auto fore = addColor(TextMarks::Foreground,tr("前景色"));
+    const auto back = addColor(TextMarks::Background,tr("背景色"));
     menu->addSeparator();
     auto toggle=[this,menu](TextMarks::Attribute attr,const QString& title,const QString& shortcut) {
         auto* action=menu->addAction(title,QKeySequence(shortcut),this,[this,attr] {
@@ -368,17 +447,29 @@ void EditorTools::installMarks(QMenu* edit) {
         });
         action->setShortcutContext(Qt::WidgetWithChildrenShortcut);
         action->setCheckable(true);
-        connect(menu,&QMenu::aboutToShow,action,[this,attr,action] {
-            action->setChecked(current() && current()->scintillaDocument()->hasMark(attr));
-        });
+        action->setData(int(attr));
+        if (!shortcut.isEmpty()) action->setToolTip(tr("%1 (%2)").arg(title,shortcut));
+        bindMarkIcon(action,attr);
+        m_styleToolBar->addAction(action);
     };
     toggle(TextMarks::Bold,tr("加粗"),"Ctrl+B");
     toggle(TextMarks::Italic,tr("斜体"),"Ctrl+I");
     toggle(TextMarks::Underline,tr("下划线"),"Ctrl+U");
     toggle(TextMarks::Strike,tr("删除线"),{});
+    m_styleToolBar->addSeparator();
+    for (const auto& [action,colors] : {fore,back}) {
+        m_styleToolBar->addAction(action);
+        auto* button = qobject_cast<QToolButton*>(m_styleToolBar->widgetForAction(action));
+        button->setMenu(colors);
+        button->setPopupMode(QToolButton::MenuButtonPopup);
+    }
+    m_styleToolBar->addSeparator();
     menu->addSeparator();
-    menu->addAction(tr("清除选区样式"),this,[this] {
+    auto* clear = menu->addAction(tr("清除选区样式"),this,[this] {
         if (auto* v=current()) v->scintillaDocument()->applyMark(TextMarks::Clear);
     });
+    clear->setIconText(tr("清除样式"));
+    bindMarkIcon(clear,TextMarks::Clear);
+    m_styleToolBar->addAction(clear);
 }
 } // namespace litetext

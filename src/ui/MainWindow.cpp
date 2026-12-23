@@ -85,6 +85,13 @@ MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent, DraftSession
     m_commands->populateMenuBar(menuBar());
     m_mainToolBar = addToolBar(QStringLiteral("主工具栏"));
     m_commands->populateMainToolBar(m_mainToolBar, m_appSettings.showToolbarLabels);
+    addToolBarBreak();
+    m_styleToolBar = addToolBar(tr("文本样式"));
+    m_styleToolBar->setObjectName("textStylesToolBar");
+    m_styleToolBar->setMovable(false);
+    m_styleToolBar->setIconSize(m_mainToolBar->iconSize());
+    m_styleToolBar->setToolButtonStyle(m_mainToolBar->toolButtonStyle());
+    connect(m_mainToolBar, &QToolBar::toolButtonStyleChanged, m_styleToolBar, &QToolBar::setToolButtonStyle);
     m_commands->rebuildAiTemplateMenus(m_ai->templates(), [this](const AiTemplate& tpl) {
         m_ai->invokeSelectionTemplate(tpl, true);
     });
@@ -111,7 +118,7 @@ MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent, DraftSession
     });
     m_statusBar->updateAiStatus(m_ai->formattedStatusText());
 
-    m_tools = new EditorTools(this, leftLayout, m_tabs);
+    m_tools = new EditorTools(this, leftLayout, m_tabs, m_styleToolBar);
     data::install(this);
     applyTheme();
     connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, &MainWindow::applyTheme);
@@ -225,6 +232,7 @@ void MainWindow::applyTheme() {
     m_tabs->setStyleSheet(tm.tabWidgetStyle());
     if (m_mainToolBar) {
         m_mainToolBar->setStyleSheet(tm.mainToolBarStyle());
+        m_styleToolBar->setStyleSheet(tm.mainToolBarStyle());
     }
 }
 
@@ -643,6 +651,7 @@ void MainWindow::setClosePending(bool pending) {
     centralWidget()->setEnabled(!pending);
     menuBar()->setEnabled(!pending);
     m_mainToolBar->setEnabled(!pending);
+    m_styleToolBar->setEnabled(!pending);
     if (pending) {
         m_closeDockStates.clear();
         for (auto* dock : findChildren<QDockWidget*>()) {
