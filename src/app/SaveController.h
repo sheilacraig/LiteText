@@ -11,6 +11,8 @@
 
 namespace litetext {
 
+class PagedFile;
+
 struct SaveRequest {
     uint64_t docId = 0;
     uint64_t version = 0;

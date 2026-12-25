@@ -4,6 +4,7 @@ namespace litetext {
 class MainWindow;
 namespace data {
 void install(MainWindow* w);
+void openSearch(MainWindow* w, int mode, bool directory);
 void installLargeFileTools(MainWindow* w);
 void showLargeFileController(MainWindow* w);
 void showTable(MainWindow* w, const QString& path, bool current = false);

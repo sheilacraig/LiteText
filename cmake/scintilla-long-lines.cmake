@@ -50,7 +50,7 @@ foreach(header IN LISTS _litetext_scintilla_headers)
             _litetext_scintilla_replace(body "bool CanUndo() const noexcept { return cb.CanUndo(); }"
                 "bool CanUndo() const noexcept { return cb.CanUndo(); }\n\tvoid EnableStyles() { cb.EnableStyles(); }\n\tSci::Line displayLineOffset = 0;")
         endif()
-        file(CONFIGURE OUTPUT "${SCINTILLA_LONG_LINE_CORE_DIR}/${name}" CONTENT "${body}" @ONLY)
+        file(CONFIGURE OUTPUT "${SCINTILLA_LONG_LINE_CORE_DIR}/${name}" CONTENT "@body@" @ONLY)
         continue()
     endif()
     if(name STREQUAL "PositionCache.h" OR name STREQUAL "UndoHistory.h")
@@ -74,6 +74,7 @@ _litetext_scintilla_replace(_litetext_position_header
     [=[
 	void SetUniformPositions(XYPOSITION width) noexcept;
 	[[nodiscard]] bool HasUniformPositions() const noexcept { return uniformPositions; }
+	Sci::Position uniformIndentEnd = 0;
 	[[nodiscard]] XYPOSITION UniformPositionWidth() const noexcept { return characterWidthMean; }
 	[[nodiscard]] size_t PositionMemoryBytes() const noexcept { return positions ? positionCapacity * sizeof(XWidth) : 0; }
 	[[nodiscard]] XYPOSITION GetPosition(Sci::Position index) const noexcept;]=])
@@ -81,7 +82,7 @@ _litetext_scintilla_replace(_litetext_position_header
     "\tvoid ClearPositions();" "\tvoid ClearPositions();\n\t[[nodiscard]] size_t MemoryBytes() const noexcept;")
 _litetext_scintilla_replace(_litetext_position_header
     "\tstd::vector<std::shared_ptr<LineLayout>>cache;"
-    "\tstd::vector<std::shared_ptr<LineLayout>>cache;\n\tstd::vector<uint64_t> cacheAges;\n\tuint64_t cacheClock = 0;")
+    "\tstd::vector<std::shared_ptr<LineLayout>>cache;\n\tstd::vector<uint64_t> cacheAges;\n\tuint64_t cacheClock = 0;\n\tSci::Line cachedDocumentLines = 0;")
 _litetext_scintilla_replace(_litetext_position_header
     "\tScintilla::LineCache GetLevel() const noexcept { return level; }"
     [=[
@@ -90,8 +91,10 @@ _litetext_scintilla_replace(_litetext_position_header
 	static constexpr size_t entryLimit = 256;
 	[[nodiscard]] size_t MemoryBytes() const noexcept;
 	void TrimToBudget(const LineLayout *keep, size_t reserveBytes = 0) noexcept;]=])
+include("${CMAKE_CURRENT_LIST_DIR}/scintilla-window.cmake")
+_litetext_window_header(_litetext_position_header)
 file(CONFIGURE OUTPUT "${SCINTILLA_LONG_LINE_CORE_DIR}/PositionCache.h"
-    CONTENT "${_litetext_position_header}" @ONLY)
+    CONTENT "@_litetext_position_header@" @ONLY)
 
 # 从主适配已经生成的源文件继续处理，保留其字形片段缓存长度等既有修复。
 set(_litetext_new_core_sources)
@@ -104,7 +107,7 @@ foreach(source IN LISTS SCINTILLA_CORE_SOURCES)
         file(READ "${source}" content)
         _litetext_scintilla_replace(content "sNumber = std::to_string(lineDoc + 1);"
             "if (model.pdoc->displayLineOffset >= 0) sNumber = std::to_string(model.pdoc->displayLineOffset + lineDoc + 1);")
-        file(CONFIGURE OUTPUT "${SCINTILLA_LONG_LINE_CORE_DIR}/${name}" CONTENT "${content}" @ONLY)
+        file(CONFIGURE OUTPUT "${SCINTILLA_LONG_LINE_CORE_DIR}/${name}" CONTENT "@content@" @ONLY)
         continue()
     endif()
     if(name STREQUAL "UndoHistory.cxx")
@@ -164,17 +167,24 @@ void LineLayout::Invalidate(ValidLevel validity_) noexcept {]=])
             "void LineLayoutCache::Deallocate()"
             [=[
 void LineLayoutCache::AllocateForLevel(Sci::Line /*linesOnScreen*/, Sci::Line linesInDoc) {
-	// 页面缓存用有界 LRU，不再为光标及分页散列保留同一行的两个副本。
+	// 页面和文档共用有界 LRU，增删换行不改变槽位、访问时钟和样式失效状态。
 	size_t entries = 0;
 	if (level == LineCache::Caret) entries = 1;
-	else if (level == LineCache::Page) entries = entryLimit;
-	else if (level == LineCache::Document) entries = std::min(entryLimit, static_cast<size_t>(linesInDoc));
+	else if (level == LineCache::Page || level == LineCache::Document) entries = entryLimit;
 	if (entries != cache.size()) {
-		cache.clear();
 		cache.resize(entries);
-		cacheAges.assign(entries, 0);
-		cacheClock = 0;
-		maxValidity = LineLayout::ValidLevel::invalid;
+		cacheAges.resize(entries, 0);
+	}
+	if (level == LineCache::Document) {
+		if (linesInDoc < cachedDocumentLines) {
+			for (size_t i = 0; i < cache.size(); ++i) {
+				if (cache[i] && cache[i]->LineNumber() >= linesInDoc) {
+					cache[i].reset();
+					cacheAges[i] = 0;
+				}
+			}
+		}
+		cachedDocumentLines = linesInDoc;
 	}
 }
 
@@ -191,10 +201,11 @@ void LineLayoutCache::Deallocate() noexcept {
 	cache.clear();
 	cacheAges.clear();
 	cacheClock = 0;
+	cachedDocumentLines = 0;
 }]=])
         _litetext_scintilla_replace(content
-            "\t\tcache.clear();\n\t}\n}\n\nstd::shared_ptr<LineLayout> LineLayoutCache::Retrieve"
-            "\t\tcache.clear();\n\t\tcacheAges.clear();\n\t\tcacheClock = 0;\n\t}\n}\n\nstd::shared_ptr<LineLayout> LineLayoutCache::Retrieve")
+            "\t\tmaxValidity = LineLayout::ValidLevel::invalid;\n\t\tcache.clear();"
+            "\t\tDeallocate();")
         _litetext_scintilla_replace_range(content
             "std::shared_ptr<LineLayout> LineLayoutCache::Retrieve("
             "namespace {\n\n// Simply pack"
@@ -262,6 +273,7 @@ std::shared_ptr<LineLayout> LineLayoutCache::Retrieve(Sci::Line lineNumber, Sci:
 }
 
 ]=])
+        _litetext_window_storage(content)
     elseif(name STREQUAL "EditView.cxx")
         # 只在排版副本上叠加字形，词法器的原始样式字节始终不变。
         # 与 TextAnnotations.cpp 的指示器 13、字形样式区 160..215（7 组 × 8 色）对应。
@@ -287,7 +299,7 @@ model.pdoc->GetStyleRange(ll->styles.get(), posLineStart, lineLength);
 							}
 						}
 						do {
-							ll->styles[i++] = static_cast<unsigned char>(variant);
+							ll->styles.set(i++, static_cast<unsigned char>(variant));
 						} while (i < end - posLineStart && ll->styles[i] == original);
 					}
 				}
@@ -313,6 +325,7 @@ model.pdoc->GetStyleRange(ll->styles.get(), posLineStart, lineLength);
 		const Sci::Position right = ll->FindBefore(xStartVisible + rcLine.right, Range(lineRange));
 		lineRange = ForwardRange(std::max(lineRange.First(), left - padding),
 			std::min(lineRange.Last(), right + padding + 1));
+		inIndentation = inIndentation && lineRange.First() < ll->uniformIndentEnd;
 	}]=])
         _litetext_scintilla_replace(content
             "\twidth = std::max(width, minimumWidth);"
@@ -361,6 +374,9 @@ model.pdoc->GetStyleRange(ll->styles.get(), posLineStart, lineLength);
 			uniform = !different;
 		}
 		if (uniform) {
+			ll->uniformIndentEnd = 0;
+			while (ll->uniformIndentEnd < numCharsInLine && ll->chars[ll->uniformIndentEnd] == ' ')
+				++ll->uniformIndentEnd;
 			ll->SetUniformPositions(static_cast<XWidth>(singleStyle.monospaceCharacterWidth));
 		} else {
 ]=])
@@ -369,9 +385,14 @@ model.pdoc->GetStyleRange(ll->styles.get(), posLineStart, lineLength);
         _litetext_scintilla_replace(content
             "\t\tll->validity = LineLayout::ValidLevel::lines;\n\t}\n}\n\n// Fill the LineLayout bidirectional"
             "\t\tll->validity = LineLayout::ValidLevel::lines;\n\t}\n\tif (!callerMultiThreaded) llc.TrimToBudget(ll);\n}\n\n// Fill the LineLayout bidirectional")
+        _litetext_window_layout(content)
+        set(_before_bidi "${content}")
         string(REGEX REPLACE "(\t+)UpdateBidiData\\(model, (vs|vsDraw), ll.get\\(\\)\\);"
             "\\1UpdateBidiData(model, \\2, ll.get());\n\\1llc.TrimToBudget(ll.get());" content "${content}")
+        if(_before_bidi STREQUAL content)
+            message(FATAL_ERROR "未匹配到 Scintilla 双向文本布局缓存补丁")
+        endif()
     endif()
-    file(CONFIGURE OUTPUT "${SCINTILLA_LONG_LINE_CORE_DIR}/${name}" CONTENT "${content}" @ONLY)
+    file(CONFIGURE OUTPUT "${SCINTILLA_LONG_LINE_CORE_DIR}/${name}" CONTENT "@content@" @ONLY)
 endforeach()
 set(SCINTILLA_CORE_SOURCES "${_litetext_new_core_sources}")

@@ -1,5 +1,6 @@
 #include "FileIO.h"
 #include "AtomicFileWriter.h"
+#include "WindowsFileTarget.h"
 #include "Utf8Validator.h"
 
 #include <QDateTime>
@@ -95,11 +96,13 @@ FileDiskMeta FileIO::queryDiskMeta(const QString& path) {
     FileDiskMeta meta;
     if (path.isEmpty()) return meta;
 #ifdef _WIN32
-    const std::wstring pathW = QDir::toNativeSeparators(path).toStdWString();
+    const std::wstring pathW = windowsFilePath(path);
     WIN32_FILE_ATTRIBUTE_DATA fad{};
     if (!GetFileAttributesExW(pathW.c_str(), GetFileExInfoStandard, &fad)) {
         return meta;
     }
+    if ((fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && !readWindowsTarget(pathW, fad))
+        return meta;
     if ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
         return meta;
     }
@@ -157,8 +160,11 @@ PreflightResult FileIO::preflightCheck(const QString& path,
     }
 
     const int64_t totalSize = file.size();
-    res.diskMeta.exists = true;
-    res.diskMeta.fileSize = totalSize;
+    if (!res.diskMeta.exists || res.diskMeta.fileSize != totalSize) {
+        res.error = OpenError::CannotOpen;
+        res.errorMessage = QStringLiteral("打开时文件已变化。");
+        return res;
+    }
 
     if (limits.maxFileBytes > 0 && totalSize > limits.maxFileBytes) {
         res.error = OpenError::ExceedsFileSizeLimit;
@@ -231,6 +237,11 @@ PreflightResult FileIO::preflightCheck(const QString& path,
                 }
             }
 
+            if (controlCount > 4 && controlCount * 200 > std::min<int64_t>(65536, totalSize - startIdx)) {
+                res.error = OpenError::SuspectedBinary;
+                res.errorMessage = QStringLiteral("文件包含较多不可见控制字节，疑似二进制数据。");
+                return res;
+            }
             if (!utf8.feed(udata, ulen, chunkBase)) {
                 res.error = OpenError::InvalidUtf8;
                 res.firstInvalidOffset = utf8.errorOffset();
@@ -262,10 +273,9 @@ PreflightResult FileIO::preflightCheck(const QString& path,
         return res;
     }
 
-    if (scannedForBinary > 0 && controlCount > 4 && (controlCount * 200 > scannedForBinary)) {
-        res.error = OpenError::SuspectedBinary;
-        res.errorMessage = QStringLiteral(
-            "文件包含较多不可见控制字节，疑似二进制数据。为防止静默破坏原件，已阻止直接打开。");
+    if (offset != totalSize || file.error() != QFileDevice::NoError || queryDiskMeta(path) != res.diskMeta) {
+        res.error = OpenError::CannotOpen;
+        res.errorMessage = QStringLiteral("预检期间文件发生变化或读取不完整。");
         return res;
     }
 
@@ -294,11 +304,9 @@ bool FileIO::streamReadPayload(const QString& path,
         if (errorOut) *errorOut = file.errorString();
         return false;
     }
-    if (skipBom && file.size() >= 3) {
-        if (!file.seek(3)) {
-            if (errorOut) *errorOut = file.errorString();
-            return false;
-        }
+    if (skipBom && (file.peek(3) != QByteArray::fromHex("efbbbf") || !file.seek(3))) {
+        if (errorOut) *errorOut = QStringLiteral("文件的 UTF-8 BOM 与预检结果不一致。");
+        return false;
     }
 
     std::vector<char> buffer(static_cast<size_t>(

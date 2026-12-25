@@ -37,8 +37,8 @@ public:
     void setUntitledName(const QString& name) override { m_doc->setUntitledName(name); }
     PreflightResult loadFromFile(const QString& path, const FileLimits& limits = FileLimits{}) override;
     SaveResult saveToFile(const QString& targetPath, bool checkExternalModification) override;
-    void acceptSavedSnapshot(const QString& path, const FileDiskMeta& meta, uint64_t savedVersion) override {
-        m_doc->acceptSavedSnapshot(path, meta, savedVersion);
+    bool acceptSavedSnapshot(const QString& path, const FileDiskMeta& meta, uint64_t savedVersion) override {
+        return m_doc->acceptSavedSnapshot(path, meta, savedVersion);
     }
     void loadDraftContent(const QByteArray& utf8, const DraftEntry& entry) override;
     void setInitialContent(const QByteArray& utf8, bool markClean) override;
@@ -52,6 +52,7 @@ public:
     void setDraftId(const QString& id) override { m_doc->setDraftId(id); }
     uint64_t lastSavedDraftVersion() const override { return m_doc->lastSavedDraftVersion(); }
     void markDraftPersisted(uint64_t version) override { m_doc->markDraftPersisted(version); }
+    void flushDraftMarks(std::function<void(bool)> done) override { m_doc->flushDraftMarks(std::move(done)); }
     bool isDraftSynced() const override { return m_doc->isDraftSynced(); }
     void clearDraftIdentity() override { m_doc->clearDraftIdentity(); }
 
@@ -80,6 +81,7 @@ public:
     QString ghostSuggestion() const override { return m_ghost.text(); }
     bool acceptGhostSuggestion() override;
     bool isImeComposing() const override { return m_imeComposing; }
+    QVariant inputMethodQuery(Qt::InputMethodQuery query) const override;
 
 signals:
     void documentStateChanged();
@@ -118,9 +120,11 @@ private:
     void alignLongLine(qint64 position);
     void hideLineScroll();
     QScrollBar* m_lineScroll = nullptr;
+    qint64 m_horizontalRemainder = 0;
     QTimer m_lineDelay;
     SerialTaskQueue m_lineTasks;
     std::shared_ptr<std::atomic<bool>> m_lineStop;
+    qint64 m_lineScrollSpan = 0;
     qint64 m_lineStart = -1, m_lineEnd = -1, m_lineProbe = -1;
     uint64_t m_lineVersion = 0;
     bool m_adjustingLine = false;

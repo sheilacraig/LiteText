@@ -2,16 +2,21 @@
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QXmlStreamReader>
+#include <algorithm>
 
 namespace litetext::data {
+constexpr qsizetype kFormatLimit = 32 * 1024 * 1024;
+constexpr int kIndentDepth = 64;
+
+static bool fits(qsizetype size, QString& error) {
+    if (size <= kFormatLimit) return true;
+    error = "格式化文本过大，请缩小选区后重试";
+    return false;
+}
+
 static QString json(const QString& input, QString& error, const std::atomic<bool>* stop, const QString& eol) {
     if (stop && stop->load(std::memory_order_relaxed)) {
         error = "已取消";
-        return {};
-    }
-    constexpr qsizetype kMaxJsonFormatChars = 32 * 1024 * 1024;
-    if (input.size() > kMaxJsonFormatChars) {
-        error = "JSON 文本过大（超过 3200 万字符），请先缩小选区再校验或格式化";
         return {};
     }
     auto bytes = input.toUtf8();
@@ -37,8 +42,11 @@ static QString json(const QString& input, QString& error, const std::atomic<bool
     int depth = 0;
     bool quoted = false, escape = false;
     auto newline = [&] {
+        const int width = 2 * std::min(depth, kIndentDepth);
+        if (!fits(out.size() + eol.size() + width, error)) return false;
         out += eol;
-        out += QString(2 * depth, ' ');
+        out += QString(width, ' ');
+        return true;
     };
     QChar last;
     qsizetype step = 0;
@@ -47,6 +55,7 @@ static QString json(const QString& input, QString& error, const std::atomic<bool
             error = "已取消";
             return {};
         }
+        if (!fits(out.size()+1, error)) return {};
         if (quoted) {
             out += c;
             if (escape)
@@ -62,8 +71,8 @@ static QString json(const QString& input, QString& error, const std::atomic<bool
         bool close = c == '}' || c == ']', open = last == '{' || last == '[';
         if (close)
             --depth;
-        if ((open && !close) || (!open && close) || last == ',')
-            newline();
+        if (((open && !close) || (!open && close) || last == ',') && !newline()) return {};
+        if (!fits(out.size() + (c == ':' ? 2 : 1), error)) return {};
         if (c == '{' || c == '[')
             ++depth;
         if (c == '"')
@@ -77,6 +86,7 @@ static QString json(const QString& input, QString& error, const std::atomic<bool
 }
 QString formatText(const QString& input, bool xml, QString& error, const std::atomic<bool>* stop, const QString& eol) {
     error.clear();
+    if (!fits(input.size(), error)) return {};
     if (!xml)
         return json(input, error, stop, eol);
     QXmlStreamReader reader(input);
@@ -103,7 +113,7 @@ QString formatText(const QString& input, bool xml, QString& error, const std::at
             kinds.last() |= 1;
         else if (reader.isEndElement() && !kinds.isEmpty() && kinds.takeLast() == 3)
             mixed = true;
-        if (reader.isCDATA())
+        if (reader.isCDATA() || (!kinds.isEmpty() && (reader.isComment() || reader.isProcessingInstruction())))
             mixed = true;
     }
     if (reader.hasError()) {
@@ -128,7 +138,8 @@ QString formatText(const QString& input, bool xml, QString& error, const std::at
             auto next = input.indexOf('<', i);
             if (next < 0)
                 next = input.size();
-            auto part = input.mid(i, next - i);
+            auto part = QStringView(input).sliced(i, next - i);
+            if (!fits(out.size()+part.size(), error)) return {};
             if (!part.trimmed().isEmpty()) {
                 if (next < input.size() && input.mid(next, 2) != "</")
                     return input;
@@ -162,9 +173,12 @@ QString formatText(const QString& input, bool xml, QString& error, const std::at
         if (closing)
             --depth;
         if (!out.isEmpty() && (!closing || (out.endsWith('>') && previousEnd))) {
+            const int width = 2 * std::min(depth, kIndentDepth);
+            if (!fits(out.size()+eol.size()+width, error)) return {};
             out += eol;
-            out += QString(depth * 2, ' ');
+            out += QString(width, ' ');
         }
+        if (!fits(out.size()+tag.size(), error)) return {};
         out += tag;
         previousEnd = closing || tag.endsWith("/>") || tag.startsWith("<!") || tag.startsWith("<?");
         if (!closing && !tag.startsWith("<?") && !tag.startsWith("<!") && !tag.endsWith("/>"))

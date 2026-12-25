@@ -22,7 +22,7 @@ struct MatchCountRequest {
     QByteArray haystack;
     int64_t scopeStartOffset = 0;
     QString query;
-    bool matchCase = false;
+    bool matchCase = true;
     int64_t currentSelStart = -1;
     int64_t currentSelEnd = -1;
     std::optional<QByteArray> replacement;

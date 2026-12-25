@@ -10,18 +10,15 @@
 #include <QMessageBox>
 #include <QTextEdit>
 #include <QScrollBar>
-#include <QProgressDialog>
+#include "TaskProgress.h"
 #include <QHBoxLayout>
 
 namespace litetext::data {
-void openSearch(MainWindow*, int, bool);
 namespace {
 void format(MainWindow* w, bool xml, bool check) {
     auto* view = w->currentView();
-    if (!view)
-        return;
-    auto* doc = view->document();
-    if (doc->isPaged() || doc->isApplyingReplacement()) {
+    auto* doc = view ? view->document() : nullptr;
+    if (!doc || doc->isPaged() || doc->isApplyingReplacement()) {
         QMessageBox::warning(w, "结构化文本", "请先选择普通文档");
         return;
     }
@@ -40,16 +37,15 @@ void format(MainWindow* w, bool xml, bool check) {
     };
     auto formatted = std::make_shared<LayoutResult>();
     auto stop = std::make_shared<std::atomic<bool>>(false);
-    QProgressDialog progress(check ? "正在校验…" : "正在格式化…", "取消", 0, 0, w);
-    QObject::connect(&progress, &QProgressDialog::canceled, &progress, [stop] { *stop = true; });
+    TaskProgress progress(check ? "正在校验…" : "正在格式化…", 0, w, *stop);
     SerialTaskQueue queue;
     queue.submit([=] { formatted->value = formatText(text, xml, formatted->error, stop.get(), eol); },
                  [&](bool ok) {
                      if (!ok)
                          formatted->error = "处理失败，请检查文件大小和内容";
-                     progress.accept();
+                     progress.complete();
                  });
-    if (progress.exec() != QDialog::Accepted) {
+    if (!progress.waitForTask()) {
         *stop = true;
         return;
     }
@@ -63,10 +59,21 @@ void format(MainWindow* w, bool xml, bool check) {
         QMessageBox::information(w, "校验通过", check ? "语法正确" : "无需变更或已保留混合内容");
         return;
     }
-    if (w->currentView() != view || view->document()->docId() != id ||
-        !doc->replaceRange(start, end, result.toUtf8(), version))
+    auto* active = w->currentView();
+    auto* currentDoc = active ? active->document() : nullptr;
+    if (active != view || !currentDoc || currentDoc->docId() != id ||
+        !currentDoc->replaceRange(start, end, result.toUtf8(), version))
         QMessageBox::warning(w, "格式化", "文档已变化或只读");
 }
+// 大差异仅展示首个差异点附近的原文，限制 QTextDocument 在界面线程中的排版工作量。
+static QString diffContext(const QString& text, qsizetype at) {
+    const auto start = std::max<qsizetype>(0, at - 512);
+    const auto part = QStringView(text).mid(start, 4096);
+    return QStringLiteral("差异较大，仅预览首处差异附近的内容（第 %1 个字符）\n\n%2%3%4")
+        .arg(at + 1).arg(start ? QStringLiteral("…") : QString(), part.toString(),
+                         start + part.size() < text.size() ? QStringLiteral("…") : QString());
+}
+
 void compare(MainWindow* w) {
     auto left = QFileDialog::getOpenFileName(w, "选择左侧文件");
     if (left.isEmpty())
@@ -108,7 +115,22 @@ void compare(MainWindow* w) {
                 return;
             }
             QString lh, rh;
-            DiffHtmlRenderer::renderSideBySide(x.text, y.text, palette, lh, rh, stop.get());
+            constexpr qsizetype maxInput = 128 * 1024;
+            constexpr qsizetype maxHtml = 512 * 1024;
+            if (x.text.size() + y.text.size() <= maxInput &&
+                x.text.count('\n') + y.text.count('\n') + x.text.count('\r') + y.text.count('\r') <= 4096) {
+                DiffHtmlRenderer::renderSideBySide(x.text, y.text, palette, lh, rh, stop.get());
+            }
+            if (lh.isEmpty() || rh.isEmpty() || lh.size() + rh.size() > maxHtml) {
+                qsizetype pos = 0;
+                const auto size = std::min(x.text.size(), y.text.size());
+                while (pos < size && x.text.at(pos) == y.text.at(pos)) {
+                    if (!(pos & 4095) && *stop) return;
+                    ++pos;
+                }
+                *out << diffContext(x.text, pos) << diffContext(y.text, pos);
+                return;
+            }
             if (*stop)
                 return;
             *out << lh << rh << "diff";
@@ -142,8 +164,9 @@ void install(MainWindow* w) {
             showTable(w, path);
     });
     menu->addAction("当前文档切换为表格…", w, [w] {
-        if (auto* v = w->currentView())
-            showTable(w, v->document()->filePath(), true);
+        auto* view = w->currentView();
+        if (auto* doc = view ? view->document() : nullptr)
+            showTable(w, doc->filePath(), true);
     });
     menu->addSeparator();
     auto* search = bar->findChild<QMenu*>("searchMenu");

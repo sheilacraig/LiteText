@@ -1,5 +1,7 @@
 #include <winver.h>
 
+1 ICON "LiteText.ico"
+
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION 0,1,0,0
  PRODUCTVERSION 0,1,0,0

@@ -29,6 +29,7 @@ AiProposalPane::AiProposalPane(AiService* service, QWidget* parent)
     auto* titleRow = new QHBoxLayout();
     m_titleLabel = new QLabel(QStringLiteral("选中文字后，从右键菜单或 AI 菜单调用校对、改写等命令。"), this);
     m_titleLabel->setWordWrap(true);
+    m_titleLabel->setTextFormat(Qt::PlainText);
     m_togglePreviewBtn = new QPushButton(AppIcons::get(IconId::PreviewEye), QStringLiteral("请求快照"), this);
     m_togglePreviewBtn->setCheckable(true);
     m_togglePreviewBtn->setEnabled(false);
@@ -37,6 +38,7 @@ AiProposalPane::AiProposalPane(AiService* service, QWidget* parent)
     diffLayout->addLayout(titleRow);
 
     m_stalenessBanner = new QLabel(this);
+    m_stalenessBanner->setTextFormat(Qt::PlainText);
     m_stalenessBanner->setWordWrap(true);
     m_stalenessBanner->hide();
     diffLayout->addWidget(m_stalenessBanner);
@@ -85,7 +87,7 @@ AiProposalPane::AiProposalPane(AiService* service, QWidget* parent)
     applyTheme();
     connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() {
         applyTheme();
-        if (m_proposal && m_proposal->complete) renderDiff();
+        if (m_proposal && (m_proposal->complete || m_proposal->failed)) renderDiff();
     });
 
     connect(m_togglePreviewBtn, &QPushButton::toggled, m_snapshotPreviewBox, &QWidget::setVisible);
@@ -101,8 +103,8 @@ AiProposalPane::AiProposalPane(AiService* service, QWidget* parent)
     });
     connect(m_insertCaretBtn, &QPushButton::clicked, this, [this]() {
         if (!m_proposal || !m_proposal->complete || m_proposal->failed || m_proposal->suggestedText.isEmpty()) return;
-        if (!m_activeDoc || m_activeDoc->docId() != m_proposal->targetDocId ||
-            m_activeDoc->contentVersion() != m_proposal->targetDocVersion || m_activeDoc->isReadOnly()) {
+        if (!m_activeDoc || m_activeDoc->isApplyingReplacement() || m_activeDoc->docId() != m_proposal->targetDocId ||
+            m_activeDoc->viewVersion() != m_proposal->targetDocVersion || m_activeDoc->isReadOnly()) {
             refreshTargetStaleness();
             return;
         }
@@ -295,6 +297,7 @@ void AiProposalPane::onCancelled(uint64_t requestId) {
     m_proposal->errorMessage = QStringLiteral("已手动停止，半段结果不会自动写入。");
     m_titleLabel->setText(QStringLiteral("「%1」已停止").arg(m_proposal->templateName));
     emit busyChanged(false, QStringLiteral("已停止"));
+    renderDiff();
     refreshTargetStaleness();
 }
 
@@ -334,8 +337,11 @@ void AiProposalPane::refreshTargetStaleness() {
     } else if (m_activeDoc->docId() != m_proposal->targetDocId) {
         warning = QStringLiteral("当前已切换至其他标签，禁止向其他文档替换选区；切换回原标签或选择放入新标签。");
         canReplace = false;
-    } else if (m_activeDoc->contentVersion() != m_proposal->targetDocVersion) {
-        warning = QStringLiteral("等待期间原文已被修改，原替换按钮已失效；建议仍保留在此处，可复制或放入新标签。");
+    } else if (m_activeDoc->viewVersion() != m_proposal->targetDocVersion) {
+        warning = QStringLiteral("正文或所在分页已变化，无法应用原建议。仍可复制或放入新标签。");
+        canReplace = false;
+    } else if (m_activeDoc->isApplyingReplacement()) {
+        warning = QStringLiteral("当前文档正在执行替换，请等待完成。");
         canReplace = false;
     } else if (m_activeDoc->isReadOnly()) {
         warning = QStringLiteral("当前文档为只读状态，无法替换选区。");
@@ -361,8 +367,8 @@ void AiProposalPane::updateActionButtons() {
                                !m_proposal->failed &&
                                m_activeDoc != nullptr &&
                                m_activeDoc->docId() == m_proposal->targetDocId &&
-                               m_activeDoc->contentVersion() == m_proposal->targetDocVersion &&
-                               !m_activeDoc->isReadOnly();
+                               m_activeDoc->viewVersion() == m_proposal->targetDocVersion &&
+                               !m_activeDoc->isReadOnly() && !m_activeDoc->isApplyingReplacement();
     // Never allow replacing user selection with empty/error suggestion
     m_replaceSelBtn->setEnabled(targetMatches && hasSuggText);
     // Guard against mis-inserting stale/truncated/wrong-tab proposals into another tab's content

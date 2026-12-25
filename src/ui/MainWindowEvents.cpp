@@ -1,0 +1,173 @@
+#include "MainWindow.h"
+#include "app/AiController.h"
+#include "app/DocumentManager.h"
+#include "data/DataTools.h"
+#include "LocalFileDrop.h"
+#include "ui/editor/EditorTools.h"
+#include "ui/widgets/FindReplaceBar.h"
+#include <QCloseEvent>
+#include <QAbstractButton>
+#include <QDockWidget>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
+#include <QMenuBar>
+#include <QPushButton>
+#include <QStatusBar>
+#include <QTimer>
+#include <QToolBar>
+#include <utility>
+
+namespace litetext {
+
+void MainWindow::setClosePending(bool pending) {
+    centralWidget()->setEnabled(!pending);
+    menuBar()->setEnabled(!pending);
+    m_mainToolBar->setEnabled(!pending);
+    m_styleToolBar->setEnabled(!pending);
+    if (pending) {
+        const auto disable = [this](QWidget* widget) {
+            m_closeWidgetStates.append({widget, widget->isEnabled()});
+            widget->setEnabled(false);
+        };
+        for (auto* dock : findChildren<QDockWidget*>()) disable(dock);
+        for (auto* button : statusBar()->findChildren<QAbstractButton*>()) {
+            if (button != m_cancelClose) disable(button);
+        }
+    } else {
+        for (const auto& [widget, enabled] : std::as_const(m_closeWidgetStates)) {
+            if (widget) widget->setEnabled(enabled);
+        }
+        m_closeWidgetStates.clear();
+    }
+    m_cancelClose->setVisible(pending);
+    m_drafts->setAutomaticFlushEnabled(!pending);
+}
+
+void MainWindow::resetClose(const QString& message) {
+    m_closeRequest = 0;
+    m_closePhase = ClosePhase::Idle;
+    m_docs->cancelCloseAll();
+    setClosePending(false);
+    if (!message.isEmpty()) statusBar()->showMessage(message, 5000);
+    emit closeFinished(false);
+}
+
+void MainWindow::closeEvent(QCloseEvent* event) {
+    if (m_closePhase == ClosePhase::Ready) {
+        event->accept();
+        emit closeFinished(true);
+        return;
+    }
+    event->ignore();
+    if (m_closePhase != ClosePhase::Idle) return;
+    if (data::hasActiveDiskWrite(this)) {
+        statusBar()->showMessage(tr("目录批量写入正在进行，请等待完成或停止后再关闭窗口。"), 5000);
+        return;
+    }
+    cancelFileOpen();
+    data::cancelBackgroundTasks(this);
+    m_findBar->cancelReplacement();
+    m_tools->cancelTextJob();
+    m_docs->beginCloseAll();
+    setClosePending(true);
+    if (m_docs->isSaving()) {
+        m_closePhase = ClosePhase::WaitingForSave;
+        statusBar()->showMessage(tr("正在保存文件，完成后关闭窗口…"));
+        return;
+    }
+    beginCloseFlush();
+}
+
+void MainWindow::beginCloseFlush() {
+    if (m_drafts->isEnabled()) {
+        m_closePhase = ClosePhase::Flushing;
+        statusBar()->showMessage(tr("正在保存草稿，完成后关闭窗口…"));
+        m_closeRequest = m_drafts->requestFlush();
+    } else {
+        confirmClose(true);
+    }
+}
+
+void MainWindow::handleCloseFlush(quint64 requestId, bool ok) {
+    if (requestId != m_closeRequest || !m_closeRequest) return;
+    m_closeRequest = 0;
+    if (!ok && m_drafts->isFlushing()) {
+        resetClose(tr("草稿保存尚未完成，窗口保持打开，请稍后重试"));
+        return;
+    }
+    if (m_closePhase == ClosePhase::Flushing) {
+        confirmClose(ok);
+    } else if (m_closePhase == ClosePhase::Draining) {
+        if (!ok) {
+            resetClose(tr("草稿或标注未能保存完成，窗口保持打开，请检查存储目录后重试"));
+            return;
+        }
+        if (data::hasActiveDiskWrite(this)) {
+            resetClose(tr("后台磁盘写入正在进行，请等待完成后再关闭窗口。"));
+            return;
+        }
+        m_closePhase = ClosePhase::Ready;
+        m_ai->cancelAllRequests();
+        QTimer::singleShot(0, this, [this]() { close(); });
+    }
+}
+
+void MainWindow::confirmClose(bool draftsFlushedOk) {
+    m_closePhase = ClosePhase::Confirming;
+    m_closeDraftsFlushedOk = draftsFlushedOk;
+    if (!m_docs->confirmCloseAllDocuments(m_drafts->isEnabled(), draftsFlushedOk)) {
+        if (m_docs->isSaving()) {
+            m_closePhase = ClosePhase::Saving;
+            statusBar()->showMessage(tr("正在保存文件，完成后继续关闭…"));
+        } else {
+            resetClose();
+        }
+        return;
+    }
+    m_closePhase = ClosePhase::Draining;
+    // 提示期间的另存为可能产生清理任务，必须完成后才能退出。
+    m_closeRequest = m_drafts->isEnabled() ? m_drafts->drain() : m_drafts->discardPausedSession();
+}
+
+void MainWindow::changeEvent(QEvent* event) {
+    QMainWindow::changeEvent(event);
+    if (event->type() == QEvent::ActivationChange) {
+        if (isActiveWindow()) {
+            updateExternalBanner();
+        } else {
+            m_drafts->flushIfPending();
+        }
+    }
+}
+
+void MainWindow::dragEnterEvent(QDragEnterEvent* event) {
+    if (m_closePhase == ClosePhase::Idle && hasLocalFileUrls(event->mimeData())) {
+        event->acceptProposedAction();
+    } else {
+        event->ignore();
+    }
+}
+
+void MainWindow::dragMoveEvent(QDragMoveEvent* event) {
+    if (m_closePhase == ClosePhase::Idle && hasLocalFileUrls(event->mimeData())) {
+        event->acceptProposedAction();
+    } else {
+        event->ignore();
+    }
+}
+
+void MainWindow::dropEvent(QDropEvent* event) {
+    if (m_closePhase != ClosePhase::Idle || !hasLocalFileUrls(event->mimeData())) {
+        event->ignore();
+        return;
+    }
+    for (const QUrl& url : event->mimeData()->urls()) {
+        if (isLocalFileUrl(url)) {
+            requestOpenFile(url.toLocalFile());
+        }
+    }
+    event->acceptProposedAction();
+}
+
+} // namespace litetext

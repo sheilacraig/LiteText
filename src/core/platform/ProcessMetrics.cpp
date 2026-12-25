@@ -1,4 +1,5 @@
 #include "ProcessMetrics.h"
+#include <QDebug>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -20,37 +21,35 @@ uint64_t fileTimeToUint64(const FILETIME& ft) {
     return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
 }
 
+template <typename Table>
+uint32_t countTcpRows(DWORD pid, ULONG family) {
+    std::vector<BYTE> buffer;
+    DWORD size = 0;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        const auto status = GetExtendedTcpTable(buffer.empty() ? nullptr : buffer.data(), &size,
+                                                FALSE, family, TCP_TABLE_OWNER_PID_ALL, 0);
+        if (status == ERROR_INSUFFICIENT_BUFFER && size > 0) {
+            // 查询期间连接数可能增加，扩容后重新读取。
+            buffer.resize(size);
+            continue;
+        }
+        if (status != NO_ERROR || buffer.empty()) {
+            qWarning() << "读取 TCP 连接表失败" << family << status;
+            return 0;
+        }
+        const auto* table = reinterpret_cast<const Table*>(buffer.data());
+        uint32_t count = 0;
+        for (DWORD i = 0; i < table->dwNumEntries; ++i)
+            if (table->table[i].dwOwningPid == pid) ++count;
+        return count;
+    }
+    qWarning() << "TCP 连接表连续变化，无法统计" << family;
+    return 0;
+}
+
 uint32_t countActiveTcpConnectionsForPid(DWORD pid) {
-    uint32_t count = 0;
-    // IPv4 TCP table
-    DWORD size4 = 0;
-    if (GetExtendedTcpTable(nullptr, &size4, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) == ERROR_INSUFFICIENT_BUFFER &&
-        size4 > 0) {
-        std::vector<BYTE> buf(size4);
-        if (GetExtendedTcpTable(buf.data(), &size4, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) == NO_ERROR) {
-            const auto* table = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buf.data());
-            for (DWORD i = 0; i < table->dwNumEntries; ++i) {
-                if (table->table[i].dwOwningPid == pid) {
-                    ++count;
-                }
-            }
-        }
-    }
-    // IPv6 TCP table
-    DWORD size6 = 0;
-    if (GetExtendedTcpTable(nullptr, &size6, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0) == ERROR_INSUFFICIENT_BUFFER &&
-        size6 > 0) {
-        std::vector<BYTE> buf(size6);
-        if (GetExtendedTcpTable(buf.data(), &size6, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0) == NO_ERROR) {
-            const auto* table = reinterpret_cast<const MIB_TCP6TABLE_OWNER_PID*>(buf.data());
-            for (DWORD i = 0; i < table->dwNumEntries; ++i) {
-                if (table->table[i].dwOwningPid == pid) {
-                    ++count;
-                }
-            }
-        }
-    }
-    return count;
+    return countTcpRows<MIB_TCPTABLE_OWNER_PID>(pid, AF_INET) +
+           countTcpRows<MIB_TCP6TABLE_OWNER_PID>(pid, AF_INET6);
 }
 } // namespace
 #endif

@@ -3,6 +3,7 @@
 #include "ui/MainWindow.h"
 #include "app/DocumentManager.h"
 #include "core/io/TextCodec.h"
+#include "core/io/Utf8Validator.h"
 #include <QApplication>
 #include <QFileDialog>
 #include <QDir>
@@ -12,6 +13,8 @@
 #include <QProgressDialog>
 #include <QElapsedTimer>
 #include <QTimer>
+#include <QStringDecoder>
+#include "ui/data/TaskProgress.h"
 
 namespace litetext {
 using A = TextAction;
@@ -41,9 +44,16 @@ void EditorTools::installText(QMenu* file, QMenu* menu) {
             if (!current() || m_window->documentManager()->isSaving()) return;
             auto doc = current()->scintillaDocument();
             if (doc->isUntitled() || doc->isApplyingReplacement()) { message(tr("请先保存文档。")); return; }
+            const auto version = doc->viewVersion();
+            const auto path = doc->filePath();
             if (doc->isModified() && QMessageBox::question(m_window,tr("重新打开"),
                 tr("重新打开会丢弃当前未保存的修改。是否继续？"), QMessageBox::Yes | QMessageBox::No,
                 QMessageBox::No) != QMessageBox::Yes) return;
+            if (!current() || current()->scintillaDocument() != doc || doc->viewVersion() != version ||
+                doc->filePath() != path || doc->isApplyingReplacement() || m_window->documentManager()->isSaving()) {
+                message(tr("文档已变化，重新打开已取消。"));
+                return;
+            }
             FileLimits limits;
             limits.requestedEncoding = name;
             const auto result = doc->loadFromFile(doc->filePath(),limits);
@@ -57,8 +67,47 @@ void EditorTools::installText(QMenu* file, QMenu* menu) {
             format.name = name;
             format.hasBom = name.startsWith("UTF-16") || title.endsWith(" BOM");
             if (name == "GB18030") {
-                bool valid = false;
-                TextCodec::encode(QString::fromUtf8(d->allBytes()), name, &valid);
+                const auto version = d->viewVersion();
+                const auto length = d->byteLength();
+                std::atomic<bool> stop{false};
+                data::TaskProgress progress(tr("正在校验 GB18030 编码…"), 0, m_window, stop);
+                QTimer timer;
+                QStringDecoder decoder(QStringDecoder::Utf8, QStringConverter::Flag::ConvertInitialBom);
+                Utf8StreamValidator validator;
+                int64_t pos = 0;
+                bool valid = true;
+                auto unchanged = [&] {
+                    return current() && current()->scintillaDocument() == d && d->viewVersion() == version &&
+                           !d->isApplyingReplacement() && !d->isReadOnly();
+                };
+                connect(&timer, &QTimer::timeout, &progress, [&] {
+                    if (stop || !unchanged()) {
+                        stop = true;
+                        return progress.complete();
+                    }
+                    try {
+                        const auto n = std::min<int64_t>(256 * 1024, length - pos);
+                        const auto part = d->readRange(pos, n);
+                        valid = part.size() == n &&
+                            validator.feed(reinterpret_cast<const uint8_t*>(part.constData()), int(n), pos);
+                        pos += n;
+                        if (valid && pos == length) valid = validator.finish(pos);
+                        if (valid) {
+                            const QString text = decoder.decode(part);
+                            valid = !decoder.hasError();
+                            if (valid && !text.isEmpty()) TextCodec::encode(text, name, &valid);
+                        }
+                    } catch (const std::bad_alloc&) {
+                        stop = true;
+                        timer.stop();
+                        progress.complete();
+                        message(tr("校验编码时内存不足，未更改。"));
+                        return;
+                    }
+                    if (!valid || pos == length) progress.complete();
+                });
+                timer.start(0);
+                if (!progress.waitForTask() || !unchanged()) return;
                 if (!valid) { message(tr("GB18030 无法无损表示这些字符，未更改。")); return; }
             }
             if (d->changeFormat(format)) message(tr("保存或另存为时将使用 %1").arg(title));
@@ -211,7 +260,7 @@ void EditorTools::run(A action, const QString& argument) {
     const bool selected = !sel.isEmpty() && !eol;
     const auto start = selected ? sel.startByte : 0;
     const auto end = selected ? sel.endByte : d->byteLength();
-    auto version = d->contentVersion();
+    auto version = d->viewVersion();
     auto input = std::make_shared<QByteArray>();
     input->reserve(end-start);
     auto stop = m_stop = std::make_shared<std::atomic<bool>>(false);
@@ -223,7 +272,7 @@ void EditorTools::run(A action, const QString& argument) {
     auto* timer = new QTimer(progress);
     const auto finish = [this,progress] { progress->hide(); progress->deleteLater(); m_stop.reset(); };
     connect(timer,&QTimer::timeout,this,[=,this] {
-        if (*stop || !current() || current()->document() != d.get() || d->contentVersion()!=version) {
+        if (*stop || !current() || current()->document() != d.get() || d->viewVersion()!=version) {
             timer->stop(); finish(); message(tr("操作已取消或目标文档已变化。")); return;
         }
         QElapsedTimer slice;
@@ -245,13 +294,13 @@ void EditorTools::run(A action, const QString& argument) {
                 const auto summary=tr("%1处理完成，%2 字节 → %3 字节").arg(selected ? tr("选区") : d->isPaged() ? tr("当前片段") : tr("全文"))
                     .arg(input->size()).arg(result->bytes.size());
                 if (!*stop && ok && result->error.isEmpty() && result->report.isEmpty() && current() &&
-                    current()->document()==d.get() && version==d->contentVersion() &&
+                    current()->document()==d.get() && version==d->viewVersion() &&
                     std::max(input->size(),result->bytes.size())>256*1024 && *differs) {
                     applyChunks(progress,input,result,start,selected,action,summary);
                     return;
                 }
                 finish();
-                if (*stop || !current() || current()->document()!=d.get() || version!=d->contentVersion()) {
+                if (*stop || !current() || current()->document()!=d.get() || version!=d->viewVersion()) {
                     message(tr("操作已取消或目标文档已变化，未写入。")); return;
                 }
                 if (!ok || !result->error.isEmpty()) { message(ok ? result->error : tr("处理失败。")); return; }
@@ -265,7 +314,7 @@ void EditorTools::run(A action, const QString& argument) {
                 }
                 if (d->isReadOnly() || d->isApplyingReplacement()) return;
                 d->beginUndoAction();
-                if (*differs && !d->replaceRange(start,end,result->bytes,version)) {
+                if (*differs && !d->replaceRange(start,end,result->bytes,d->contentVersion())) {
                     d->endUndoAction(); message(tr("写入失败。")); return;
                 }
                 if (eol) {

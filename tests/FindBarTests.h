@@ -37,6 +37,8 @@ private slots:
         const auto text = QStringLiteral("Alpha alpha ALPHA\n中文查找：中文匹配，中文高亮。\n").toUtf8();
         view->setInitialContent(text, true);
         auto* bar = window.findReplaceBar();
+        QVERIFY(bar->matchCase());
+        bar->setMatchCase(false);
         bar->openFind(QStringLiteral("alpha"));
         QTRY_VERIFY_WITH_TIMEOUT(highlighted(view, 0) && highlighted(view, 6) && highlighted(view, 12), 2000);
         QCOMPARE(view->document()->selection().selectedBytes(), 0);
@@ -70,6 +72,8 @@ private slots:
         auto* view = window.currentScintillaView();
         view->setInitialContent("foo foo FOO", true);
         auto* bar = window.findReplaceBar();
+        QVERIFY(bar->matchCase());
+        bar->setMatchCase(false);
         bar->openReplace(QStringLiteral("foo"));
         auto* button = countButton(bar);
         QVERIFY(button);
@@ -125,6 +129,7 @@ private slots:
         const auto last = text.indexOf(" k", first) + 2;
         view->setByteSelection(first, last);
         auto* bar = window.findReplaceBar();
+        bar->setMatchCase(false);
         bar->openFind(QStringLiteral("k"));
         bar->setSelectionOnly(true);
         QTRY_VERIFY_WITH_TIMEOUT(highlighted(view, first), 2000);

@@ -1,4 +1,6 @@
 #pragma once
+#include "ui/icons/AppIcons.h"
+#include <QPixmapCache>
 
 #include "core/storage/AppPaths.h"
 #include "core/storage/AppSettings.h"
@@ -38,6 +40,16 @@ private:
     }
 
 private slots:
+    void test_icons_rebuild_after_platform_cache_cleanup() {
+        QCOMPARE(ThemeManager::instance().parent(), static_cast<QObject*>(qApp));
+        const auto logo = AppIcons::appIcon().pixmap(48).toImage();
+        const auto eye = AppIcons::get(IconId::PreviewEye).pixmap(16).toImage();
+        QVERIFY(!logo.isNull() && !eye.isNull());
+        QPixmapCache::clear();
+        QCOMPARE(AppIcons::appIcon().pixmap(48).toImage(), logo);
+        QCOMPARE(AppIcons::get(IconId::PreviewEye).pixmap(16).toImage(), eye);
+    }
+
     void init() {
         m_originalMode = ThemeManager::instance().selectedThemeId();
         m_originalPortableDir = AppPaths::portableBaseDir();

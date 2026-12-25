@@ -6,7 +6,7 @@
 namespace litetext {
 
 AiController::AiController(IEditorHost* host,
-                           IUserInteraction* ui,
+                           IAiUserInteraction* ui,
                            bool loadPersisted,
                            QObject* parent)
     : QObject(parent), m_host(host), m_ui(ui) {
@@ -23,8 +23,8 @@ AiController::~AiController() {
     cancelAllRequests();
 }
 
-IUserInteraction* AiController::interaction(bool interactive) const {
-    return (interactive && m_ui) ? m_ui : const_cast<NullUserInteraction*>(&m_nullUi);
+IAiUserInteraction* AiController::interaction(bool interactive) const {
+    return (interactive && m_ui) ? m_ui : &m_nullUi;
 }
 
 AiService* AiController::ensureAiService() {
@@ -56,14 +56,14 @@ void AiController::setSettings(const AiSettings& settings, bool persist) {
     const bool endpointChanged = (!oldEp.isEmpty() && newEp != oldEp);
 
     AiSettings next = settings;
-    // Preserve per-endpoint keys previously stored for other endpoints
-    for (auto it = m_settings.endpointApiKeys.constBegin(); it != m_settings.endpointApiKeys.constEnd(); ++it) {
-        if (!next.endpointApiKeys.contains(it.key()) && !it.value().isEmpty()) {
-            next.endpointApiKeys.insert(it.key(), it.value());
+    // 清空服务地址时保留对话框提交的完整密钥表，不能把用户删除的条目合并回来。
+    if (newEp.isEmpty()) {
+        next.apiKey.clear();
+        next.apiKeyBoundEndpoint.clear();
+    } else if (next.apiKeyBoundEndpoint.isEmpty()) {
+        for (auto it = m_settings.endpointApiKeys.cbegin(); it != m_settings.endpointApiKeys.cend(); ++it) {
+            if (!next.endpointApiKeys.contains(it.key())) next.endpointApiKeys.insert(it.key(), it.value());
         }
-    }
-    if (!oldEp.isEmpty() && !m_settings.apiKey.trimmed().isEmpty() && !next.endpointApiKeys.contains(oldEp)) {
-        next.endpointApiKeys.insert(oldEp, m_settings.apiKey.trimmed());
     }
 
     if (endpointChanged) {
@@ -93,6 +93,7 @@ void AiController::setSettings(const AiSettings& settings, bool persist) {
         next.autoInline=false;
     cancelInlineCompletion();
     m_settings = std::move(next);
+    ++m_settingsRevision;
     if (!m_settings.enabled || endpointChanged) {
         cancelAllRequests();
     }
@@ -113,6 +114,7 @@ void AiController::setEnabled(bool enabled, bool persist) {
 
 void AiController::setTemplates(const QVector<AiTemplate>& templates, bool persist) {
     m_templates = templates;
+    ++m_templatesRevision;
     if (persist) {
         AiTemplateStore::save(m_templates);
     }
@@ -123,7 +125,7 @@ const AiTemplate* AiController::findTemplateById(const QString& tplId) const {
     for (const auto& t : m_templates) {
         if (t.id == tplId) return &t;
     }
-    return m_templates.isEmpty() ? nullptr : &m_templates.first();
+    return nullptr;
 }
 
 bool AiController::invokeTemplateById(const QString& tplId, bool interactive) {
@@ -159,6 +161,10 @@ bool AiController::invokeSelectionTemplate(const AiTemplate& tpl,
     }
 
     AiRequestSnapshot snap;
+    if (sel.selectedBytes() > AiRequestSnapshot::maxSelectionBytes) {
+        interaction(interactive)->showInfo(tr("选区过大"), tr("请将选区缩小到 4 MiB 以内。"));
+        return false;
+    }
     if (prebuiltSnapshot != nullptr) {
         if (!AiRequestBuilder::isSnapshotValidForSend(*prebuiltSnapshot, m_settings, doc)) {
             interaction(interactive)->showWarning(
@@ -170,10 +176,22 @@ bool AiController::invokeSelectionTemplate(const AiTemplate& tpl,
     } else {
         const ExtraFieldFlags requestedExtras = AiTemplateStore::detectExtraFields(tpl);
         if (interactive && (requestedExtras != ExtraField::None || m_settings.alwaysPreviewBeforeSend)) {
-            const auto confirmed = interaction(true)->askSelectionRequestPreview(m_settings, tpl, *doc);
-            if (!confirmed) return false;
+            const auto settings = m_settings;
+            const auto selectedTemplate = tpl;
+            const auto settingsRevision = m_settingsRevision;
+            const auto templatesRevision = m_templatesRevision;
+            const auto id = doc->docId();
+            const auto version = doc->viewVersion();
+            QPointer<AiController> self(this);
+            const auto confirmed = interaction(true)->askSelectionRequestPreview(settings, selectedTemplate, *doc);
+            if (!self || !confirmed) return false;
             snap = *confirmed;
-            if (!AiRequestBuilder::isSnapshotValidForSend(snap, m_settings, doc)) {
+            view = m_host ? m_host->currentView() : nullptr;
+            doc = view ? view->document() : nullptr;
+            if (!doc || doc->docId() != id || doc->viewVersion() != version ||
+                settingsRevision != m_settingsRevision || templatesRevision != m_templatesRevision ||
+                snap.kind != AiRequestKind::SelectionTemplate || snap.templateId != selectedTemplate.id ||
+                !AiRequestBuilder::isSnapshotValidForSend(snap, m_settings, doc)) {
                 interaction(true)->showWarning(
                     QStringLiteral("请求快照已过期"),
                     QStringLiteral("确认期间文档、选区或服务配置发生变化，请重新发起请求。"));
@@ -202,6 +220,21 @@ bool AiController::triggerManualInlineCompletion(bool interactive, bool retry) {
         return false;
     }
 
+    const auto id = doc->docId();
+    const auto version = doc->viewVersion();
+    const auto originalSelection = doc->selection();
+    auto revision = m_settingsRevision;
+    QPointer<AiController> self(this);
+    auto refreshTarget = [&]() {
+        if (!self || revision != m_settingsRevision || !m_settings.enabled) return false;
+        view = m_host ? m_host->currentView() : nullptr;
+        doc = view ? view->document() : nullptr;
+        if (!doc || doc->docId() != id || doc->viewVersion() != version || doc->isReadOnly() ||
+            doc->isApplyingReplacement() || view->isImeComposing()) return false;
+        const auto sel = doc->selection();
+        return sel.caretByte == originalSelection.caretByte && sel.startByte == originalSelection.startByte &&
+               sel.endByte == originalSelection.endByte;
+    };
     if (!m_settings.isInlineContextAuthorizationValid()) {
         if (!interactive) return false;
         const bool approved = interaction(true)->askConfirm(
@@ -216,21 +249,22 @@ bool AiController::triggerManualInlineCompletion(bool interactive, bool retry) {
                 .arg(m_settings.inlineContextBeforeChars)
                 .arg(m_settings.inlineContextAfterChars),
             false);
-        if (!approved) return false;
+        if (!approved || !refreshTarget()) return false;
 
         m_settings.grantInlineContextAuthorization();
+        revision = ++m_settingsRevision;
         AiSettingsStore::save(m_settings);
     }
 
     cancelInlineCompletion();
-
+    if (!refreshTarget()) return false;
     const SelectionRange sel = doc->selection();
     auto snap = AiRequestBuilder::buildInlineCompletionSnapshot(m_settings, *doc);
     snap.confidenceThreshold=m_settings.inlineConfidence;
     if (retry) snap.temperature=1.1;
 
     m_inlineDocId = doc->docId();
-    m_inlineDocVersion = doc->contentVersion();
+    m_inlineDocVersion = doc->viewVersion();
     m_inlineCaretByte = sel.caretByte;
 
     m_inlineSession = ensureAiService()->createSession(snap, m_settings, true, this);
@@ -303,10 +337,11 @@ void AiController::onInlineFinished(uint64_t reqId, const QString& fullText) {
 
     auto* active = m_host ? m_host->currentView() : nullptr;
     auto* doc = active ? active->document() : nullptr;
-    if (!active || !doc || doc->docId() != m_inlineDocId || doc->contentVersion() != m_inlineDocVersion) {
+    if (!active || !doc || doc->docId() != m_inlineDocId || doc->viewVersion() != m_inlineDocVersion) {
         return;
     }
-    if (doc->selection().caretByte != m_inlineCaretByte || active->isImeComposing()) {
+    const auto selection = doc->selection();
+    if (doc->isReadOnly() || !selection.isEmpty() || selection.caretByte != m_inlineCaretByte || active->isImeComposing()) {
         return;
     }
 
@@ -314,9 +349,8 @@ void AiController::onInlineFinished(uint64_t reqId, const QString& fullText) {
         emit transientMessage(QStringLiteral("候选置信度不足，或服务未返回词元概率"),3000);
         return;
     }
-    const QString cleaned = fullText.trimmed();
-    if (!cleaned.isEmpty()) {
-        active->setGhostSuggestion(cleaned, m_inlineDocVersion, m_inlineCaretByte);
+    if (!fullText.trimmed().isEmpty()) {
+        active->setGhostSuggestion(fullText, m_inlineDocVersion, m_inlineCaretByte);
     }
 }
 
@@ -338,10 +372,10 @@ bool AiController::applyReplaceSelection(uint64_t docId, uint64_t expectedVersio
                                          int64_t startByte, int64_t endByte, const QString& newText) {
     auto* active = m_host ? m_host->currentView() : nullptr;
     auto* doc = active ? active->document() : nullptr;
-    if (!doc || doc->docId() != docId || doc->contentVersion() != expectedVersion) {
+    if (!doc || doc->docId() != docId || doc->viewVersion() != expectedVersion || doc->isApplyingReplacement()) {
         return false;
     }
-    return doc->replaceRange(startByte, endByte, newText.toUtf8(), expectedVersion);
+    return doc->replaceRange(startByte, endByte, newText.toUtf8(), doc->contentVersion());
 }
 
 } // namespace litetext

@@ -9,13 +9,23 @@
 #include "PhaseFourTests.h"
 #include "FindBarTests.h"
 #include "ThemeTests.h"
+#include "core/storage/AppPaths.h"
 
+#include "core/async/SerialTaskQueue.h"
+#include <QScopeGuard>
 #include <QApplication>
 #include <QStringList>
+#include <QTemporaryDir>
 #include <QtTest/QtTest>
 
 int main(int argc, char* argv[]) {
+    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) qputenv("QT_QPA_PLATFORM", "offscreen");
     QApplication app(argc, argv);
+    // 草稿、标注、索引和配置均写入本次测试专用目录。
+    QTemporaryDir profile;
+    if (!profile.isValid()) return 1;
+    litetext::AppPaths::setPortableBaseDir(profile.path());
+    const auto shutdown = qScopeGuard(&litetext::SerialTaskQueue::waitForRetiredWorkers);
 
     QString onlySuite;
     QStringList qtArgs;

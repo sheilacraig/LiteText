@@ -9,6 +9,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QUuid>
@@ -70,6 +71,13 @@ TemplateManagerDialog::TemplateManagerDialog(const QVector<AiTemplate>& template
     buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
     connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
         syncCurrentFields();
+        for (int i = 0; i < m_templates.size(); ++i) {
+            if (!m_templates[i].name.trimmed().isEmpty()) continue;
+            m_list->setCurrentRow(i);
+            m_nameEdit->setFocus();
+            QMessageBox::warning(this, tr("模板名称为空"), tr("请为模板填写名称后再保存。"));
+            return;
+        }
         accept();
     });
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);

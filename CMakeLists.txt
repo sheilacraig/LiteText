@@ -14,19 +14,37 @@ if(NOT CMAKE_PREFIX_PATH AND EXISTS "${CMAKE_SOURCE_DIR}/third_party/qt/6.8.3/ms
     list(APPEND CMAKE_PREFIX_PATH "${CMAKE_SOURCE_DIR}/third_party/qt/6.8.3/msvc2022_64")
 endif()
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network Core5Compat Test)
+option(BUILD_TESTING "构建自动化测试" ON)
+option(LITETEXT_BUILD_BENCHMARKS "构建性能基准" ON)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network Core5Compat)
+if(BUILD_TESTING OR LITETEXT_BUILD_BENCHMARKS)
+    find_package(Qt6 REQUIRED COMPONENTS Test)
+endif()
 
 if(MSVC)
     add_compile_options(/utf-8 /permissive- /EHsc)
+endif()
+if(WIN32)
     add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
 
 include(cmake/scintilla.cmake)
 include(cmake/lexilla.cmake)
 
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra>")
+endif()
+
 # ============================================================================
 # Layer 1: litetext_core (Pure core: Qt6::Core + Win32 only — ZERO Gui/Network)
 # ============================================================================
+add_library(litetext_unicode STATIC
+    src/core/text/UnicodeFold.h
+    src/adapters/ScintillaCaseFold.cpp
+)
+target_include_directories(litetext_unicode PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(litetext_unicode PRIVATE Qt6::Core scintilla_unicode)
+
 add_library(litetext_core STATIC
     src/core/data/Table.h
     src/core/data/Table.cpp
@@ -42,14 +60,25 @@ add_library(litetext_core STATIC
     src/core/document/FileMetadata.h
     src/core/document/IDocument.h
     src/core/document/ISearchableDocument.h
+    src/core/document/IPagedDocument.h
+    src/core/document/IDraftTrackable.h
+    src/core/document/IFileEditor.h
+    src/core/document/IInlineCompletionView.h
     src/core/document/IEditorView.h
     src/core/io/AtomicFileWriter.h
     src/core/io/AtomicFileWriter.cpp
     src/core/io/Utf8Validator.h
     src/core/io/Utf8Validator.cpp
     src/core/io/PagedFile.cpp
+    src/core/io/PagedFileIndex.cpp
+    src/core/io/PagedFileSearch.cpp
     src/core/io/LargeFileOps.h
     src/core/io/LargeFileOps.cpp
+    src/core/io/LargeFileStream.h
+    src/core/io/LargeFileSplitMerge.cpp
+    src/core/io/LargeFileReplace.cpp
+    src/core/io/LargeFileDedupe.cpp
+    src/core/io/LargeFileSort.cpp
     src/core/io/TextCodec.cpp
     src/core/text/TextActions.cpp
     src/core/io/FileIO.h
@@ -64,6 +93,8 @@ add_library(litetext_core STATIC
     src/core/storage/AppSettings.cpp
     src/core/storage/DraftStore.h
     src/core/storage/DraftStore.cpp
+    src/core/storage/DraftFileLock.h
+    src/core/storage/DraftSession.cpp
     src/core/text/GraphemeUtils.h
     src/core/text/GraphemeUtils.cpp
     src/core/text/TextLanguage.h
@@ -89,10 +120,10 @@ target_include_directories(litetext_core PUBLIC
     "${CMAKE_SOURCE_DIR}/src"
 )
 
-target_link_libraries(litetext_core PUBLIC Qt6::Core PRIVATE scintilla_unicode Qt6::Core5Compat)
+target_link_libraries(litetext_core PUBLIC Qt6::Core PRIVATE litetext_unicode Qt6::Core5Compat)
 
 if(WIN32)
-    target_link_libraries(litetext_core PUBLIC psapi crypt32 iphlpapi ws2_32)
+    target_link_libraries(litetext_core PRIVATE psapi crypt32 iphlpapi ws2_32)
 endif()
 
 if(MSVC)
@@ -133,9 +164,11 @@ endif()
 # ============================================================================
 add_library(litetext_app STATIC
     src/app/IUserInteraction.h
+    src/app/IAiUserInteraction.h
     src/app/IEditorHost.h
     src/app/DocumentManager.h
     src/app/DocumentManager.cpp
+    src/app/DocumentClose.cpp
     src/app/SaveController.h
     src/app/SaveController.cpp
     src/app/DraftSessionController.h
@@ -158,10 +191,19 @@ endif()
 # ============================================================================
 add_library(litetext_ui STATIC
     src/ui/data/DataTools.h
+    src/ui/data/TableGrid.h
     src/ui/data/TableWindow.cpp
     src/ui/data/DataTools.cpp
     src/ui/data/LargeFileTools.cpp
+    src/ui/data/TaskProgress.h
+    src/ui/data/LargeFileDialogs.h
+    src/ui/data/LargeFileProgress.cpp
+    src/ui/data/LargeFileDialogs.cpp
     src/ui/data/SearchPanel.cpp
+    src/ui/data/SearchPanel.h
+    src/ui/data/SearchPreview.cpp
+    src/ui/data/SearchApply.cpp
+    src/ui/data/SearchExtract.cpp
     src/ui/data/Assistant.cpp
     src/ui/theme/ThemePalette.h
     src/ui/theme/ThemeManager.h
@@ -171,6 +213,9 @@ add_library(litetext_ui STATIC
     src/ui/icons/IconId.h
     src/ui/icons/AppIcons.h
     src/ui/icons/AppIcons.cpp
+    src/ui/icons/IconPainters.h
+    src/ui/icons/EditorIcons.cpp
+    src/ui/icons/AiActionIcons.cpp
     src/ui/editor/GhostOverlayRenderer.h
     src/ui/editor/GhostOverlayRenderer.cpp
     src/ui/editor/PagedEditing.cpp
@@ -181,6 +226,9 @@ add_library(litetext_ui STATIC
     src/ui/editor/TextTools.cpp
     src/ui/editor/ScintillaDocument.h
     src/ui/editor/ScintillaDocument.cpp
+    src/ui/editor/DocumentSelection.cpp
+    src/ui/editor/DocumentPersistence.cpp
+    src/ui/editor/DocumentSearch.cpp
     src/ui/editor/TextAnnotations.cpp
     src/ui/editor/SyntaxHighlighter.h
     src/ui/editor/SyntaxHighlighter.cpp
@@ -188,8 +236,13 @@ add_library(litetext_ui STATIC
     src/ui/editor/FileOpenQueue.cpp
     src/ui/editor/ScintillaEditorView.h
     src/ui/editor/ScintillaEditorView.cpp
+    src/ui/editor/SearchHighlights.cpp
+    src/ui/editor/PagedScroll.cpp
+    src/ui/editor/EditorInput.cpp
     src/ui/widgets/FindReplaceBar.h
     src/ui/widgets/FindReplaceBar.cpp
+    src/ui/widgets/FindMatchCount.cpp
+    src/ui/widgets/ReplaceActions.cpp
     src/ui/widgets/ExternalChangeBanner.h
     src/ui/widgets/ExternalChangeBanner.cpp
     src/ui/widgets/StatusBarController.h
@@ -222,6 +275,11 @@ add_library(litetext_ui STATIC
     src/ui/commands/CommandRegistry.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
+    src/ui/MainWindowCommands.cpp
+    src/ui/MainWindowAi.cpp
+    src/ui/MainWindowTabs.cpp
+    src/ui/LocalFileDrop.h
+    src/ui/MainWindowEvents.cpp
 )
 
 target_link_libraries(litetext_ui PUBLIC
@@ -247,6 +305,9 @@ add_executable(LiteText WIN32
     $<$<BOOL:${WIN32}>:src/LiteText.rc>
 )
 
+if(WIN32)
+    set_property(SOURCE src/LiteText.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/LiteText.ico")
+endif()
 target_link_libraries(LiteText PRIVATE litetext_ui)
 
 if(MSVC)
@@ -256,6 +317,7 @@ endif()
 # ============================================================================
 # Modular Automated Test Suite (Core / AI / Functional Integration & Regressions)
 # ============================================================================
+if(BUILD_TESTING)
 enable_testing()
 add_executable(LiteText_tests
     tests/MockAiServer.h
@@ -263,12 +325,36 @@ add_executable(LiteText_tests
     tests/CoreUnitTests.h
     tests/AiUnitTests.h
     tests/IntegrationTests.h
+    tests/DraftTimingTests.cpp
+    tests/DraftRecoveryTests.cpp
+    tests/WindowTests.cpp
+    tests/SearchTests.cpp
+    tests/AiEditingTests.cpp
+    tests/AiServiceTests.cpp
     tests/PriorityRegressionTests.h
     tests/LanguageTests.h
     tests/LongLineTests.h
+    tests/LongLineLayoutTests.cpp
     tests/PhaseTwoTests.h
+    tests/TextStylesTests.cpp
+    tests/PagedEditingTests.cpp
+    tests/EditingToolsTests.cpp
+    tests/CompletionTests.cpp
     tests/PhaseThreeTests.h
+    tests/DataTests.cpp
+    tests/DataUiTests.cpp
+    tests/DataReviewTests.cpp
+    src/bootstrap/CliOptions.cpp
     tests/PhaseFourTests.h
+    tests/PagedIndexTests.cpp
+    tests/LargeFileOpsTests.cpp
+    tests/LargeFileUiTests.cpp
+    tests/PagedSafetyTests.cpp
+    tests/IntegrityTests.cpp
+    tests/MediumRegressionTests.cpp
+    tests/LowRegressionTests.cpp
+    tests/AiDialogTests.cpp
+    tests/ExternalOrderingTests.cpp
     tests/FindBarTests.h
     tests/ThemeTests.h
     tests/TestMain.cpp
@@ -281,12 +367,14 @@ target_link_libraries(LiteText_tests PRIVATE
 add_test(NAME AllTests COMMAND LiteText_tests -o -,txt)
 set_tests_properties(AllTests PROPERTIES
     TIMEOUT 120
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORM_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::Core>/../plugins/platforms"
+    ENVIRONMENT "QT_QPA_PLATFORM_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::Core>/../plugins/platforms"
 )
+endif()
 
 # ============================================================================
 # Standalone Performance Benchmark Suite (P01-P07)
 # ============================================================================
+if(LITETEXT_BUILD_BENCHMARKS)
 add_executable(LiteText_data_bench bench/DataBench.cpp)
 target_link_libraries(LiteText_data_bench PRIVATE litetext_ui)
 
@@ -297,6 +385,12 @@ add_executable(LiteText_bench
     tests/MockAiServer.h
     tests/MockAiServer.cpp
     bench/BenchMain.cpp
+    bench/Benchmarks.h
+    bench/BenchSupport.h
+    bench/BenchSupport.cpp
+    bench/ProcessBench.cpp
+    bench/InteractionBench.cpp
+    bench/DocumentBench.cpp
     bench/ScrollBench.h
     bench/ScrollBench.cpp
 )
@@ -306,3 +400,4 @@ target_link_libraries(LiteText_bench PRIVATE
     litetext_ui
     Qt6::Test
 )
+endif()

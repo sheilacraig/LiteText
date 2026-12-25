@@ -25,9 +25,7 @@ private slots:
     void rebuildPreview();
 
 private:
-    const AiSettings& m_settings;
-    const AiTemplate& m_template;
-    const IDocument& m_doc;
+    const AiTemplate m_template;
 
     ExtraFieldFlags m_requestedExtras = ExtraField::None;
     ExtraFieldFlags m_authorizedExtras = ExtraField::None;

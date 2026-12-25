@@ -133,6 +133,7 @@ void AiChatPane::setSettings(const AiSettings& settings) {
     } else if (!settings.enabled) {
         stopRequest();
     }
+    if (newEp != m_activeEndpointKey) ++m_endpointRevision;
     m_activeEndpointKey = newEp;
     m_settings = settings;
     updateActionButtons();
@@ -163,7 +164,7 @@ bool AiChatPane::isRetryEnabled() const {
 }
 
 bool AiChatPane::canRetryLastSnapshot() const {
-    if (!m_lastSnapshot || !m_service || !m_settings.enabled || isBusy()) return false;
+    if (!m_lastSnapshot || m_lastError.isEmpty() || !m_service || !m_settings.enabled || isBusy()) return false;
     if (!m_lastSnapshot->originalSelectionText.isEmpty() && !m_attachSelectionCheck->isChecked()) return false;
     return AiRequestBuilder::isSnapshotValidForSend(*m_lastSnapshot, chatSettings(), m_activeDoc);
 }
@@ -214,9 +215,14 @@ void AiChatPane::onSendClicked() {
 
     auto snap = AiRequestBuilder::buildChatSnapshot(
         chatSettings(), m_chatHistory, question, m_activeDoc, m_attachSelectionCheck->isChecked());
+    if (!snap.validationError.isEmpty()) {
+        QMessageBox::warning(this, tr("无法发送"), snap.validationError);
+        return;
+    }
     snap.temperature=m_temperature;
     m_lastSnapshot = snap;
     m_lastSnapshotPreview = snap.buildHumanPreview();
+    m_sentInput = m_chatInput->toPlainText();
     dispatchSnapshot(snap, QStringLiteral("对话生成中..."));
 }
 
@@ -228,6 +234,10 @@ void AiChatPane::onPreviewClicked() {
         question.isEmpty() ? QStringLiteral("(空问题)") : question,
         m_activeDoc,
         m_attachSelectionCheck->isChecked());
+    if (!snap.validationError.isEmpty()) {
+        QMessageBox::warning(this, tr("无法发送"), snap.validationError);
+        return;
+    }
     snap.temperature=m_temperature;
     QMessageBox box(this);
     box.setWindowTitle(QStringLiteral("发送内容预览（凭据已隐藏）"));
@@ -247,6 +257,7 @@ void AiChatPane::onNewChatClicked() {
     m_streamingReply.clear();
     m_lastError.clear();
     m_lastSnapshot.reset();
+    m_sentInput.clear();
     renderChatHistory();
     updateActionButtons();
 }
@@ -275,7 +286,8 @@ void AiChatPane::onFinished(uint64_t requestId, const QString& fullText) {
     }
     m_chatHistory.push_back({QStringLiteral("assistant"), fullText});
     m_streamingReply.clear();
-    m_chatInput->clear();
+    if (m_chatInput->toPlainText() == m_sentInput) m_chatInput->clear();
+    m_sentInput.clear();
     emit busyChanged(false, QStringLiteral("回复完成"));
     renderChatHistory();
     updateActionButtons();

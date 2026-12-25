@@ -58,12 +58,14 @@ void GhostOverlayRenderer::paint(QPainter& painter,
     const int boxW = std::min(viewportWidth - caretX - 16, std::max(60, maxW + 16));
     const int boxH = maxLines * lineHeight + 10;
     const int boxY = atLineEnd ? caretY : (caretY + lineHeight + 2);
-    const QRect boxRect(std::max(4, caretX), boxY, std::max(60, boxW), boxH);
+    if (boxW <= 16) return;
+    const QRect boxRect(std::max(4, caretX), boxY, boxW, boxH);
 
     painter.fillRect(boxRect, palette.editorGhostBoxBg);
     painter.setPen(palette.border);
     painter.drawRect(boxRect);
 
+    painter.setClipRect(boxRect.adjusted(4, 1, -4, -1), Qt::IntersectClip);
     painter.setPen(palette.editorGhostBoxFg);
     for (int i = 0; i < maxLines; ++i) {
         painter.drawText(boxRect.left() + 8, boxRect.top() + 4 + i * lineHeight + fm.ascent(), lines[i]);

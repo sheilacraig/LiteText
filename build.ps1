@@ -38,6 +38,7 @@ function Resolve-BuildTool([string]$ExplicitPath, [string]$Name, [string[]]$Cand
 }
 
 $CMakeCandidates = @(
+    (Join-Path $Root "third_party/test-tools/Lib/site-packages/cmake/data/bin/cmake.exe"),
     (Join-Path $Root "third_party/test-tools/Scripts/cmake.exe"),
     "C:/Program Files/CMake/bin/cmake.exe"
 )
@@ -129,6 +130,7 @@ $TempRoot = Join-Path $BuildDir "_tmp"
 $BuildTempDir = Join-Path $TempRoot "$PID"
 $PreviousPath = $env:PATH
 $PreviousPlatform = $env:QT_QPA_PLATFORM
+$OriginalEnvironment = @{}
 try {
     # 删除前已校验最终绝对路径；只清理本次明确选中的构建子目录。
     if ($Clean -and (Test-Path -LiteralPath $BuildDir)) { Remove-Item -LiteralPath $BuildDir -Recurse -Force }
@@ -137,28 +139,30 @@ try {
     # 部分机器的系统临时目录会让这两步失败。只在这几步改用构建目录内的独立子目录——
     # 编译与链接必须保持系统临时目录：link.exe 也把 TMP 当工作目录，挪走会引入 LNK1104。
     $env:PATH = "$(Join-Path $QtDir 'bin');$CompilerDir;$PreviousPath"
+    $CompilerOptions = @()
     if ($Toolchain -eq "MSVC") {
-        $BatPath = Join-Path $BuildDir "_run_build.cmd"
-        $Batch = @"
-@echo off
-chcp 65001 > nul
-set VSLANG=1033
-call "$Vcvars"
-if errorlevel 1 exit /b 1
-"$CMake" -S "$Root" -B "$BuildDir" -G Ninja -DCMAKE_MAKE_PROGRAM="$Ninja" -DCMAKE_BUILD_TYPE=$Config -DCMAKE_PREFIX_PATH="$QtDir"
-if errorlevel 1 exit /b 1
-"$CMake" --build "$BuildDir" --parallel
-exit /b %errorlevel%
-"@
-        [IO.File]::WriteAllText($BatPath, $Batch, [Text.UTF8Encoding]::new($false))
-        & cmd.exe /d /c "`"$BatPath`""
-        if ($LASTEXITCODE -ne 0) { throw "MSVC 构建失败，退出码：$LASTEXITCODE" }
+        # 仅导入开发环境，项目和工具路径始终以独立参数传给 CMake。
+        $VcvarsPath = (Resolve-Path -LiteralPath $Vcvars).Path
+        if ($VcvarsPath -match '["%\r\n]') { throw "MSVC 环境脚本路径包含非法字符。" }
+        $Variables = & $env:ComSpec /d /v:off /s /c ('""{0}" >nul && set"' -f $VcvarsPath)
+        if ($LASTEXITCODE -ne 0) { throw "初始化 MSVC 环境失败。" }
+        foreach ($Line in $Variables) {
+            if ($Line -match '^([^=]+)=(.*)$') {
+                $Key = $Matches[1]
+                $Old = [Environment]::GetEnvironmentVariable($Key)
+                if ($Old -cne $Matches[2]) {
+                    $OriginalEnvironment[$Key] = $Old
+                    [Environment]::SetEnvironmentVariable($Key, $Matches[2])
+                }
+            }
+        }
     } else {
-        & $CMake -S $Root -B $BuildDir -G Ninja "-DCMAKE_MAKE_PROGRAM=$Ninja" "-DCMAKE_BUILD_TYPE=$Config" "-DCMAKE_PREFIX_PATH=$QtDir" "-DCMAKE_CXX_COMPILER=$(Join-Path $CompilerDir 'g++.exe')"
-        if ($LASTEXITCODE -ne 0) { throw "CMake 配置失败，退出码：$LASTEXITCODE" }
-        & $CMake --build $BuildDir --parallel 4
-        if ($LASTEXITCODE -ne 0) { throw "构建失败，退出码：$LASTEXITCODE" }
+        $CompilerOptions = @("-DCMAKE_CXX_COMPILER=$(Join-Path $CompilerDir 'g++.exe')")
     }
+    & $CMake -S $Root -B $BuildDir -G Ninja "-DCMAKE_MAKE_PROGRAM=$Ninja" "-DCMAKE_BUILD_TYPE=$Config" "-DCMAKE_PREFIX_PATH=$QtDir" @CompilerOptions
+    if ($LASTEXITCODE -ne 0) { throw "CMake 配置失败，退出码：$LASTEXITCODE" }
+    & $CMake --build $BuildDir --parallel 4
+    if ($LASTEXITCODE -ne 0) { throw "构建失败，退出码：$LASTEXITCODE" }
 
     if (-not $SkipDeploy) {
         $Windeployqt = Join-Path $QtDir "bin/windeployqt.exe"
@@ -181,6 +185,7 @@ exit /b %errorlevel%
         Copy-Item -LiteralPath (Join-Path $QtDir "bin/$TestDll") -Destination $BuildDir -Force
         # 测试使用无窗口平台；部署 GUI 时 windeployqt 只自动收集 windows 平台。
         $OffscreenDll = if ($Config -eq "Debug") { "qoffscreend.dll" } else { "qoffscreen.dll" }
+        New-Item -ItemType Directory -Force -Path (Join-Path $BuildDir "platforms") | Out-Null
         Copy-Item -LiteralPath (Join-Path $QtDir "plugins/platforms/$OffscreenDll") -Destination (Join-Path $BuildDir "platforms") -Force
     }
     if ($RunTests) {
@@ -224,6 +229,9 @@ exit /b %errorlevel%
         }
     }
 } finally {
+    foreach ($Key in $OriginalEnvironment.Keys) {
+        [Environment]::SetEnvironmentVariable($Key, $OriginalEnvironment[$Key])
+    }
     $env:PATH = $PreviousPath
     $env:QT_QPA_PLATFORM = $PreviousPlatform
     # 只清理本进程自己的临时目录与锁，不碰其它并发构建的状态。

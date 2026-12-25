@@ -1,6 +1,7 @@
 #include "CredentialProtector.h"
 
 #include <QByteArray>
+#include <QScopeGuard>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -17,42 +18,47 @@ bool CredentialProtector::isSupported() {
 #endif
 }
 
-QString CredentialProtector::protectToBase64(const QString& plainText, const QString& description) {
-    if (plainText.isEmpty()) return {};
+QString CredentialProtector::protectToBase64(const QString& plainText, const QString& endpoint) {
+    if (endpoint.isEmpty() || plainText.isEmpty()) return {};
 #ifdef _WIN32
-    const QByteArray utf8 = plainText.toUtf8();
+    QByteArray utf8 = plainText.toUtf8();
+    const auto wipe = qScopeGuard([&] { SecureZeroMemory(utf8.data(), size_t(utf8.size())); });
     DATA_BLOB inBlob{};
-    inBlob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(utf8.data()));
+    inBlob.pbData = reinterpret_cast<BYTE*>(utf8.data());
     inBlob.cbData = static_cast<DWORD>(utf8.size());
+    auto binding = QByteArray("LiteText.AI.v2:") + endpoint.toUtf8();
+    DATA_BLOB entropy{DWORD(binding.size()), reinterpret_cast<BYTE*>(binding.data())};
     DATA_BLOB outBlob{};
-    const std::wstring descW = description.toStdWString();
-    if (!CryptProtectData(&inBlob, descW.c_str(), nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
+    if (!CryptProtectData(&inBlob, L"LiteTextAiKey", &entropy, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
         return {};
     }
     const QByteArray enc(reinterpret_cast<const char*>(outBlob.pbData), static_cast<int>(outBlob.cbData));
     LocalFree(outBlob.pbData);
     return QString::fromLatin1(enc.toBase64());
 #else
-    Q_UNUSED(description);
     return {};
 #endif
 }
 
-QString CredentialProtector::unprotectFromBase64(const QString& cipherBase64) {
-    if (cipherBase64.isEmpty()) return {};
+QString CredentialProtector::unprotectFromBase64(const QString& cipherBase64, const QString& endpoint) {
+    if (endpoint.isEmpty() || cipherBase64.isEmpty()) return {};
 #ifdef _WIN32
     const QByteArray raw = QByteArray::fromBase64(cipherBase64.toLatin1());
     if (raw.isEmpty()) return {};
     DATA_BLOB inBlob{};
     inBlob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(raw.data()));
     inBlob.cbData = static_cast<DWORD>(raw.size());
+    auto binding = QByteArray("LiteText.AI.v2:") + endpoint.toUtf8();
+    DATA_BLOB entropy{DWORD(binding.size()), reinterpret_cast<BYTE*>(binding.data())};
     DATA_BLOB outBlob{};
-    if (!CryptUnprotectData(&inBlob, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
+    if (!CryptUnprotectData(&inBlob, nullptr, &entropy, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
         return {};
     }
-    const QByteArray dec(reinterpret_cast<const char*>(outBlob.pbData), static_cast<int>(outBlob.cbData));
-    LocalFree(outBlob.pbData);
-    return QString::fromUtf8(dec);
+    const auto release = qScopeGuard([&] {
+        SecureZeroMemory(outBlob.pbData, outBlob.cbData);
+        LocalFree(outBlob.pbData);
+    });
+    return QString::fromUtf8(reinterpret_cast<const char*>(outBlob.pbData), outBlob.cbData);
 #else
     return {};
 #endif

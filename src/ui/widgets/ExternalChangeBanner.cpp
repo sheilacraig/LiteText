@@ -9,10 +9,12 @@ namespace litetext {
 
 ExternalChangeBanner::ExternalChangeBanner(QWidget* parent)
     : QWidget(parent) {
+    setAttribute(Qt::WA_StyledBackground);
     auto* layout = new QHBoxLayout(this);
     layout->setContentsMargins(10, 5, 10, 5);
 
     m_label = new QLabel(QStringLiteral("磁盘上的原文件已被外部程序修改。"), this);
+    m_label->setTextFormat(Qt::PlainText);
     auto* reloadBtn = new QPushButton(QStringLiteral("重新加载"), this);
     auto* ignoreBtn = new QPushButton(QStringLiteral("忽略"), this);
 

@@ -34,6 +34,7 @@ void AiChatPane::restoreConversation(const Conversation& chat) {
     m_attachSelectionCheck->setChecked(false);
     m_lastSnapshot.reset();
     m_lastSnapshotPreview.clear();
+    m_sentInput.clear();
     m_lastError.clear();
     m_streamingReply.clear();
 }
@@ -43,7 +44,9 @@ void AiChatPane::manageChats() {
         QMessageBox::information(this,tr("会话"),tr("请先停止当前生成。"));
         return;
     }
-    auto chats=m_archive.value(m_activeEndpointKey);
+    const auto endpoint = m_activeEndpointKey;
+    const auto revision = m_endpointRevision;
+    auto chats=m_archive.value(endpoint);
     chats.prepend(conversation());
     QDialog dlg(this);
     dlg.setWindowTitle(tr("当前服务的会话 · 仅本次运行保留"));
@@ -60,7 +63,8 @@ void AiChatPane::manageChats() {
     model.setPlaceholderText(tr("使用全局模型  %1").arg(m_settings.model));
     QDoubleSpinBox temperature;
     temperature.setObjectName("chatTemperature");
-    temperature.setRange(-1,2);
+    temperature.setRange(-0.1,2);
+    temperature.setDecimals(1);
     temperature.setSpecialValueText(tr("服务默认值"));
     temperature.setSingleStep(0.1);
     options.addRow(tr("会话模型"),&model);
@@ -91,6 +95,9 @@ void AiChatPane::manageChats() {
     refresh();
     QDialogButtonBox box(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
     box.button(QDialogButtonBox::Ok)->setText(tr("应用并切换"));
+    connect(&list,&QListWidget::currentRowChanged,&dlg,[&](int row) {
+        box.button(QDialogButtonBox::Ok)->setEnabled(row >= 0);
+    });
     root.addWidget(&box);
     connect(&box,&QDialogButtonBox::accepted,&dlg,&QDialog::accept);
     connect(&box,&QDialogButtonBox::rejected,&dlg,&QDialog::reject);
@@ -109,9 +116,9 @@ void AiChatPane::manageChats() {
         refresh();
     });
     action(tr("导出"),[&] {
-        if (list.currentRow()<0) return;
+        if (list.currentRow()<0 || revision!=m_endpointRevision) return;
         const auto path=QFileDialog::getSaveFileName(&dlg,tr("导出对话正文（包括已发送的选区）"),"chat.json","JSON (*.json)");
-        if (path.isEmpty()) return;
+        if (path.isEmpty() || revision!=m_endpointRevision || list.currentRow()<0) return;
         QJsonArray rows;
         for (const auto& m:chats.at(list.currentRow()).messages)
             rows.append(QJsonObject{{"role",m.role},{"content",m.content}});
@@ -124,11 +131,17 @@ void AiChatPane::manageChats() {
         const auto path=QFileDialog::getOpenFileName(&dlg,tr("导入对话正文"),{},"JSON (*.json)");
         if (path.isEmpty()) return;
         QFile f(path);
-        if (!f.open(QIODevice::ReadOnly) || f.size()>16*1024*1024) {
+        constexpr qint64 limit = 16*1024*1024;
+        if (!f.open(QIODevice::ReadOnly) || f.size()>limit) {
             QMessageBox::warning(&dlg,tr("导入失败"),tr("无法读取文件或超过 16 MiB。"));
             return;
         }
-        const auto rows=QJsonDocument::fromJson(f.readAll()).array();
+        const auto bytes = f.read(limit+1);
+        if (bytes.size()>limit || !f.atEnd() || f.error()!=QFileDevice::NoError) {
+            QMessageBox::warning(&dlg,tr("导入失败"),tr("无法完整读取文件或超过 16 MiB。"));
+            return;
+        }
+        const auto rows=QJsonDocument::fromJson(bytes).array();
         Conversation c;
         for (auto item:rows) {
             auto o=item.toObject();
@@ -143,12 +156,12 @@ void AiChatPane::manageChats() {
         chats.prepend(c);
         refresh();
     });
-    if (dlg.exec()!=QDialog::Accepted || list.currentRow()<0) return;
+    if (dlg.exec()!=QDialog::Accepted || list.currentRow()<0 || revision!=m_endpointRevision || isBusy()) return;
     auto active=chats.takeAt(list.currentRow());
     active.model=model.text().trimmed();
     active.temperature=temperature.value()<0?-1:temperature.value();
     chats.removeIf([](const Conversation& c){ return c.messages.isEmpty(); });
-    m_archive[m_activeEndpointKey]=chats;
+    m_archive[endpoint]=chats;
     restoreConversation(active);
     renderChatHistory();
     updateActionButtons();

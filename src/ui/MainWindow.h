@@ -77,6 +77,7 @@ public:
     void requestOpenFile(const QString& path, bool interactive = true, const FileLimits& limits = {});
     bool isOpeningFile() const;
     void cancelFileOpen();
+    void requestModeChange(uint64_t id, uint64_t version, bool paged);
     bool closeTab(int index, bool interactive = true);
     // 异步保存入口，返回是否接受请求；完成状态见 DocumentManager::saveFinished。
     bool saveCurrentDocument(bool interactive = true);
@@ -121,6 +122,11 @@ protected:
     void dropEvent(QDropEvent* event) override;
 
 private:
+    void buildWorkspace();
+    void buildToolBars();
+    void buildStatusBar();
+    void connectDocumentSignals();
+    void connectAiSignals();
     void registerAllCommands();
     void applyTheme();
     void syncAllUiState();
@@ -143,8 +149,7 @@ private:
     ClosePhase m_closePhase = ClosePhase::Idle;
     quint64 m_closeRequest = 0;
     bool m_closeDraftsFlushedOk = true;
-    QVector<QPair<QPointer<QDockWidget>, bool>> m_closeDockStates;
-    bool m_closeModeBtnWasEnabled = true;
+    QVector<QPair<QPointer<QWidget>, bool>> m_closeWidgetStates;
     QPushButton* m_cancelClose = nullptr;
 
     AppSettings m_appSettings;

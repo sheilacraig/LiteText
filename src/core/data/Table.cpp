@@ -1,4 +1,5 @@
 #include "Table.h"
+#include <QTextBoundaryFinder>
 #include "core/io/Utf8Validator.h"
 #include <QDateTime>
 #include <QRandomGenerator>
@@ -40,7 +41,12 @@ bool Table::scan(const Stop& stop, int chunkSize, const std::function<void(Table
     bool cr = false, seenEol = false;
     Utf8StreamValidator validator;
     auto endRow = [&](qint64 end) {
-        if (offsets.size() >= INT_MAX || end - begin > UINT32_MAX) {
+        // 记录按行解码，先检查原始长度和字段数，避免单行耗尽内存。
+        if (end - begin > maxRecordBytes) {
+            error = "单条表格记录超过 64 MiB，请缩小记录再打开";
+            return false;
+        }
+        if (offsets.size() >= INT_MAX) {
             error = "记录超出可寻址范围";
             return false;
         }
@@ -102,7 +108,10 @@ bool Table::scan(const Stop& stop, int chunkSize, const std::function<void(Table
                 state = Quoted;
             } else if (c == separator) {
                 state = Start;
-                ++fields;
+                if (++fields > maxFields) {
+                    error = "单条表格记录超过 65536 列";
+                    return false;
+                }
             } else if (c == '\r' || c == '\n') {
                 if (!seenEol) {
                     eol = QByteArray(1, c);
@@ -221,9 +230,10 @@ QString Table::cell(int id, int col) const {
         return edited->value(id);
     return QString::fromUtf8(field(record(id), separator, col, nullptr));
 }
-void Table::edit(int id, int col, const QString& text) {
-    if (id <= 0 || col < 0) return;
+bool Table::edit(int id, int col, const QString& text) {
+    if (id <= 0 || id >= rows() || col < 0 || col >= header.size()) return false;
     changes[col].insert(id, text);
+    return true;
 }
 bool Table::filter(int col, const QRegularExpression& re, bool exclude, const Stop& stop) {
     if (!re.isValid()) {
@@ -249,6 +259,9 @@ static double ipKey(const QString& text) {
     double n = 0;
     for (auto p : parts) {
         bool ok;
+        if (p.isEmpty() || p.size() > 3 || std::any_of(p.cbegin(), p.cend(), [](QChar c) {
+                return c < '0' || c > '9';
+            })) return -1;
         auto x = p.toUInt(&ok);
         if (!ok || x > 255)
             return -1;
@@ -291,9 +304,10 @@ bool Table::sort(int col, Sort mode, bool desc, const QString& format, const Sto
                 ++lastSortInvalid;
                 key[id] = -INFINITY;
             }
-        } else if (mode == Sort::IP)
+        } else if (mode == Sort::IP) {
             key[id] = ipKey(value);
-        else if (mode == Sort::Date) {
+            if (key[id] < 0) ++lastSortInvalid;
+        } else if (mode == Sort::Date) {
             const auto dt = QDateTime::fromString(value, format);
             if (dt.isValid()) {
                 ++validDates;
@@ -367,22 +381,35 @@ bool Table::fill(int col, int first, int count, const QString& pattern, qint64 s
             if (key == "n")
                 out += QString::number(start);
             else if (key[0].isDigit()) {
-                int c = key.toInt() - 1;
-                if (c < 0 || c >= header.size()) {
+                bool ok = false;
+                const int c = key.toInt(&ok);
+                if (!ok || c < 1 || c > header.size()) {
                     error = "引用列越界";
                     return false;
                 }
-                out += cell(id, c);
+                out += cell(id, c - 1);
             } else {
                 auto v = cell(id, col);
                 if (key == "upper")
                     v = v.toUpper();
                 if (key == "lower")
                     v = v.toLower();
-                if (key.startsWith("left:"))
-                    v = v.left(key.mid(5).toInt());
-                if (key.startsWith("right:"))
-                    v = v.right(key.mid(6).toInt());
+                if (key.startsWith("left:") || key.startsWith("right:")) {
+                    const bool left = key.startsWith("left:");
+                    bool ok = false;
+                    const int length = key.mid(left ? 5 : 6).toInt(&ok);
+                    if (!ok) { error = "截取长度超出范围"; return false; }
+                    QTextBoundaryFinder finder(QTextBoundaryFinder::Grapheme, v);
+                    if (!left) finder.toEnd();
+                    qsizetype pos = finder.position();
+                    for (int n = 0; n < length; ++n) {
+                        if (stop) return false;
+                        const auto next = left ? finder.toNextBoundary() : finder.toPreviousBoundary();
+                        if (next < 0) break;
+                        pos = next;
+                    }
+                    v = left ? v.left(pos) : v.mid(pos);
+                }
                 out += v;
             }
         }
@@ -402,7 +429,7 @@ bool Table::fill(int col, int first, int count, const QString& pattern, qint64 s
     changes.insert(col, edited);
     return true;
 }
-QByteArray Table::encode(const Row& row, char sep) {
+QByteArray Table::encode(const Row& row, char sep, bool escapeFormulas) {
     if (row.size() == 1 && row.first().isEmpty())
         return "\"\"";
     QByteArray bytes;
@@ -412,6 +439,12 @@ QByteArray Table::encode(const Row& row, char sep) {
             bytes += sep;
         first = false;
         auto b = value.toUtf8();
+        if (escapeFormulas && !value.isEmpty()) {
+            const auto trimmed = QStringView(value).trimmed();
+            if (QStringView(u"\t\r\n").contains(value.front()) ||
+                (!trimmed.isEmpty() && QStringView(u"=+-@＝＋－＠").contains(trimmed.front())))
+                b.prepend('\'');
+        }
         if (b.contains(sep) || b.contains('"') || b.contains('\n') || b.contains('\r'))
             bytes += '"' + b.replace("\"", "\"\"") + '"';
         else

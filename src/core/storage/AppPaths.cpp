@@ -1,33 +1,37 @@
 #include "AppPaths.h"
 
 #include <QDir>
+#include <mutex>
 #include <QStandardPaths>
 
 namespace litetext {
 
 namespace {
+std::mutex g_pathMutex;
 QString g_portableBaseDir;
 } // namespace
 
 void AppPaths::setPortableBaseDir(const QString& dir) {
+    const std::lock_guard lock(g_pathMutex);
     g_portableBaseDir = dir.trimmed().isEmpty() ? QString() : QDir::cleanPath(dir.trimmed());
 }
 
 QString AppPaths::portableBaseDir() {
+    const std::lock_guard lock(g_pathMutex);
     return g_portableBaseDir;
 }
 
 QString AppPaths::configDir() {
-    if (!g_portableBaseDir.isEmpty()) {
-        return QDir(g_portableBaseDir).filePath(QStringLiteral("config"));
+    if (const auto base = portableBaseDir(); !base.isEmpty()) {
+        return QDir(base).filePath(QStringLiteral("config"));
     }
     const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
     return dir.isEmpty() ? QDir::homePath() : dir;
 }
 
 QString AppPaths::localDataDir() {
-    if (!g_portableBaseDir.isEmpty()) {
-        return QDir(g_portableBaseDir).filePath(QStringLiteral("data"));
+    if (const auto base = portableBaseDir(); !base.isEmpty()) {
+        return QDir(base).filePath(QStringLiteral("data"));
     }
     const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
     if (!dir.isEmpty()) return dir;

@@ -170,9 +170,10 @@ void CommandRegistry::rebuildAiTemplateMenus(const QVector<AiTemplate>& template
     if (!m_aiTemplatesMenu) return;
     m_aiTemplatesMenu->clear();
     for (const auto& tpl : templates) {
-        m_aiTemplatesMenu->addAction(AppIcons::forTemplateId(tpl.id), tpl.name, this, [onInvokeTemplate, tpl]() {
+        auto* item = m_aiTemplatesMenu->addAction(AppIcons::forTemplateId(tpl.id), tpl.name, this, [onInvokeTemplate, tpl]() {
             if (onInvokeTemplate) onInvokeTemplate(tpl);
         });
+        item->setData(tpl.id);
     }
 }
 
@@ -236,10 +237,10 @@ void CommandRegistry::syncEditorActionStates(const IEditorView* view, const Sele
     if (auto* a = action(CommandId::EditPaste)) a->setEnabled(hasDoc && !readOnly);
     if (auto* a = action(CommandId::EditSelectAll)) a->setEnabled(hasDoc);
 
-    if (auto* a = action(CommandId::ViewWordWrap); a && view) {
+    if (auto* a = action(CommandId::ViewWordWrap); a) {
         QSignalBlocker b(a);
-        a->setEnabled(!doc->usesLongLineMode());
-        a->setChecked(view->wordWrap());
+        a->setEnabled(hasDoc && !doc->usesLongLineMode());
+        a->setChecked(hasDoc && view->wordWrap());
     }
     if (auto* a = action(CommandId::ViewReadOnly); a && doc) {
         QSignalBlocker b(a);
@@ -253,7 +254,21 @@ void CommandRegistry::syncAiSettingsState(const AiSettings& settings) {
         a->setChecked(settings.enabled);
     }
     if (auto* a = action(CommandId::AiInlineComplete)) {
-        a->setShortcut(QKeySequence(settings.inlineShortcut));
+        const QKeySequence shortcut(settings.inlineShortcut);
+        a->setShortcut({});
+        for (const auto* item : std::as_const(m_actions)) {
+            if (item == a || shortcut.isEmpty()) continue;
+            for (const auto& bound : item->shortcuts()) {
+                if (bound.isEmpty()) continue;
+                if (shortcut.matches(bound) != QKeySequence::NoMatch ||
+                    bound.matches(shortcut) != QKeySequence::NoMatch) {
+                    a->setStatusTip(tr("快捷键与“%1”冲突，请在 AI 设置中修改").arg(item->text()));
+                    return;
+                }
+            }
+        }
+        a->setStatusTip({});
+        a->setShortcut(shortcut);
     }
 }
 
@@ -272,6 +287,9 @@ void CommandRegistry::syncAiSidebarChecked(bool visible) {
 }
 
 void CommandRegistry::refreshIcons() {
+    if (m_aiTemplatesMenu)
+        for (auto* item : m_aiTemplatesMenu->actions())
+            item->setIcon(AppIcons::forTemplateId(item->data().toString()));
     for (const auto& d : m_descriptors) {
         if (d.hasIcon && d.action) {
             d.action->setIcon(d.icon == IconId::AppLogo ? AppIcons::appIcon() : AppIcons::get(d.icon));

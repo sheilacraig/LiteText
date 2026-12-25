@@ -21,13 +21,13 @@ void AiService::registerProvider(std::unique_ptr<IAiProvider> provider) {
     m_providers.insert_or_assign(id, std::move(provider));
 }
 
-const IAiProvider* AiService::resolveProvider(const QString& providerId) const {
+std::shared_ptr<const IAiProvider> AiService::resolveProvider(const QString& providerId) const {
     auto it = m_providers.find(providerId);
     if (it != m_providers.end()) {
-        return it->second.get();
+        return it->second;
     }
     auto fallback = m_providers.find(OpenAiCompatibleProvider::id());
-    return fallback != m_providers.end() ? fallback->second.get() : nullptr;
+    return fallback != m_providers.end() ? fallback->second : nullptr;
 }
 
 QNetworkAccessManager* AiService::ensureNetworkManager() {
@@ -42,14 +42,14 @@ AiRequestSession* AiService::createSession(const AiRequestSnapshot& snapshot,
                                            bool stream,
                                            QObject* sessionParent) {
     const uint64_t reqId = m_nextRequestId++;
-    const IAiProvider* provider = resolveProvider(settings.providerId);
+    const auto provider = resolveProvider(settings.providerId);
     auto* session = new AiRequestSession(
         reqId,
         snapshot,
         settings,
         stream,
         provider,
-        [this]() { return ensureNetworkManager(); },
+        [self = QPointer<AiService>(this)] { return self ? self->ensureNetworkManager() : nullptr; },
         sessionParent ? sessionParent : this);
 
     trackSession(session);
@@ -64,15 +64,13 @@ void AiService::trackSession(AiRequestSession* session) {
             emit busyStateChanged(true);
         }
     });
-    connect(session, &AiRequestSession::completed, this, &AiService::pruneFinishedSessions);
-    connect(session, &QObject::destroyed, this, &AiService::pruneFinishedSessions);
+    auto forget = [this, session] { forgetSession(session); };
+    connect(session, &AiRequestSession::completed, this, forget);
+    connect(session, &QObject::destroyed, this, forget);
 }
 
-void AiService::pruneFinishedSessions() {
-    m_sessions.erase(
-        std::remove_if(m_sessions.begin(), m_sessions.end(),
-                       [](const QPointer<AiRequestSession>& s) { return !s || !s->isActive(); }),
-        m_sessions.end());
+void AiService::forgetSession(AiRequestSession* session) {
+    m_sessions.removeIf([session](const QPointer<AiRequestSession>& item) { return !item || item == session; });
     const bool busy = hasActiveRequests();
     if (busy != m_lastBusy) {
         m_lastBusy = busy;
@@ -94,7 +92,6 @@ void AiService::cancelAll() {
             s->cancel();
         }
     }
-    pruneFinishedSessions();
 }
 
 } // namespace litetext

@@ -4,11 +4,17 @@
 #include <QSet>
 #include <QUrl>
 #include <QRegularExpression>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <QScopeGuard>
+#else
 #include <QLibrary>
+#endif
 #include <QFileInfo>
 #include <QDir>
 #include <QTextBoundaryFinder>
 #include <algorithm>
+#include <bit>
 #include <vector>
 #include <memory>
 
@@ -16,6 +22,10 @@ namespace litetext {
 namespace {
 using A = TextAction;
 struct Cancelled {};
+
+TextResult cancelledResult() {
+    return {{}, QStringLiteral("已取消"), {}, 0};
+}
 
 TextResult clean(const QByteArray& input, A action, const QString& parameter, const std::atomic<bool>& stop) {
     TextResult r;
@@ -25,7 +35,7 @@ TextResult clean(const QByteArray& input, A action, const QString& parameter, co
     QHash<QByteArrayView, int> counts;
     const bool frequency = action == A::Unique || action == A::Duplicate || action == A::Dedupe;
     for (qsizetype i = 0; i < bytes.size();) {
-        if (stop) return {};
+        if (stop) return cancelledResult();
         const auto start = i;
         while (i < bytes.size() && bytes[i] != '\r' && bytes[i] != '\n') ++i;
         const auto text = bytes.sliced(start,i-start);
@@ -43,7 +53,7 @@ TextResult clean(const QByteArray& input, A action, const QString& parameter, co
                 if (stop.load(std::memory_order_relaxed)) throw Cancelled{};
                 return action == A::Asc ? a < b : b < a;
             });
-        } catch (const Cancelled&) { return {}; }
+        } catch (const Cancelled&) { return cancelledResult(); }
     }
     const auto crlf = QByteArrayView("\r\n"), lf = QByteArrayView("\n"), cr = QByteArrayView("\r");
     const bool eol = action == A::CrLf || action == A::Lf || action == A::Cr;
@@ -52,7 +62,7 @@ TextResult clean(const QByteArray& input, A action, const QString& parameter, co
     r.bytes.reserve(input.size());
     bool kept = false;
     for (size_t i=0; i<lines.size(); ++i) {
-        if (stop) return {};
+        if (stop) return cancelledResult();
         auto line = lines[i];
         bool keep = true;
         switch (action) {
@@ -85,20 +95,47 @@ TextResult clean(const QByteArray& input, A action, const QString& parameter, co
 TextResult spelling(const QString& text, const QString& directory, const std::atomic<bool>& stop) {
     TextResult r;
     QDir dir(directory);
-    QLibrary library(dir.absoluteFilePath("libhunspell.dll"));
+    const auto dll = dir.absoluteFilePath("libhunspell.dll");
+    const auto aff = dir.absoluteFilePath("Dictionaries/en_US.aff");
+    const auto dic = dir.absoluteFilePath("Dictionaries/en_US.dic");
+    const auto available = [](const QString& path) {
+        const QFileInfo info(path);
+        return info.isFile() && info.isReadable();
+    };
+    const auto missing = QStringLiteral("找不到 Hunspell 或 en_US 词典，请指定含 libhunspell.dll 和 Dictionaries 的可信目录。");
+    if (directory.trimmed().isEmpty() || !available(aff) || !available(dic) || !available(dll)) {
+        r.error = missing;
+        return r;
+    }
+#ifdef Q_OS_WIN
+    const auto library = LoadLibraryExW(QDir::toNativeSeparators(dll).toStdWString().c_str(), nullptr,
+                                       LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!library) { r.error = missing; return r; }
+    const auto unload = qScopeGuard([library] { FreeLibrary(library); });
+    auto resolve = [library](const char* name) { return GetProcAddress(library, name); };
+    auto dictionaryPath = [](const QString& path) {
+        const auto native = QDir::toNativeSeparators(path).toStdWString();
+        const DWORD length = GetShortPathNameW(native.c_str(), nullptr, 0);
+        if (length) {
+            std::wstring shortPath(length, 0);
+            const DWORD count = GetShortPathNameW(native.c_str(), shortPath.data(), length);
+            if (count && count < length) return QString::fromWCharArray(shortPath.data(), count).toUtf8();
+        }
+        return QString::fromStdWString(native).toUtf8();
+    };
+#else
+    QLibrary library(dll);
+    auto resolve = [&library](const char* name) { return library.resolve(name); };
+    auto dictionaryPath = [](const QString& path) { return path.toUtf8(); };
+#endif
     using Create = void* (*)(const char*,const char*);
     using Destroy = void (*)(void*);
     using Spell = int (*)(void*,const char*);
-    const auto create = reinterpret_cast<Create>(library.resolve("Hunspell_create"));
-    const auto destroy = reinterpret_cast<Destroy>(library.resolve("Hunspell_destroy"));
-    const auto spell = reinterpret_cast<Spell>(library.resolve("Hunspell_spell"));
-    const auto base = dir.absoluteFilePath("Dictionaries/en_US").toLocal8Bit();
-    if (!create || !destroy || !spell || !QFileInfo::exists(dir.filePath("Dictionaries/en_US.aff")) ||
-        !QFileInfo::exists(dir.filePath("Dictionaries/en_US.dic"))) {
-        r.error = QStringLiteral("找不到 Hunspell 或 en_US 词典，请指定含 libhunspell.dll 和 Dictionaries 的可信目录。");
-        return r;
-    }
-    std::unique_ptr<void,Destroy> engine(create((base+".aff").constData(), (base+".dic").constData()), destroy);
+    const auto create = std::bit_cast<Create>(resolve("Hunspell_create"));
+    const auto destroy = std::bit_cast<Destroy>(resolve("Hunspell_destroy"));
+    const auto spell = std::bit_cast<Spell>(resolve("Hunspell_spell"));
+    if (!create || !destroy || !spell) { r.error = missing; return r; }
+    std::unique_ptr<void,Destroy> engine(create(dictionaryPath(aff).constData(), dictionaryPath(dic).constData()), destroy);
     if (!engine) { r.error = QStringLiteral("无法加载拼写词典。"); return r; }
     static const QRegularExpression word("[A-Za-z]+(?:'[A-Za-z]+)*");
     QSet<QString> checked;
@@ -111,6 +148,7 @@ TextResult spelling(const QString& text, const QString& directory, const std::at
         if (!spell(engine.get(),token.toLatin1().constData())) bad.append(token);
         if (bad.size() == 200) break;
     }
+    if (stop) return cancelledResult();
     r.report = bad.isEmpty() ? QStringLiteral("未发现可疑英文拼写。") :
         QStringLiteral("可疑拼写（最多列出 200 个）\n") + bad.join("  ");
     return r;
@@ -148,7 +186,7 @@ QString decodeEscapes(const QString& input, bool html, bool& ok) {
 
 TextResult transformText(const QByteArray& input, A action, const QString& parameter, const std::atomic<bool>& stop) {
     TextResult r;
-    if (stop) return r;
+    if (stop) return cancelledResult();
     if (!input.isValidUtf8() || input.contains('\0')) {
         r.error = QStringLiteral("包含无效 UTF-8 或空字符，已停止。");
         return r;
@@ -176,7 +214,7 @@ TextResult transformText(const QByteArray& input, A action, const QString& param
     case A::Unentities: case A::Unescape: text = decodeEscapes(text,action==A::Unentities,valid); break;
     case A::Escape:
         for (auto ch : text) {
-            if (stop) return {};
+            if (stop) return cancelledResult();
             if (ch == '\\') r.bytes += "\\\\";
             else if (ch.unicode() < 128) r.bytes += char(ch.unicode());
             else r.bytes += "\\u" + QByteArray::number(ch.unicode(),16).rightJustified(4,'0');
@@ -206,13 +244,17 @@ TextResult transformText(const QByteArray& input, A action, const QString& param
         return r;
     }
     case A::Statistics: {
-        QTextBoundaryFinder finder(QTextBoundaryFinder::Word, text);
         qint64 words = 0;
-        do {
-            if (finder.boundaryReasons() & QTextBoundaryFinder::StartOfItem) ++words;
-        } while (!stop && finder.toNextBoundary() >= 0);
+        {
+            QTextBoundaryFinder finder(QTextBoundaryFinder::Word, text);
+            do {
+                if (finder.boundaryReasons() & QTextBoundaryFinder::StartOfItem) ++words;
+            } while (!stop && finder.toNextBoundary() >= 0);
+        }
+        const auto characters = GraphemeUtils::countGraphemes(text, stop);
+        if (characters < 0) return cancelledResult();
         r.report = QStringLiteral("字词数  %1\n字符数（字素簇）  %2\n字节数（UTF-8）  %3\n行数  %4")
-            .arg(words).arg(GraphemeUtils::countGraphemes(input,stop)).arg(input.size())
+            .arg(words).arg(characters).arg(input.size())
             .arg(input.count('\n') + input.count('\r') - input.count("\r\n") + 1);
         return r;
     }

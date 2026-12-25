@@ -16,7 +16,7 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPlainTextEdit>
-#include <QProgressDialog>
+#include "TaskProgress.h"
 #include <QPushButton>
 #include <QPointer>
 #include <QTextCursor>
@@ -102,6 +102,8 @@ class Assistant final : public QDialog {
             warn("请在打开窗口前选定工具可访问的文本");
             return;
         }
+        if (range.selectedBytes() > AiRequestSnapshot::maxSelectionBytes)
+            return warn("请将选区缩小到 4 MiB 以内。");
         auto before = QString::fromUtf8(doc->readRange(range.startByte, range.selectedBytes()));
         if (name == "replace") {
             if (!obj.value("text").isString() || obj.value("text").toString().contains(QChar(0))) {
@@ -129,8 +131,17 @@ class Assistant final : public QDialog {
             Query q;
             q.mode = name == "find" ? Mode::Regex : Mode::Filter;
             q.pattern = QRegularExpression::escape(needle);
-            std::atomic<bool> stop{false};
-            auto r = analyze(before, q, stop);
+            auto stop = std::make_shared<std::atomic<bool>>(false);
+            auto response = std::make_shared<Result>();
+            TaskProgress progress("正在查询选区…", 0, this, *stop);
+            SerialTaskQueue worker;
+            worker.submit([=] { *response = analyze(before, q, *stop, 200); }, [&](bool ok) {
+                if (!ok) response->error = "选区查询失败";
+                progress.complete();
+            });
+            if (!progress.waitForTask()) return;
+            if (current() != doc) return warn("文档或选区已变化，查询结果已失效");
+            const auto& r = *response;
             if (!r.error.isEmpty()) {
                 warn(r.error);
                 return;
@@ -191,6 +202,8 @@ class Assistant final : public QDialog {
                 warn("没有选中文本");
                 return;
             }
+            if (range.selectedBytes() > AiRequestSnapshot::maxSelectionBytes)
+                return warn("请将选区缩小到 4 MiB 以内。");
             question += "\n\n选区\n" + QString::fromUtf8(doc->readRange(range.startByte, range.selectedBytes()));
         }
         if (tools->isChecked())
@@ -230,8 +243,7 @@ class Assistant final : public QDialog {
             };
             auto loaded = std::make_shared<FileLoadResult>();
             auto stop = std::make_shared<std::atomic<bool>>(false);
-            QProgressDialog progress("正在读取文件…", "取消", 0, 0, this);
-            connect(&progress, &QProgressDialog::canceled, &progress, [stop] { *stop = true; });
+            TaskProgress progress("正在读取文件…", 0, this, *stop);
             SerialTaskQueue loader;
             loader.submit(
                 [=] {
@@ -260,9 +272,9 @@ class Assistant final : public QDialog {
                 [&](bool ok) {
                     if (!ok && loaded->error.isEmpty())
                         loaded->error = "读取文件失败";
-                    progress.accept();
+                    progress.complete();
                 });
-            if (progress.exec() != QDialog::Accepted) {
+            if (!progress.waitForTask()) {
                 *stop = true;
                 return;
             }

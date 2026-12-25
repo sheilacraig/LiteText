@@ -14,6 +14,7 @@
 namespace litetext {
 
 class DocumentManager;
+class IDraftTrackable;
 
 // 界面线程分片收集不可变快照，磁盘操作在串行工作队列执行。
 class DraftSessionController : public QObject {
@@ -45,7 +46,7 @@ public:
 
     void onDocumentSaved(const QString& clearedDraftId, const QString& savedFilePath = {});
     void onDocumentClosed(const QString& closedDraftId);
-    QString tooltipForDraft(const IEditorView* view) const;
+    QString tooltipForDraft(const IDraftTrackable* view) const;
 
 signals:
     void draftsFlushed();
@@ -62,8 +63,8 @@ private:
     };
     struct FlushJob {
         std::shared_ptr<DraftStore> store;
-        QVector<QString> removals;
         QVector<PendingWrite> writes;
+        QVector<PendingWrite> emptyDrafts;
         DraftSession session;
         QVector<std::shared_ptr<DraftStore>> retiredStores;
     };

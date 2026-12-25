@@ -10,6 +10,7 @@
 #include <QKeySequenceEdit>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QVBoxLayout>
@@ -44,7 +45,6 @@ AiSettingsDialog::AiSettingsDialog(const AiSettings& current, QWidget* parent)
 
     m_apiKeyEdit = new QLineEdit(activeKey, srvBox);
     m_apiKeyEdit->setEchoMode(QLineEdit::Password);
-    m_apiKeyEdit->setPlaceholderText(QStringLiteral("按服务地址独立管理；切换新服务时会自动清空避免错发密钥"));
 
     m_rememberKeyCheck = new QCheckBox(
         QStringLiteral("使用 Windows 加密记住各服务 API Key 到本机用户目录（不勾选则仅内存保留）"), srvBox);
@@ -77,6 +77,8 @@ AiSettingsDialog::AiSettingsDialog(const AiSettings& current, QWidget* parent)
     m_shortcutEdit = new QKeySequenceEdit(QKeySequence(current.inlineShortcut), inlineBox);
     m_inlineAuthCheck = new QCheckBox(QStringLiteral("授权手动补全发送光标前后上下文（不继承选区命令权限）"), inlineBox);
     m_inlineAuthCheck->setChecked(current.isInlineContextAuthorizationValid());
+    m_authorizedBefore = current.inlineAuthorizedBeforeChars;
+    m_authorizedAfter = current.inlineAuthorizedAfterChars;
 
     auto* rangeRow = new QHBoxLayout();
     m_beforeCharsSpin = new QSpinBox(inlineBox);
@@ -113,12 +115,19 @@ AiSettingsDialog::AiSettingsDialog(const AiSettings& current, QWidget* parent)
     connect(m_apiKeyEdit, &QLineEdit::textChanged, this, &AiSettingsDialog::onApiKeyTextChanged);
     connect(m_beforeCharsSpin, qOverload<int>(&QSpinBox::valueChanged), this, &AiSettingsDialog::updateInlineAuthHint);
     connect(m_afterCharsSpin, qOverload<int>(&QSpinBox::valueChanged), this, &AiSettingsDialog::updateInlineAuthHint);
+    connect(m_inlineAuthCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        if (checked) {
+            m_authorizedBefore = m_beforeCharsSpin->value();
+            m_authorizedAfter = m_afterCharsSpin->value();
+            updateInlineAuthHint();
+        }
+    });
     updateInlineAuthHint();
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("确定"));
     buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
-    connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::accepted, this, &AiSettingsDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     root->addWidget(buttons);
 }
@@ -150,29 +159,44 @@ void AiSettingsDialog::onEndpointTextChanged() {
 
         // Revoke cursor-context authorization automatically whenever endpoint changes;
         // user must explicitly re-check to authorize sending context to the new service.
-        const QString initAuthEp = AiSettings::normalizeEndpointKey(m_initial.inlineAuthorizedEndpoint);
-        if (m_inlineAuthCheck->isChecked() && newKey != initAuthEp) {
-            m_inlineAuthCheck->setChecked(false);
-        }
+        m_inlineAuthCheck->setChecked(false);
     }
     updateInlineAuthHint();
 }
 
 void AiSettingsDialog::updateInlineAuthHint() {
+    m_apiKeyEdit->setPlaceholderText(m_initial.unavailableKeyEndpoints.contains(m_activeEndpointKey)
+        ? tr("原密钥无法验证服务地址，请重新输入密钥") : tr("密钥按服务地址独立保存"));
     const QString curNorm = AiSettings::normalizeEndpointKey(m_endpointEdit->text());
     const QString authNorm = AiSettings::normalizeEndpointKey(m_initial.inlineAuthorizedEndpoint);
     const bool endpointChanged = (curNorm != authNorm);
-    const bool rangeExpanded = m_beforeCharsSpin->value() > m_initial.inlineAuthorizedBeforeChars ||
-                               m_afterCharsSpin->value() > m_initial.inlineAuthorizedAfterChars;
-    if (m_initial.inlineContextAuthorized && (endpointChanged || rangeExpanded)) {
-        if (rangeExpanded && !endpointChanged && m_inlineAuthCheck->isChecked()) {
-            m_inlineAuthCheck->setChecked(false);
-        }
+    const bool rangeExpanded = m_beforeCharsSpin->value() > m_authorizedBefore ||
+                               m_afterCharsSpin->value() > m_authorizedAfter;
+    if (rangeExpanded) m_inlineAuthCheck->setChecked(false);
+    if (!m_inlineAuthCheck->isChecked() && (endpointChanged || rangeExpanded) && m_initial.inlineContextAuthorized) {
         m_inlineAuthHint->setText(QStringLiteral(
             "安全提示：服务地址已变更或上下文范围扩大，已自动取消原光标上下文授权；如需授权新服务，请手动重新勾选。"));
     } else {
         m_inlineAuthHint->setText(QStringLiteral("提示：可改键避开中文输入法冲突。建议仅在按下快捷键时发送光标附近的有限文本。"));
     }
+}
+
+void AiSettingsDialog::accept() {
+    const auto endpoint = m_endpointEdit->text().trimmed();
+    const bool required = m_enabledCheck->isChecked() || m_inlineAuthCheck->isChecked();
+    if (required || !endpoint.isEmpty()) {
+        if (AiSettings::normalizeEndpointKey(endpoint).isEmpty()) {
+            m_endpointEdit->setFocus();
+            QMessageBox::warning(this, tr("服务地址无效"), tr("请填写完整的 HTTP 或 HTTPS 地址，不能包含用户信息或片段。"));
+            return;
+        }
+        if (required && m_modelEdit->text().trimmed().isEmpty()) {
+            m_modelEdit->setFocus();
+            QMessageBox::warning(this, tr("模型名称为空"), tr("请填写模型名称。"));
+            return;
+        }
+    }
+    QDialog::accept();
 }
 
 AiSettings AiSettingsDialog::resultSettings() const {

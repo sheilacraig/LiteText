@@ -17,7 +17,7 @@
 namespace litetext {
 
 // Lightweight in-memory mock document for headless AI unit tests (zero QtWidgets/Scintilla needed!)
-class FakeDocument final : public IDocument {
+class FakeDocument : public IDocument {
 public:
     explicit FakeDocument(QByteArray bytes, QString path = {})
         : m_bytes(std::move(bytes)), m_path(std::move(path)) {}
@@ -187,6 +187,9 @@ private slots:
     }
 
     // Concurrent streaming verification (enables Sidebar Proposal + Chat + Phase 3 Dual-Model Comparison)
+    void test_session_lifetime_and_stream_limits();
+    void test_unstarted_session_survives_other_completion();
+
     void test_concurrent_ai_sessions_independent() {
         MockAiServer serverA;
         MockAiServer serverB;

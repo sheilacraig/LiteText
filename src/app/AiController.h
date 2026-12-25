@@ -1,7 +1,7 @@
 #pragma once
 
 #include "IEditorHost.h"
-#include "IUserInteraction.h"
+#include "IAiUserInteraction.h"
 #include "ai/AiTypes.h"
 #include "ai/client/AiRequestSession.h"
 #include "ai/client/AiService.h"
@@ -19,13 +19,15 @@ class AiController : public QObject {
     Q_OBJECT
 public:
     AiController(IEditorHost* host,
-                 IUserInteraction* ui,
+                 IAiUserInteraction* ui,
                  bool loadPersisted,
                  QObject* parent = nullptr);
     ~AiController() override;
 
-    void setUserInteraction(IUserInteraction* ui) { m_ui = ui; }
+    void setUserInteraction(IAiUserInteraction* ui) { m_ui = ui; }
     const AiSettings& settings() const { return m_settings; }
+    uint64_t settingsRevision() const { return m_settingsRevision; }
+    uint64_t templatesRevision() const { return m_templatesRevision; }
     void setSettings(const AiSettings& settings, bool persist = false);
     void setEnabled(bool enabled, bool persist = true);
 
@@ -69,13 +71,15 @@ private slots:
     void onInlineCancelled(uint64_t reqId);
 
 private:
-    IUserInteraction* interaction(bool interactive) const;
+    IAiUserInteraction* interaction(bool interactive) const;
 
     IEditorHost* m_host = nullptr;
-    IUserInteraction* m_ui = nullptr;
-    NullUserInteraction m_nullUi;
+    IAiUserInteraction* m_ui = nullptr;
+    mutable NullAiUserInteraction m_nullUi;
 
     AiSettings m_settings;
+    uint64_t m_settingsRevision = 0;
+    uint64_t m_templatesRevision = 0;
     QVector<AiTemplate> m_templates;
 
     // Lazily created shared AI network/provider service (zero overhead when AI is OFF)

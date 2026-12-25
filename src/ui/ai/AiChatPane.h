@@ -80,6 +80,7 @@ private:
 
     QPointer<AiRequestSession> m_session;
     QString m_activeEndpointKey;
+    quint64 m_endpointRevision = 0;
     struct Conversation {
         QVector<ChatMessage> messages;
         QString model;
@@ -96,6 +97,7 @@ private:
     QVector<ChatMessage> m_chatHistory;
     QString m_streamingReply;
     QString m_lastError;
+    QString m_sentInput;
     std::optional<AiRequestSnapshot> m_lastSnapshot;
     QString m_lastSnapshotPreview;
 

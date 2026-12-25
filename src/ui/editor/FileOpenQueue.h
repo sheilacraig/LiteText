@@ -16,9 +16,9 @@ class FileOpenQueue final : public QObject {
 public:
     explicit FileOpenQueue(DocumentManager* docs, QObject* parent = nullptr);
     ~FileOpenQueue() override;
-    void enqueue(const QString& path, bool interactive, const FileLimits& limits);
+    void enqueue(const QString& path, bool interactive, const FileLimits& limits, uint64_t reloadId = 0, uint64_t version = 0);
     void cancel();
-    bool busy() const { return m_worker.joinable() || !m_queue.isEmpty(); }
+    bool busy() const { return m_completing || m_worker.joinable() || !m_queue.isEmpty(); }
 
 signals:
     void progress(const QString& label);
@@ -29,11 +29,14 @@ private:
         QString path;
         bool interactive;
         FileLimits limits;
+        uint64_t reloadId;
+        uint64_t version;
     };
     void startNext();
     DocumentManager* m_docs;
     QQueue<Request> m_queue;
     std::thread m_worker;
+    bool m_completing = false;
     std::atomic<bool> m_cancelled{false};
 };
 } // namespace litetext

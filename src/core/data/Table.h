@@ -16,9 +16,12 @@ struct Export {
     Transform transform = Transform::Plain;
     int key = 0, other = 1, value = 2;
     QString argument;
+    bool escapeFormulas = false;
 };
 class Table {
   public:
+    static constexpr int maxFields = 65536;
+    static constexpr qint64 maxRecordBytes = 64 * 1024 * 1024;
     // 首行作为表头，order 始终保存原始记录号。排序、筛选不改变单元格的身份。
     QVector<int> order;
     Row header;
@@ -33,12 +36,12 @@ class Table {
     void resetRows();
     Row row(int id) const;
     QString cell(int id, int col) const;
-    void edit(int id, int col, const QString& text);
+    bool edit(int id, int col, const QString& text);
     bool filter(int col, const QRegularExpression& re, bool exclude, const Stop& stop);
     bool sort(int col, Sort mode, bool descending, const QString& format, const Stop& stop);
     bool fill(int col, int first, int count, const QString& pattern, qint64 start, qint64 step, const Stop& stop);
     bool write(const Export& spec, const PagedFile::Sink& sink, const Stop& stop, const Table* right = nullptr) const;
-    static QByteArray encode(const Row& row, char sep);
+    static QByteArray encode(const Row& row, char sep, bool escapeFormulas = false);
     static QString infer(const QString& source, const QString& sample);
     bool unchanged() const { return disk.path.isEmpty() || disk.unchanged(); }
     QString path() const { return disk.path; }

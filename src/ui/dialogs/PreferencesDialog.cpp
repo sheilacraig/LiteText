@@ -70,7 +70,6 @@ PreferencesDialog::PreferencesDialog(const AppSettings& current, QWidget* parent
     connect(aiPage, &AiShortcutsPrefsPage::openTemplateManagerRequested, this, &PreferencesDialog::openTemplateManagerRequested);
     addPage(aiPage);
 
-    populateAll(current);
     if (m_navList->count() > 0) {
         m_navList->setCurrentRow(0);
     }
@@ -85,6 +84,7 @@ void PreferencesDialog::applyTheme() {
 void PreferencesDialog::addPage(IPreferencesPage* page) {
     if (!page) return;
     page->setParent(m_pagesStack);
+    page->loadFromSettings(m_baseSettings);
     m_pages.push_back(page);
     m_pagesStack->addWidget(page);
     m_navList->addItem(new QListWidgetItem(page->icon(), page->title()));

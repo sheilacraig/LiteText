@@ -9,8 +9,8 @@ namespace litetext {
 class CredentialProtector {
 public:
     static bool isSupported();
-    static QString protectToBase64(const QString& plainText, const QString& description = QStringLiteral("LiteTextSecret"));
-    static QString unprotectFromBase64(const QString& cipherBase64);
+    static QString protectToBase64(const QString& plainText, const QString& endpoint);
+    static QString unprotectFromBase64(const QString& cipherBase64, const QString& endpoint);
 };
 
 } // namespace litetext

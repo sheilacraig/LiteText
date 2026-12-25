@@ -17,6 +17,10 @@ public:
         const IDocument& doc,
         ExtraFieldFlags authorizedExtras);
 
+    // 预览对话框仅从打开时的副本重新渲染消息，不再访问编辑器。
+    static void setSelectionExtras(AiRequestSnapshot& snapshot, const AiTemplate& tpl,
+                                   ExtraFieldFlags authorizedExtras);
+
     // Build a snapshot for sidebar chat (optional attached selection).
     static AiRequestSnapshot buildChatSnapshot(
         const AiSettings& settings,

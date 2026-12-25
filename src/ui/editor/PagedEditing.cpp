@@ -22,7 +22,7 @@ void ScintillaDocument::recordFormat(const EncodingInfo& encoding) {
 }
 
 void ScintillaDocument::lockPagedSave(bool lock) {
-    if (!m_pages || m_pages->saving == lock) return;
+    if (!m_view || !m_pages || m_pages->saving == lock) return;
     cancelPageTask();
     if (lock) m_pages->readOnly = isReadOnly();
     m_pages->saving = lock;
@@ -47,7 +47,7 @@ qint64 ScintillaDocument::indexedLines() const {
 }
 
 std::shared_ptr<const PagedFile> ScintillaDocument::pagedSnapshot() const {
-    if (!m_pages) return {};
+    if (!m_view || !m_pages) return {};
     auto snapshot = std::make_shared<PagedFile>(m_pages->file);
     if (m_view->send(SCI_GETMODIFY)) {
         const auto& a = m_pages->loaded;
@@ -112,11 +112,13 @@ void ScintillaDocument::cancelFileSearch() {
 void ScintillaDocument::cancelPageTask() {
     if (!m_pages) return;
     if (m_pages->stopTask) *m_pages->stopTask=true;
+    const bool moving = m_pages->moving;
     m_pages->moving=false;
     m_pages->searching=false;
+    if (moving) emit pageNavigationCancelled();
 }
 
-void ScintillaDocument::showPage(const PagedFile::Page& page) {
+void ScintillaDocument::showPage(const PagedFile::Page& page, bool navigation) {
     const bool ro = isReadOnly();
     m_pages->capturedMarks=false;
     m_pages->previousMarks.clear();
@@ -125,7 +127,9 @@ void ScintillaDocument::showPage(const PagedFile::Page& page) {
     m_pages->startsMidLine=page.startsMidLine;
     setPageLineOffset(page.start==0?0:page.lineOffset);
     m_view->send(SCI_SETREADONLY, 0);
-    setInitialContent(page.bytes, true);
+    resetVisibleText(page.bytes, true);
+    if (navigation) ++m_pageVersion;
+    else ++m_contentVersion;
     m_pages->loadedLines=lineCount();
     updatePageLineOffset();
     m_view->send(SCI_SETREADONLY, ro);
@@ -133,7 +137,10 @@ void ScintillaDocument::showPage(const PagedFile::Page& page) {
     m_view->send(SCI_SETENDATLASTLINE,page.start+page.bytes.size()==totalBytes());
     m_view->send(SCI_SETXOFFSET, 0);
     m_view->send(SCI_SETFIRSTVISIBLELINE, 0);
-    emit stateChanged();
+    if (!navigation) {
+        emit stateChanged();
+        emit selectionChanged();
+    }
 }
 
 void ScintillaDocument::navigate(PageAction action, qint64 target, const QByteArray& needle,
@@ -189,9 +196,15 @@ void ScintillaDocument::navigate(PageAction action, qint64 target, const QByteAr
                 }
             }
             if (*stop) return;
-            *page=snapshot->page(from,action==PageAction::Previous);
+            // 尾换行之后还有空行，必须从文件末尾向前取一页，保留上文。
+            const bool finalLine=byLine && from==snapshot->size && from>0;
+            *page=snapshot->page(from,finalLine || action==PageAction::Previous);
             if (page->error.isEmpty()) {
-                if (byLine) page->lineOffset=first-1;
+                if (finalLine) {
+                    const auto& bytes=page->bytes;
+                    const auto endings=bytes.count('\n')+bytes.count('\r')-bytes.count("\r\n");
+                    page->lineOffset=target-1-endings;
+                } else if (byLine) page->lineOffset=first-1;
                 else if (horizontalLine>=0) page->lineOffset=horizontalLine;
                 else page->lineOffset=snapshot->lineOffsetAt(idx,page->start,*stop);
             }
@@ -222,7 +235,7 @@ void ScintillaDocument::navigate(PageAction action, qint64 target, const QByteAr
         }
         const auto x=m_view->send(SCI_GETXOFFSET);
         m_pages->moving=true;
-        showPage(*page);
+        showPage(*page, true);
         if (action==PageAction::Scroll) {
             const auto row=target-1-page->lineOffset;
             m_view->send(SCI_GOTOLINE,row);
@@ -232,8 +245,12 @@ void ScintillaDocument::navigate(PageAction action, qint64 target, const QByteAr
             setByteSelection(match->start-page->start,match->end-page->start);
         } else if (action==PageAction::Horizontal) {
             emit horizontalReady(target);
-        } else if (action==PageAction::Previous) {
-            m_view->send(SCI_GOTOPOS,page->bytes.size());
+        } else if (action==PageAction::Previous || (action==PageAction::Line && page->lineOffset<target-1)) {
+            auto pos = page->bytes.size();
+            if (page->start + pos < totalBytes() && lineCount() > 1 &&
+                m_view->send(SCI_POSITIONFROMLINE, lineCount() - 1) == pos)
+                pos = m_view->send(SCI_GETLINEENDPOSITION, lineCount() - 2);
+            m_view->send(SCI_GOTOPOS, pos);
             m_view->send(SCI_SCROLLCARET);
         }
         m_pages->moving=false;
@@ -245,10 +262,11 @@ void ScintillaDocument::navigate(PageAction action, qint64 target, const QByteAr
 }
 
 void ScintillaDocument::pageUndo(bool redo) {
-    if (!m_pages || isReadOnly() || m_view->send(SCI_GETMODIFY)) return;
+    if (!m_pages || !m_view || m_batchEditing || m_pages->saving || isReadOnly() || m_view->send(SCI_GETMODIFY)) return;
     auto& from = redo ? m_pages->redo : m_pages->undo;
     auto& to = redo ? m_pages->undo : m_pages->redo;
     if (from.isEmpty()) return;
+    cancelPageTask();
     const auto& next = from.constLast().file;
     qint64 at = 0;
     for (int i = 0; i < std::min(next.pieces.size(), m_pages->file.pieces.size()); ++i) {
@@ -275,13 +293,14 @@ void ScintillaDocument::pageUndo(bool redo) {
 }
 
 bool ScintillaDocument::saveDiff(const QString& path) {
-    return m_pages && !m_pages->saving && !m_batchEditing && pagedSnapshot()->writeDiff(path);
+    return m_view && m_pages && !m_pages->saving && !m_batchEditing && pagedSnapshot()->writeDiff(path);
 }
 
 bool ScintillaDocument::loadDiff(const QString& path) {
     if (!m_pages || m_pages->saving || m_batchEditing || isModified() || isReadOnly()) return false;
     auto next = m_pages->file;
     if (!next.readDiff(path)) return false;
+    cancelPageTask();
     const auto first = next.page(0);
     if (!first.error.isEmpty()) return false;
     m_pages->undo.append({m_pages->file,m_marks.spans()});
@@ -318,7 +337,6 @@ bool ScintillaDocument::applyPagedFileEdit(PagedFile next) {
     m_pages->dirty = !m_pages->file.matchesOriginalDisk();
     buildIndex();
     showPage(page);
-    emit selectionChanged();
     return true;
 }
 } // namespace litetext

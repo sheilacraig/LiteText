@@ -6,3 +6,4 @@ third_party/
 *.log
 .vs/
 CMakeUserPresets.json
+sample_bigfiles/

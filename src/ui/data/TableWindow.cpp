@@ -1,10 +1,9 @@
 #include "DataTools.h"
-#include "core/data/Table.h"
+#include "TableGrid.h"
 #include "core/io/FileIO.h"
 #include "core/document/IEditorView.h"
 #include "core/async/SerialTaskQueue.h"
 #include "ui/MainWindow.h"
-#include <QAbstractTableModel>
 #include <QFileDialog>
 #include <QInputDialog>
 #include <QMessageBox>
@@ -22,54 +21,9 @@
 
 namespace litetext::data {
 namespace {
-class Grid final : public QAbstractTableModel {
-  public:
-    Table table;
-    bool dirty = false, locked = true;
-    mutable int previous = -1;
-    mutable Row cache;
-    void reset(Table value) {
-        beginResetModel();
-        previous = -1;
-        table = std::move(value);
-        endResetModel();
-    }
-    int rowCount(const QModelIndex& p = {}) const override { return p.isValid() ? 0 : int(table.order.size()); }
-    int columnCount(const QModelIndex& p = {}) const override { return p.isValid() ? 0 : int(table.header.size()); }
-    QVariant headerData(int i, Qt::Orientation axis, int role) const override {
-        if (role != Qt::DisplayRole)
-            return {};
-        if (axis == Qt::Horizontal)
-            return table.header.value(i);
-        return table.order.value(i) + 1;
-    }
-    QVariant data(const QModelIndex& idx, int role) const override {
-        if (!idx.isValid() || (role != Qt::DisplayRole && role != Qt::EditRole && role != Qt::ToolTipRole))
-            return {};
-        try {
-            int id = table.order.at(idx.row());
-            if (previous != id) {
-                cache = table.row(id);
-                previous = id;
-            }
-            return cache.value(idx.column());
-        } catch (...) {
-            return QString("读取失败，请重新打开");
-        }
-    }
-    Qt::ItemFlags flags(const QModelIndex& idx) const override {
-        auto f = QAbstractTableModel::flags(idx);
-        return locked ? f : f | Qt::ItemIsEditable;
-    }
-    bool setData(const QModelIndex& idx, const QVariant& v, int role) override {
-        if (locked || role != Qt::EditRole || !idx.isValid())
-            return false;
-        table.edit(table.order.at(idx.row()), idx.column(), v.toString());
-        previous = -1;
-        dirty = true;
-        emit dataChanged(idx, idx);
-        return true;
-    }
+struct ExportGuard {
+    ExportGuard() { beginBackgroundDiskWrite(); }
+    ~ExportGuard() { endBackgroundDiskWrite(); }
 };
 struct Preview {
     std::mutex mutex;
@@ -78,7 +32,8 @@ struct Preview {
 class Sheet final : public QDialog {
     MainWindow* host;
     QTableView* grid = new QTableView(this);
-    Grid model;
+    TableGrid model;
+    QAction* escapeFormulas = nullptr;
     QLabel* state = new QLabel(this);
     QPushButton* cancel = new QPushButton("取消任务", this);
     QWidget* tools = new QWidget(this);
@@ -248,6 +203,7 @@ class Sheet final : public QDialog {
     }
     void output(Transform op, bool back = false, bool pick = false) {
         Export spec;
+        spec.escapeFormulas = !back && escapeFormulas->isChecked();
         spec.key = column();
         spec.transform = op;
         spec.separator = model.table.separator;
@@ -309,7 +265,9 @@ class Sheet final : public QDialog {
                     return;
             }
             for (int i = 0; i < host->tabCount(); ++i) {
-                const auto open = host->viewAt(i)->document()->filePath();
+                const auto* view = host->viewAt(i);
+                if (!view || !view->document()) continue;
+                const auto open = view->document()->filePath();
                 if (!open.isEmpty() && FileIO::canonicalPathKey(path) == FileIO::canonicalPathKey(open)) {
                     state->setText("导出目标已在编辑器打开，请另选路径");
                     return;
@@ -329,9 +287,12 @@ class Sheet final : public QDialog {
             return;
         auto bytes = std::make_shared<QByteArray>();
         const auto expected = FileIO::queryDiskMeta(path);
+        // 排队时即登记写入，任务取消或异常退出时也能释放计数。
+        auto guard = back ? nullptr : std::make_shared<ExportGuard>();
         job(
             "正在流式导出…",
             [=](Table& t, const Stop& s) {
+                (void)guard;
                 Table right;
                 if (!other.isEmpty() &&
                     (!right.open(other, other.endsWith(".tsv", Qt::CaseInsensitive) ? '\t' : ',', s) ||
@@ -377,6 +338,7 @@ class Sheet final : public QDialog {
   public:
     Sheet(MainWindow* w, const QString& path, bool active) : QDialog(w), host(w), current(active) {
         setWindowTitle("表格 · " + (active ? QString("当前文档") : path));
+        state->setTextFormat(Qt::PlainText);
         resize(1080, 640);
         auto* layout = new QVBoxLayout(this);
         bar->setContentsMargins(0, 0, 0, 0);
@@ -430,6 +392,9 @@ class Sheet final : public QDialog {
             exportMenu->addAction(title, this, [this, index] { output(Transform(index)); });
             ++index;
         }
+        exportMenu->addSeparator();
+        escapeFormulas = exportMenu->addAction("导出时为疑似公式添加单引号");
+        escapeFormulas->setCheckable(true);
         auto* statistics = new QPushButton("统计当前列", tools);
         bar->addWidget(statistics);
         connect(statistics, &QPushButton::clicked, this, [this] { stats(); });
@@ -444,11 +409,41 @@ class Sheet final : public QDialog {
         });
         char sep = path.endsWith(".tsv", Qt::CaseInsensitive) ? '\t' : ',';
         if (current) {
-            auto* doc = w->currentView()->document();
+            auto* view = w->currentView();
+            auto* doc = view ? view->document() : nullptr;
+            if (!doc) return;
             docId = doc->docId();
             version = doc->contentVersion();
-            auto bytes = doc->allBytes();
-            job("正在读取原文…", [bytes, sep](Table& t, const Stop& s) { return t.parse(bytes, sep, s); });
+            tools->setEnabled(false);
+            state->setText("正在读取原文…");
+            stop = std::make_shared<Stop>(false);
+            auto bytes = std::make_shared<QByteArray>();
+            const auto total = doc->byteLength();
+            bytes->reserve(total);
+            connect(&poll, &QTimer::timeout, this, [this, bytes, total, sep] {
+                auto* view = host->currentView();
+                auto* doc = view ? view->document() : nullptr;
+                const auto n = std::min<qint64>(1024 * 1024, total - bytes->size());
+                if (stop && !*stop && doc && doc->docId() == docId && !doc->isApplyingReplacement() &&
+                    doc->contentVersion() == version && doc->byteLength() == total) {
+                    auto part = doc->readRange(bytes->size(), n);
+                    if (part.size() == n) {
+                        bytes->append(part);
+                        if (bytes->size() < total) return;
+                        poll.stop();
+                        stop.reset();
+                        job("正在解析原文…", [bytes, sep](Table& t, const Stop& s) {
+                            return t.parse(std::move(*bytes), sep, s);
+                        });
+                        return;
+                    }
+                }
+                poll.stop();
+                stop.reset();
+                cancel->setEnabled(false);
+                state->setText("读取已取消或原文已变化");
+            });
+            poll.start(0);
         } else {
             auto snapshot = std::make_shared<Preview>();
             setProperty("loading", true);
@@ -488,7 +483,10 @@ class Sheet final : public QDialog {
 };
 } // namespace
 void showTable(MainWindow* w, const QString& path, bool current) {
-    if (current && (!w->currentView() || w->currentView()->document()->isPaged())) {
+    if (!w) return;
+    auto* view = w->currentView();
+    auto* doc = view ? view->document() : nullptr;
+    if (current && (!doc || doc->isPaged() || doc->isApplyingReplacement())) {
         QMessageBox::information(w, "表格", "请用「打开 CSV/TSV」直接选择大文件。");
         return;
     }

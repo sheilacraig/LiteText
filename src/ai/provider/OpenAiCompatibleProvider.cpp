@@ -100,7 +100,9 @@ bool OpenAiCompatibleProvider::parseSseDataPayload(const QByteArray& dataPayload
     const QJsonArray choices = root.value(QStringLiteral("choices")).toArray();
     // 用量统计帧没有正文，不能把其他损坏的帧也当作可忽略的统计帧。
     if (choices.isEmpty()) {
-        return root.value(QStringLiteral("choices")).isArray() && root.value(QStringLiteral("usage")).isObject();
+        return root.value(QStringLiteral("choices")).isArray() &&
+               (root.value("usage").isObject() || root.value("prompt_filter_results").isArray() ||
+                root.value("prompt_annotations").isArray());
     }
     if (!choices.first().isObject()) return false;
     const QJsonObject choice0 = choices.first().toObject();
@@ -138,12 +140,11 @@ bool OpenAiCompatibleProvider::parseNonStreamBody(const QByteArray& rawBody,
     if (choices.isEmpty()) return false;
 
     const QJsonObject choice0 = choices.first().toObject();
-    if (outFinishReason) {
-        const QJsonValue fr = choice0.value(QStringLiteral("finish_reason"));
-        *outFinishReason = (!fr.isNull() && !fr.isUndefined()) ? fr.toString().trimmed() : QString();
-    }
-    const QJsonObject msg = choice0.value(QStringLiteral("message")).toObject();
-    outFullText = msg.value(QStringLiteral("content")).toString();
+    const auto reason = choice0.value("finish_reason");
+    const auto content = choice0.value("message").toObject().value("content");
+    if (!reason.isString() || reason.toString().trimmed().isEmpty() || !content.isString()) return false;
+    if (outFinishReason) *outFinishReason = reason.toString().trimmed();
+    outFullText = content.toString();
     return true;
 }
 

@@ -4,6 +4,7 @@
 #include "core/io/PagedFile.h"
 #include "core/document/FileMetadata.h"
 #include "core/document/IDocument.h"
+#include "core/document/IPagedDocument.h"
 #include "core/document/ISearchableDocument.h"
 #include "core/storage/DraftStore.h"
 #include "core/storage/TextMarks.h"
@@ -26,7 +27,7 @@ namespace litetext {
 // 文档缓冲区保留样式存储，语言切换无需重建正文或撤销历史。
 // Separated from ScintillaEditorView so multiple views (Phase 2 Split View) can bind
 // to the same std::shared_ptr<ScintillaDocument>, and consumers depend on IDocument / ISearchableDocument.
-class ScintillaDocument : public QObject, public IDocument, public ISearchableDocument {
+class ScintillaDocument : public QObject, public IDocument, public IPagedDocument, public ISearchableDocument {
     Q_OBJECT
 public:
     explicit ScintillaDocument(QObject* parent = nullptr);
@@ -46,6 +47,7 @@ public:
     // IDocument
     uint64_t docId() const override { return m_docId; }
     uint64_t contentVersion() const override { return m_contentVersion; }
+    uint64_t viewVersion() const override { return m_contentVersion + m_pageVersion; }
     TextLanguage languageSelection() const override { return m_languageSelection; }
     TextLanguage effectiveLanguage() const override {
         return m_languageSelection == TextLanguage::Automatic ? m_detectedLanguage : m_languageSelection;
@@ -87,6 +89,7 @@ public:
     QByteArray lineBytes(int64_t lineIndex) const override;
     bool streamAllBytes(const std::function<bool(const char* data, int len)>& writeChunk) const override;
     SelectionRange selection() const override;
+    SelectionRange selectionGeometry() const;
 
     bool replaceRange(int64_t startByte,
                       int64_t endByte,
@@ -122,7 +125,7 @@ public:
     PreflightResult loadFromFile(const QString& path, const FileLimits& limits = FileLimits{});
     PreflightResult attachLoadedFile(const QString& path, const PreflightResult& pre, intptr_t docPointer);
     SaveResult saveToFile(const QString& targetPath, bool checkExternalModification);
-    void acceptSavedSnapshot(const QString& path, const FileDiskMeta& meta, uint64_t savedVersion);
+    bool acceptSavedSnapshot(const QString& path, const FileDiskMeta& meta, uint64_t savedVersion);
     void loadDraftContent(const QByteArray& utf8, const DraftEntry& entry);
     void setInitialContent(const QByteArray& utf8, bool markClean);
 
@@ -138,6 +141,7 @@ public:
     }
     uint64_t lastSavedDraftVersion() const { return m_lastSavedDraftVersion; }
     void markDraftPersisted(uint64_t version);
+    void flushDraftMarks(std::function<void(bool)> done);
     bool isDraftSynced() const {
         return isUntitled() && !m_draftId.isEmpty() && m_lastSavedDraftVersion == m_contentVersion;
     }
@@ -157,6 +161,7 @@ public:
 
 signals:
     void pageStatus(const QString& message);
+    void pageNavigationCancelled();
     void fileMatchReady(qint64 start, qint64 end);
     void horizontalReady(qint64 position);
     void backingDocumentReset();
@@ -166,6 +171,7 @@ signals:
     void languageChanged();
     void longLineModeChanged();
     void markLayoutChanged();
+    void draftMarksSettled(bool ok);
 
 private:
     struct Pages {
@@ -205,7 +211,7 @@ private:
     QString draftRevision();
     void loadMarks();
     void renderMarks();
-    void persistMarks();
+    void persistMarks(bool detaching = false);
     void writeMarks(const TextMarks::Spans& spans, bool isCurrent=true);
     void marksEdited();
     void trackSplice(int type,qint64 pos,qint64 length);
@@ -214,7 +220,8 @@ private:
     void buildIndex();
     void setPageLineOffset(qint64 offset);
     void updatePageLineOffset();
-    void showPage(const PagedFile::Page& page);
+    void resetVisibleText(const QByteArray& utf8, bool markClean);
+    void showPage(const PagedFile::Page& page, bool navigation = false);
     void pageUndo(bool redo);
     void recordFormat(const EncodingInfo& format);
     QVector<QPair<EncodingInfo, EncodingInfo>> m_formats;
@@ -225,7 +232,6 @@ private:
         QByteArray selectedBytes;
         QByteArray columnBytes;
     };
-    SelectionRange selectionGeometry() const;
     void advanceMetricsSnapshot();
     bool metricsAreCurrent(const MetricsRequest& request) const;
     void applyEolModeToView(EolStyle eol);
@@ -251,6 +257,7 @@ private:
 
     uint64_t m_docId = 0;
     uint64_t m_contentVersion = 1;
+    uint64_t m_pageVersion = 0;
     QString m_filePath;
     QString m_untitledName;
     QString m_draftId;

@@ -15,6 +15,7 @@ struct Query {
 struct Hit {
     qsizetype pos = 0, len = 0, line = 1;
     QString before, after;
+    qint64 byteStart = -1, byteEnd = -1;
 };
 struct Edit {
     qint64 start, end;
@@ -44,6 +45,7 @@ Source loadText(const QString& path, const std::atomic<bool>& stop);
 QString expandReplacement(const QString& value, const QRegularExpressionMatch& match, QString& error);
 bool compileFilter(const Query& query, CompiledFilter& out, QString& error);
 bool matchFilter(QStringView line, const CompiledFilter& levels, bool any, QString& error);
+void indexHitOffsets(const QString& text, QVector<Hit>& hits, const std::atomic<bool>& stop);
 Result analyze(const QString& text, const Query& query, const std::atomic<bool>& stop, int limit = 5000,
                const QSet<int>& skipped = {}, RegexPreview* preview = nullptr);
 QString formatText(const QString& text, bool xml, QString& error,
@@ -57,5 +59,6 @@ struct FilePreview {
 };
 void scanDirectory(const QString& dir, const QStringList& masks, const QStringList& exclude, const Query& query,
                    const std::atomic<bool>& stop, const std::function<void(FilePreview)>& publish);
-QString applyFile(const FilePreview& file, const Query& query, const QSet<int>& skipped, const std::atomic<bool>& stop);
+QString applyFile(const FilePreview& file, const Query& query, const QSet<int>& skipped, const std::atomic<bool>& stop,
+                  const std::atomic<bool>* opened = nullptr);
 } // namespace litetext::data

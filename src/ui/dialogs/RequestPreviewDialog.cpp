@@ -19,14 +19,13 @@ RequestPreviewDialog::RequestPreviewDialog(const AiSettings& settings,
                                            const IDocument& doc,
                                            QWidget* parent)
     : QDialog(parent),
-      m_settings(settings),
       m_template(tpl),
-      m_doc(doc) {
+      m_snapshot(AiRequestBuilder::buildSelectionSnapshot(settings, tpl, doc, ExtraField::None)) {
     setWindowTitle(QStringLiteral("发送前请求预览与字段授权 - %1").arg(tpl.name));
     setWindowIcon(AppIcons::get(IconId::PreviewEye));
     resize(620, 480);
 
-    m_requestedExtras = AiTemplateStore::detectExtraFields(tpl);
+    m_requestedExtras = m_snapshot.requestedExtras;
     m_authorizedExtras = ExtraField::None; // Extra fields ALWAYS start unchecked (explicit consent)
 
     auto* root = new QVBoxLayout(this);
@@ -86,7 +85,7 @@ RequestPreviewDialog::RequestPreviewDialog(const AiSettings& settings,
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     root->addWidget(buttons);
 
-    rebuildPreview();
+    m_previewEdit->setPlainText(m_snapshot.buildHumanPreview());
 }
 
 void RequestPreviewDialog::rebuildPreview() {
@@ -96,7 +95,7 @@ void RequestPreviewDialog::rebuildPreview() {
     if (m_cursorContextCheck && m_cursorContextCheck->isChecked()) auth |= ExtraField::CursorContext;
 
     m_authorizedExtras = auth;
-    m_snapshot = AiRequestBuilder::buildSelectionSnapshot(m_settings, m_template, m_doc, m_authorizedExtras);
+    AiRequestBuilder::setSelectionExtras(m_snapshot, m_template, m_authorizedExtras);
     m_previewEdit->setPlainText(m_snapshot.buildHumanPreview());
 }
 

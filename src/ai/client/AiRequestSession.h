@@ -1,4 +1,5 @@
 #pragma once
+#include <memory>
 
 #include "ai/AiTypes.h"
 
@@ -28,7 +29,7 @@ public:
                      AiRequestSnapshot snapshot,
                      AiSettings settings,
                      bool stream,
-                     const IAiProvider* provider,
+                     std::shared_ptr<const IAiProvider> provider,
                      NetworkManagerGetter namGetter,
                      QObject* parent = nullptr);
     ~AiRequestSession() override;
@@ -58,6 +59,7 @@ private slots:
     void onTimeout();
 
 private:
+    void responseTooLarge();
     void processSseBuffer(bool flushTail);
     void cleanupReply();
 
@@ -68,13 +70,18 @@ private:
     int m_tokenCount = 0;
     AiSettings m_settings;
     bool m_expectStream = true;
-    const IAiProvider* m_provider = nullptr;
+    std::shared_ptr<const IAiProvider> m_provider = nullptr;
     NetworkManagerGetter m_namGetter;
 
     QPointer<QNetworkReply> m_reply;
     QTimer m_timeoutTimer;
 
+    bool m_started = false;
+    bool m_processing = false;
+    bool m_finishPending = false;
     bool m_active = false;
+    bool m_checkedBom = false;
+    qsizetype m_scanFrom = 0;
     bool m_sawSseData = false;
     bool m_sawDoneMarker = false;
     QString m_finishReason;

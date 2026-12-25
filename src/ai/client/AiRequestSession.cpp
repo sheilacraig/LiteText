@@ -36,7 +36,7 @@ AiRequestSession::AiRequestSession(uint64_t requestId,
                                    AiRequestSnapshot snapshot,
                                    AiSettings settings,
                                    bool stream,
-                                   const IAiProvider* provider,
+                                   std::shared_ptr<const IAiProvider> provider,
                                    NetworkManagerGetter namGetter,
                                    QObject* parent)
     : QObject(parent),
@@ -44,7 +44,7 @@ AiRequestSession::AiRequestSession(uint64_t requestId,
       m_snapshot(std::move(snapshot)),
       m_settings(std::move(settings)),
       m_expectStream(stream),
-      m_provider(provider),
+      m_provider(std::move(provider)),
       m_namGetter(std::move(namGetter)) {
     m_timeoutTimer.setSingleShot(true);
     connect(&m_timeoutTimer, &QTimer::timeout, this, &AiRequestSession::onTimeout);
@@ -59,22 +59,23 @@ AiRequestSession::~AiRequestSession() {
 }
 
 bool AiRequestSession::start() {
-    if (m_active) return false;
+    if (m_started) return false;
+    m_started = true;
+    QPointer<AiRequestSession> self(this);
 
     if (!m_settings.enabled) {
         emit failed(m_requestId, AiErrorKind::Disabled,
                     QStringLiteral("AI 功能当前已关闭，未发送任何请求。"), {});
-        emit completed();
+        if (self) emit completed();
         return false;
     }
 
     const QString snapUrl = m_snapshot.endpointUrl.trimmed();
     const QString settingsUrl = m_settings.endpointUrl.trimmed();
-    const QUrl url(snapUrl);
-    if (!url.isValid() || (url.scheme() != QStringLiteral("http") && url.scheme() != QStringLiteral("https"))) {
-        emit failed(m_requestId, AiErrorKind::NetworkError,
-                    QStringLiteral("服务地址无效：%1").arg(m_snapshot.endpointUrl), {});
-        emit completed();
+    if (!m_snapshot.validationError.isEmpty() || AiSettings::normalizeEndpointKey(snapUrl).isEmpty()) {
+        emit failed(m_requestId, AiErrorKind::InvalidResponse, m_snapshot.validationError.isEmpty()
+                    ? QStringLiteral("服务地址无效，请检查地址、主机和用户信息。") : m_snapshot.validationError, {});
+        if (self) emit completed();
         return false;
     }
 
@@ -83,14 +84,14 @@ bool AiRequestSession::start() {
         emit failed(m_requestId, AiErrorKind::EndpointMismatch,
                     QStringLiteral("当前 AI 服务地址已变更，为防止 API Key 错发至旧服务地址，已阻止本次请求，请重新发起请求。"),
                     {});
-        emit completed();
+        if (self) emit completed();
         return false;
     }
 
     if (!m_provider || !m_namGetter) {
         emit failed(m_requestId, AiErrorKind::InvalidResponse,
                     QStringLiteral("AI 协议适配器未初始化。"), {});
-        emit completed();
+        if (self) emit completed();
         return false;
     }
 
@@ -98,7 +99,7 @@ bool AiRequestSession::start() {
     if (!nam) {
         emit failed(m_requestId, AiErrorKind::NetworkError,
                     QStringLiteral("网络模块初始化失败。"), {});
-        emit completed();
+        if (self) emit completed();
         return false;
     }
 
@@ -114,6 +115,7 @@ bool AiRequestSession::start() {
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     const QByteArray payload = m_provider->serializeRequestBody(m_snapshot, m_expectStream);
     m_reply = nam->post(req, payload);
+    m_reply->setReadBufferSize(256 * 1024);
 
     connect(m_reply, &QNetworkReply::readyRead, this, &AiRequestSession::onReadyRead);
     connect(m_reply, &QNetworkReply::finished, this, &AiRequestSession::onReplyFinished);
@@ -125,6 +127,7 @@ bool AiRequestSession::start() {
 }
 
 void AiRequestSession::cancel() {
+    QPointer<AiRequestSession> self(this);
     if (!m_active) return;
 
     // Invalidate FIRST so any re-entrant or queued network signals immediately drop
@@ -133,7 +136,7 @@ void AiRequestSession::cancel() {
     cleanupReply();
 
     emit cancelled(m_requestId);
-    emit completed();
+    if (self) emit completed();
 }
 
 void AiRequestSession::cleanupReply() {
@@ -150,6 +153,7 @@ void AiRequestSession::cleanupReply() {
 }
 
 void AiRequestSession::onTimeout() {
+    QPointer<AiRequestSession> self(this);
     if (!m_active) return;
     const QString partial = m_accumulatedText;
     m_active = false;
@@ -157,42 +161,68 @@ void AiRequestSession::onTimeout() {
 
     emit failed(m_requestId, AiErrorKind::Timeout,
                 QStringLiteral("请求超时，原服务地址未变更，可重试。"), partial);
-    emit completed();
+    if (self) emit completed();
+}
+
+namespace {
+constexpr qsizetype kMaxResponseBytes = 8 * 1024 * 1024;
+constexpr qsizetype kMaxTextChars = kMaxResponseBytes / sizeof(QChar);
+}
+
+void AiRequestSession::responseTooLarge() {
+    QPointer<AiRequestSession> self(this);
+    m_active = false;
+    m_timeoutTimer.stop();
+    cleanupReply();
+    emit failed(m_requestId, AiErrorKind::InvalidResponse, QStringLiteral("模型响应过大，已停止接收。"), {});
+    if (self) emit completed();
 }
 
 void AiRequestSession::onReadyRead() {
-    if (!m_active || !m_reply) return;
-
-    const QByteArray chunk = m_reply->readAll();
-    if (chunk.isEmpty()) return;
-
-    // Reset inactivity timeout while streaming arrives
-    if (m_timeoutTimer.isActive()) {
-        m_timeoutTimer.start();
+    if (!m_active || !m_reply || m_processing) return;
+    QPointer<AiRequestSession> self(this);
+    m_processing = true;
+    // 使用请求发出时的总期限，服务端心跳不能让请求永久存活。
+    while (m_reply && m_reply->bytesAvailable() > 0) {
+        const auto chunk = m_reply->read(64 * 1024);
+        if (chunk.isEmpty()) break;
+        if (m_sawDoneMarker) continue;
+        if (m_rawBuffer.size() + chunk.size() > kMaxResponseBytes) return responseTooLarge();
+        m_rawBuffer += chunk;
+        if (!m_checkedBom) {
+            const QByteArray bom = QByteArray::fromHex("efbbbf");
+            if (m_rawBuffer.size() < 3 && bom.startsWith(m_rawBuffer)) continue;
+            if (m_rawBuffer.startsWith(bom)) m_rawBuffer.remove(0, 3);
+            m_checkedBom = true;
+        }
+        const int status = m_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (m_expectStream && status >= 200 && status < 300) processSseBuffer(false);
+        if (!self || !m_active) return;
     }
-
-    m_rawBuffer.append(chunk);
-    const int status = m_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    if (m_expectStream && status >= 200 && status < 300) {
-        processSseBuffer(false);
+    m_processing = false;
+    if (m_finishPending) {
+        m_finishPending = false;
+        onReplyFinished();
     }
 }
 
 void AiRequestSession::processSseBuffer(bool flushTail) {
+    QPointer<AiRequestSession> self(this);
     // 兼容请求流式输出却返回普通 JSON 的服务。未确定协议前不能按行消费原始响应。
     if (!m_sawSseData) {
         const auto head = QByteArrayView(m_rawBuffer).trimmed();
         if (head.isEmpty() || head.startsWith('{') || head.startsWith('[')) return;
     }
+    qsizetype consumed = 0;
     while (m_active) {
-        int nl = m_rawBuffer.indexOf('\n');
+        qsizetype nl = m_rawBuffer.indexOf('\n', m_scanFrom);
         if (nl < 0) {
-            if (!flushTail || m_rawBuffer.isEmpty()) break;
+            if (!flushTail || consumed == m_rawBuffer.size()) break;
             nl = m_rawBuffer.size();
         }
-
-        QByteArray line = m_rawBuffer.left(nl);
-        m_rawBuffer.remove(0, nl < m_rawBuffer.size() ? nl + 1 : nl);
+        QByteArray line = m_rawBuffer.mid(consumed, nl - consumed);
+        consumed = std::min(nl + 1, m_rawBuffer.size());
+        m_scanFrom = consumed;
         if (line.endsWith('\r')) line.chop(1);
 
         if (line.isEmpty() || line.startsWith(':') || line.startsWith("event:") ||
@@ -212,43 +242,50 @@ void AiRequestSession::processSseBuffer(bool flushTail) {
             cleanupReply();
             emit failed(m_requestId, valid ? AiErrorKind::HttpError : AiErrorKind::InvalidResponse,
                         reason, m_accumulatedText);
-            emit completed();
+            if (self) emit completed();
             return;
         }
         collectConfidence(data);
         if (parsed.isDoneMarker) {
             m_sawDoneMarker = true;
-            continue;
+            m_rawBuffer.clear();
+            m_scanFrom = 0;
+            return;
         }
         if (!parsed.finishReason.isEmpty()) {
             m_finishReason = parsed.finishReason;
         }
         if (!parsed.deltaText.isEmpty()) {
+            if (m_accumulatedText.size() + parsed.deltaText.size() > kMaxTextChars) return responseTooLarge();
             m_accumulatedText += parsed.deltaText;
-            if (m_active) {
-                emit deltaReceived(m_requestId, parsed.deltaText);
-            }
+            emit deltaReceived(m_requestId, parsed.deltaText);
+            if (!self || !m_active) return;
         }
     }
+    if (consumed) m_rawBuffer.remove(0, consumed);
+    m_scanFrom = m_rawBuffer.size();
 }
 
 void AiRequestSession::onReplyFinished() {
+    QPointer<AiRequestSession> self(this);
     if (!m_active || !m_reply) return;
 
-    m_timeoutTimer.stop();
-    const QByteArray tail = m_reply->readAll();
-    if (!tail.isEmpty()) {
-        m_rawBuffer.append(tail);
+    if (m_processing) {
+        m_finishPending = true;
+        return;
     }
-
+    onReadyRead();
+    if (!self || !m_active || !m_reply) return;
+    m_timeoutTimer.stop();
     const int httpStatus = m_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QNetworkReply::NetworkError netErr = m_reply->error();
     const QString netErrStr = m_reply->errorString();
     const QByteArray remainingRaw = m_rawBuffer;
 
-    if (m_expectStream && httpStatus >= 200 && httpStatus < 300) {
+    if (netErr == QNetworkReply::NoError && m_expectStream && httpStatus >= 200 && httpStatus < 300) {
+        m_processing = true;
         processSseBuffer(true);
-        if (!m_active) {
+        if (!self || !m_active) {
             // Inline SSE error already emitted terminal failure & cleaned up
             return;
         }
@@ -261,7 +298,7 @@ void AiRequestSession::onReplyFinished() {
     if (httpStatus >= 300 && httpStatus < 400) {
         emit failed(m_requestId, AiErrorKind::EndpointMismatch,
                     QStringLiteral("已阻止模型服务重定向（HTTP %1）。请核对并配置最终服务地址。").arg(httpStatus), {});
-        emit completed();
+        if (self) emit completed();
         return;
     }
 
@@ -269,7 +306,7 @@ void AiRequestSession::onReplyFinished() {
         emit failed(m_requestId, AiErrorKind::InvalidApiKey,
                     QStringLiteral("模型服务鉴权失败（HTTP %1），请检查 API Key。").arg(httpStatus),
                     fullText);
-        emit completed();
+        if (self) emit completed();
         return;
     }
     if (httpStatus >= 400) {
@@ -279,7 +316,7 @@ void AiRequestSession::onReplyFinished() {
                         .arg(httpStatus)
                         .arg(detail.isEmpty() ? QString() : QStringLiteral("：") + detail),
                     fullText);
-        emit completed();
+        if (self) emit completed();
         return;
     }
     if (netErr != QNetworkReply::NoError) {
@@ -289,7 +326,7 @@ void AiRequestSession::onReplyFinished() {
                         ? QStringLiteral("连接中断，回复可能被截断（未自动写入正文）：%1").arg(netErrStr)
                         : QStringLiteral("无法连接模型服务（未切换原服务地址）：%1").arg(netErrStr),
                     fullText);
-        emit completed();
+        if (self) emit completed();
         return;
     }
 
@@ -307,25 +344,25 @@ void AiRequestSession::onReplyFinished() {
                         QStringLiteral("模型回复被截断（finish_reason=%1），半段结果未标记为完成，禁止直接替换原文。")
                             .arg(m_finishReason),
                         fullText);
-            emit completed();
+            if (self) emit completed();
             return;
         }
         if (!m_sawDoneMarker && m_finishReason.isEmpty()) {
             emit failed(m_requestId, AiErrorKind::TruncatedResponse,
                         QStringLiteral("流式回复中途截断（未收到结束标记），半段结果未自动写入。"),
                         fullText);
-            emit completed();
+            if (self) emit completed();
             return;
         }
         if (fullText.trimmed().isEmpty()) {
             emit failed(m_requestId, AiErrorKind::InvalidResponse,
                         QStringLiteral("模型服务未返回有效正文（空回复），禁止覆盖或删除原文。"),
                         {});
-            emit completed();
+            if (self) emit completed();
             return;
         }
         emit finished(m_requestId, fullText);
-        emit completed();
+        if (self) emit completed();
         return;
     }
 
@@ -334,26 +371,28 @@ void AiRequestSession::onReplyFinished() {
     QString nonStreamError;
     collectConfidence(remainingRaw);
     if (m_provider->parseNonStreamBody(remainingRaw, nonStreamText, &nonStreamFinishReason, &nonStreamError)) {
+        if (nonStreamText.size() > kMaxTextChars) return responseTooLarge();
         if (!nonStreamText.trimmed().isEmpty()) {
             emit deltaReceived(m_requestId, nonStreamText);
+            if (!self) return;
         }
         if (isTruncatedReason(nonStreamFinishReason)) {
             emit failed(m_requestId, AiErrorKind::TruncatedResponse,
                         QStringLiteral("模型回复被截断（finish_reason=%1），半段结果未标记为完成，禁止直接替换原文。")
                             .arg(nonStreamFinishReason),
                         nonStreamText);
-            emit completed();
+            if (self) emit completed();
             return;
         }
         if (nonStreamText.trimmed().isEmpty()) {
             emit failed(m_requestId, AiErrorKind::InvalidResponse,
                         QStringLiteral("模型服务未返回有效正文（空回复），禁止覆盖或删除原文。"),
                         {});
-            emit completed();
+            if (self) emit completed();
             return;
         }
         emit finished(m_requestId, nonStreamText);
-        emit completed();
+        if (self) emit completed();
         return;
     }
 
@@ -361,13 +400,13 @@ void AiRequestSession::onReplyFinished() {
         emit failed(m_requestId, AiErrorKind::HttpError,
                     QStringLiteral("模型服务返回错误：%1").arg(nonStreamError),
                     fullText);
-        emit completed();
+        if (self) emit completed();
         return;
     }
 
     emit failed(m_requestId, AiErrorKind::InvalidResponse,
                 QStringLiteral("无法解析模型服务返回的数据格式。"), fullText);
-    emit completed();
+    if (self) emit completed();
 }
 
 } // namespace litetext

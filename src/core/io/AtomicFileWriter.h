@@ -3,6 +3,7 @@
 #include "core/document/FileMetadata.h"
 
 #include <QByteArray>
+#include <QFileDevice>
 #include <QString>
 #include <functional>
 
@@ -12,6 +13,7 @@ namespace litetext {
 // Shared across FileIO, DraftStore, and JsonConfigStore so no user file or config can be corrupted mid-write.
 class AtomicFileWriter {
 public:
+    static bool syncToDisk(QFileDevice& file);
     using ChunkWriter = std::function<bool(const char* data, int len)>;
     using ChunkProvider = std::function<bool(const ChunkWriter& writeChunk)>;
     // Invoked immediately after temp file is flushed & closed, right before atomic replace.

@@ -18,7 +18,8 @@ public:
     explicit ReplaceOrchestrator(QObject* parent = nullptr);
     ~ReplaceOrchestrator() override;
     void start(IDocument* document, ISearchableDocument* searchable,
-               MatchCountRequest request, int64_t scopeEnd, bool selectionOnly = false);
+               MatchCountRequest request, int64_t scopeEnd, bool selectionOnly = false,
+               const MatchCountResult* prepared = nullptr);
     void requestCancellation();
     void cancel();
     Phase phase() const { return m_phase; }
@@ -40,6 +41,9 @@ private:
     bool targetIsCurrent() const;
 
     Phase m_phase = Phase::Idle;
+    QMetaObject::Connection m_docDestroyed;
+    QMetaObject::Connection m_searchDestroyed;
+    uint64_t m_generation = 0;
     bool m_replacement = false;
     IDocument* m_document = nullptr;
     ISearchableDocument* m_searchable = nullptr;

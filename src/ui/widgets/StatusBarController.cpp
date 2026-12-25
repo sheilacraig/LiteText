@@ -1,4 +1,5 @@
 #include "StatusBarController.h"
+#include "core/document/IPagedDocument.h"
 #include "core/document/IEditorView.h"
 #include "ui/theme/ThemeManager.h"
 
@@ -101,13 +102,16 @@ void StatusBarController::updateDocumentState(const IEditorView* view,
     }
 
     const QLocale locale(QLocale::Chinese,QLocale::China);
-    const auto line=doc->lineOffset()+sel.line+1;
-    const auto total=doc->indexedLines();
+    const auto* paged = doc->isPaged() ? dynamic_cast<const IPagedDocument*>(doc) : nullptr;
+    const auto offset = paged ? paged->lineOffset() : 0;
+    const auto line = offset + sel.line + 1;
+    const qint64 total = paged ? paged->indexedLines() : doc->lineCount();
     const auto& disk=view->diskMeta();
-    const auto size=disk.exists && !doc->isModified()?disk.fileSize:doc->totalBytes();
-    const auto sizeText=locale.formattedDataSize(size,2,QLocale::DataSizeSIFormat);
+    const qint64 size = disk.exists && !doc->isModified() ? disk.fileSize :
+                        paged ? paged->totalBytes() : doc->byteLength();
+    const auto sizeText=locale.formattedDataSize(size,2,QLocale::DataSizeIecFormat);
     const auto column=sel.graphemeColumn<0?tr("统计中"):locale.toString(qint64(sel.graphemeColumn+1));
-    const auto position=doc->lineOffset()<0?tr("正在定位…"):
+    const auto position=offset<0?tr("正在定位…"):
         tr("行 %1 / %2    列 %3").arg(locale.toString(qint64(line)),total?locale.toString(total):tr("索引中"),column);
     m_posStatus->setText(position+"    "+sizeText);
     m_posStatus->setToolTip(tr("光标行 / 总行数、列号、%1（%2 字节）").arg(

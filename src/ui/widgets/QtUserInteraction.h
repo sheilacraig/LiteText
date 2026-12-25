@@ -1,6 +1,6 @@
 #pragma once
 
-#include "app/IUserInteraction.h"
+#include "app/IAiUserInteraction.h"
 
 #include <functional>
 
@@ -9,7 +9,7 @@ class QWidget;
 namespace litetext {
 
 // Qt Widgets implementation of IUserInteraction (bridges pure app controllers to QMessageBox / QFileDialog / Dialogs).
-class QtUserInteraction final : public IUserInteraction {
+class QtUserInteraction final : public IUserInteraction, public IAiUserInteraction {
 public:
     explicit QtUserInteraction(QWidget* parentWindow,
                                std::function<void()> openAiSettingsCallback = {});

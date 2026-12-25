@@ -5,6 +5,12 @@ set(SCINTILLA_QT_DIR "${SCINTILLA_DIR}/qt/ScintillaEditBase")
 
 # Qt 默认在 endLayout 后释放字形缓存；随后逐字符 cursorToX 会重复排版。
 # 生成本地适配源，不改动 third_party，确保重新获取依赖后仍应用同一修复。
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${SCINTILLA_DIR}/version.txt" "${SCINTILLA_QT_DIR}/PlatQt.cpp" "${SCINTILLA_DIR}/src/PositionCache.cxx")
+file(STRINGS "${SCINTILLA_DIR}/version.txt" _litetext_version LIMIT_COUNT 1)
+if(NOT _litetext_version STREQUAL "570")
+    message(FATAL_ERROR "当前适配仅验证过 Scintilla 5.7.0，请先复核补丁锚点")
+endif()
 file(READ "${SCINTILLA_QT_DIR}/PlatQt.cpp" SCINTILLA_QT_PLATFORM)
 set(SCINTILLA_LAYOUT_BEGIN "\ttlay.beginLayout();")
 string(FIND "${SCINTILLA_QT_PLATFORM}" "${SCINTILLA_LAYOUT_BEGIN}" SCINTILLA_LAYOUT_OFFSET)
@@ -14,7 +20,7 @@ endif()
 string(REPLACE "${SCINTILLA_LAYOUT_BEGIN}" "\ttlay.setCacheEnabled(true);\n${SCINTILLA_LAYOUT_BEGIN}"
     SCINTILLA_QT_PLATFORM "${SCINTILLA_QT_PLATFORM}")
 set(SCINTILLA_QT_PLATFORM_PATH "${CMAKE_CURRENT_BINARY_DIR}/scintilla/PlatQt.cpp")
-file(CONFIGURE OUTPUT "${SCINTILLA_QT_PLATFORM_PATH}" CONTENT "${SCINTILLA_QT_PLATFORM}" @ONLY)
+file(CONFIGURE OUTPUT "${SCINTILLA_QT_PLATFORM_PATH}" CONTENT "@SCINTILLA_QT_PLATFORM@" @ONLY)
 
 # 默认仅缓存不足 40 字节的字形测量，长行拆出的 100 字节片段无法命中。
 # 覆盖控件已有的片段长度；缓存项数量不变，避免中文片段在每次编辑后重复测量。
@@ -27,7 +33,7 @@ endif()
 string(REPLACE "${SCINTILLA_CACHE_LIMIT}" "constexpr size_t maxCachedLength = lengthStartSubdivision + 1;"
     SCINTILLA_POSITION_CACHE "${SCINTILLA_POSITION_CACHE}")
 set(SCINTILLA_POSITION_CACHE_PATH "${CMAKE_CURRENT_BINARY_DIR}/scintilla/PositionCache.cxx")
-file(CONFIGURE OUTPUT "${SCINTILLA_POSITION_CACHE_PATH}" CONTENT "${SCINTILLA_POSITION_CACHE}" @ONLY)
+file(CONFIGURE OUTPUT "${SCINTILLA_POSITION_CACHE_PATH}" CONTENT "@SCINTILLA_POSITION_CACHE@" @ONLY)
 
 # 搜索后台与编辑器共用同一份 Unicode 折叠表，避免大小文件使用不同规则。
 add_library(scintilla_unicode STATIC
@@ -35,7 +41,12 @@ add_library(scintilla_unicode STATIC
     "${SCINTILLA_DIR}/src/UniConversion.cxx"
 )
 set_target_properties(scintilla_unicode PROPERTIES AUTOMOC OFF)
-target_include_directories(scintilla_unicode PUBLIC "${SCINTILLA_DIR}/src")
+# 仅暴露匹配器所需的两个头文件，避免未打补丁的编辑器头参与下游查找。
+set(UNICODE_HEADERS "${CMAKE_CURRENT_BINARY_DIR}/scintilla/unicode")
+foreach(header CaseConvert.h UniConversion.h)
+    configure_file("${SCINTILLA_DIR}/src/${header}" "${UNICODE_HEADERS}/${header}" COPYONLY)
+endforeach()
+target_include_directories(scintilla_unicode PUBLIC "${UNICODE_HEADERS}")
 
 set(SCINTILLA_CORE_SOURCES
     "${SCINTILLA_DIR}/src/AutoComplete.cxx"

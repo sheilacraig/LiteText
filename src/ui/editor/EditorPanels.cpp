@@ -1,7 +1,9 @@
 #include "EditorTools.h"
 #include "ScintillaEditorView.h"
 #include "ui/MainWindow.h"
+#include "ui/data/TaskProgress.h"
 #include "ui/theme/ThemeManager.h"
+#include <QElapsedTimer>
 #include <ranges>
 #include <QApplication>
 #include <QClipboard>
@@ -21,6 +23,47 @@
 
 namespace litetext {
 namespace {
+void toggleBookmark(ScintillaEditorView* view, qint64 line) {
+    view->send(view->send(SCI_MARKERGET, line) & 2 ? SCI_MARKERDELETE : SCI_MARKERADD, line, 1);
+}
+
+void invertBookmarks(QPointer<ScintillaEditorView> view) {
+    const auto lines = view->send(SCI_GETLINECOUNT);
+    constexpr int batchSize = 1024;
+    if (lines <= batchSize) {
+        for (qint64 i = 0; i < lines; ++i) toggleBookmark(view, i);
+        return;
+    }
+
+    const auto doc = view->scintillaDocument();
+    const auto version = doc->viewVersion();
+    qint64 done = 0;
+    std::atomic<bool> stop{false};
+    data::TaskProgress progress(QObject::tr("正在反选书签行…"), 0, view->window(), stop);
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(&timer, &QTimer::timeout, &progress, [&] {
+        if (!view || view->scintillaDocument() != doc || doc->viewVersion() != version) {
+            progress.complete();
+            return;
+        }
+        // 书签只能在界面线程修改。取消时按相反顺序翻转已处理的行。
+        QElapsedTimer slice;
+        slice.start();
+        for (int i = 0; i < batchSize; ++i) {
+            if (stop ? done == 0 : done == lines) {
+                progress.complete();
+                return;
+            }
+            toggleBookmark(view, stop ? --done : done++);
+            if (slice.elapsed() >= 4) break;
+        }
+        timer.start(0);
+    });
+    timer.start(0);
+    progress.waitForTask();
+}
+
 QDialogButtonBox* buttons(QDialog& dlg, QVBoxLayout& layout) {
     auto* box = new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
     QObject::connect(box,&QDialogButtonBox::accepted,&dlg,&QDialog::accept);
@@ -84,11 +127,19 @@ void EditorTools::split(Qt::Orientation orientation,int tab) {
             src->send(SCI_STYLEGETFONT,style,reinterpret_cast<sptr_t>(font));
             m_second->send(SCI_STYLESETFONT,style,reinterpret_cast<sptr_t>(font));
         }
+        for (int id = 0; id <= INDIC_MAX; ++id) {
+            m_second->send(SCI_INDICSETSTYLE, id, src->send(SCI_INDICGETSTYLE, id));
+            m_second->send(SCI_INDICSETFORE, id, src->send(SCI_INDICGETFORE, id));
+            m_second->send(SCI_INDICSETALPHA, id, src->send(SCI_INDICGETALPHA, id));
+            m_second->send(SCI_INDICSETOUTLINEALPHA, id, src->send(SCI_INDICGETOUTLINEALPHA, id));
+            m_second->send(SCI_INDICSETUNDER, id, src->send(SCI_INDICGETUNDER, id));
+        }
         src->configureMarks(*m_second);
         m_second->send(SCI_SETCARETFORE,src->send(SCI_GETCARETFORE));
         m_second->send(SCI_SETMARGINWIDTHN,0,src->send(SCI_GETMARGINWIDTHN,0));
     };
     syncStyles();
+    connect(v, &ScintillaEditorView::languageChanged, m_second, syncStyles);
     connect(v->scintillaDocument().get(), &ScintillaDocument::markLayoutChanged, m_second, [this, src] {
         if (m_second && src) src->configureMarks(*m_second);
     });
@@ -122,7 +173,7 @@ void EditorTools::focusSelection() {
     auto s=d->selection();
     if (s.endByte<=s.startByte || current()->send(SCI_GETSELECTIONS)!=1 || current()->send(SCI_SELECTIONISRECTANGLE))
         return message(tr("请先选中一段连续文本"));
-    const auto version=d->contentVersion();
+    const auto version=d->viewVersion();
     QDialog dialog(m_window);
     dialog.setWindowTitle(tr("窄化编辑 · 确定后仅更新原选区"));
     dialog.resize(760,520);
@@ -134,7 +185,7 @@ void EditorTools::focusSelection() {
     editor->setFocus();
     if (dialog.exec()!=QDialog::Accepted || !editor->document()->isModified()) return;
     auto* local=editor->document();
-    if (!d->replaceRange(s.startByte,s.endByte,local->readRange(0,local->byteLength()),version))
+    if (d->viewVersion()!=version || !d->replaceRange(s.startByte,s.endByte,local->readRange(0,local->byteLength()),d->contentVersion()))
         message(tr("原文已变化或只读，未应用编辑"));
 }
 
@@ -185,8 +236,8 @@ void EditorTools::undoPanel() {
     connect(list,&QListWidget::itemDoubleClicked,&dlg,&QDialog::accept);
     buttons(dlg,layout);
     dlg.resize(410,420);
-    const auto version=v->document()->contentVersion();
-    if (dlg.exec()!=QDialog::Accepted || v!=current() || v->document()->contentVersion()!=version) return;
+    const auto version=v->document()->viewVersion();
+    if (dlg.exec()!=QDialog::Accepted || v!=current() || v->document()->viewVersion()!=version) return;
     int target=first+list->currentRow();
     int at=now;
     while ((now>target && at>target) || (now<target && at<target)) {
@@ -201,6 +252,7 @@ void EditorTools::undoPanel() {
 void EditorTools::insertCharacter() {
     if (!current()) return;
     auto d=current()->scintillaDocument();
+    const auto version=d->viewVersion();
     auto sel=d->selection();
     const auto length=sel.isEmpty()?d->byteLength()-sel.startByte:sel.endByte-sel.startByte;
     auto text=QString::fromUtf8(d->readRange(sel.startByte,std::min<int64_t>(64,length)));
@@ -217,7 +269,9 @@ void EditorTools::insertCharacter() {
         if (!ok || !cp || cp>0x10ffff || QChar::isSurrogate(cp)) return message(tr("无效 Unicode 码位"));
         value=QString::fromUcs4(&cp,1);
     }
-    d->replaceRange(sel.startByte,sel.endByte,value.toUtf8(),d->contentVersion());
+    if (!current() || current()->scintillaDocument()!=d || d->viewVersion()!=version ||
+        !d->replaceRange(sel.startByte,sel.endByte,value.toUtf8(),d->contentVersion()))
+        message(tr("文档已变化或只读，未插入字符"));
 }
 
 void EditorTools::bookmarks(int mode) {
@@ -226,8 +280,7 @@ void EditorTools::bookmarks(int mode) {
     constexpr int mask=2;
     auto d=v->scintillaDocument();
     auto line=v->send(SCI_LINEFROMPOSITION,v->send(SCI_GETCURRENTPOS));
-    auto toggle=[v](qint64 n){ v->send(v->send(SCI_MARKERGET,n)&2?SCI_MARKERDELETE:SCI_MARKERADD,n,1); };
-    if (!mode) return toggle(line);
+    if (!mode) return toggleBookmark(v, line);
     if (mode<=2) {
         const int cmd=mode==1?SCI_MARKERNEXT:SCI_MARKERPREVIOUS;
         auto found=v->send(cmd,line+(mode==1?1:-1),mask);
@@ -236,10 +289,7 @@ void EditorTools::bookmarks(int mode) {
         return;
     }
     if (mode==3) { v->send(SCI_MARKERDELETEALL,1); return; }
-    if (mode==4) {
-        for (int64_t i=0,n=d->lineCount();i<n;++i) toggle(i);
-        return;
-    }
+    if (mode==4) return invertBookmarks(v);
     QVector<QPair<qint64,qint64>> ranges;
     for (auto i=v->send(SCI_MARKERNEXT,0,mask);i>=0;i=v->send(SCI_MARKERNEXT,i+1,mask)) {
         auto start=v->send(SCI_POSITIONFROMLINE,i);
@@ -255,7 +305,9 @@ void EditorTools::bookmarks(int mode) {
     } else if (!d->isReadOnly()) {
         d->beginUndoAction();
         for (auto [a,b]:std::as_const(ranges) | std::views::reverse) {
-            if (b==d->byteLength() && a>0) a=v->send(SCI_GETLINEENDPOSITION,v->send(SCI_LINEFROMPOSITION,a)-1);
+            // 最后一条有内容的行若已带行尾，范围内已有分隔符。
+            if (b==d->byteLength() && a>0 && (a==b || v->send(SCI_POSITIONFROMLINE,d->lineCount()-1)<b))
+                a=v->send(SCI_GETLINEENDPOSITION,v->send(SCI_LINEFROMPOSITION,a)-1);
             v->send(SCI_DELETERANGE,a,b-a);
         }
         v->send(SCI_MARKERDELETEALL,1);
@@ -286,7 +338,7 @@ void EditorTools::markVisible(ScintillaEditorView* v) {
     int64_t padding=4;
     for (auto& term:terms) padding=std::max<int64_t>(padding,term.size()*4);
     auto ranges=v->visibleRanges(0,d->byteLength(),padding,false);
-    const auto key=QByteArray::number(qulonglong(d->contentVersion()))+':'+QByteArray::number(qulonglong(qHash(ranges)));
+    const auto key=QByteArray::number(qulonglong(d->viewVersion()))+':'+QByteArray::number(qulonglong(qHash(ranges)));
     if (v->property("markerKey").toByteArray()==key) return;
     v->setProperty("markerKey",key);
     for (int i=0;i<8;++i) {

@@ -13,8 +13,10 @@ void ScintillaEditorView::hideLineScroll() {
     m_lineProbe=m_lineStart=m_lineEnd=-1;
     if (!m_lineScroll || m_lineScroll->isHidden()) return;
     m_lineScroll->hide();
+    m_horizontalRemainder = 0;
     setViewportMargins(0,0,viewportMargins().right(),0);
     send(SCI_SETHSCROLLBAR,1);
+    updateFileScroll();
     send(SCI_SETSCROLLWIDTH,200);
 }
 
@@ -37,7 +39,7 @@ void ScintillaEditorView::updateLineScroll() {
     // 只查询当前可见的跨窗口行，拖动期间复用同一行的边界。
     const auto local=head?0:send(SCI_POSITIONFROMLINE,count-1);
     const auto probe=m_doc->pageStart()+local;
-    const auto version=m_doc->contentVersion();
+    const auto version=m_doc->viewVersion();
     if (m_lineVersion!=version || probe<m_lineStart || probe>m_lineEnd) {
         if (m_lineProbe==probe && m_lineVersion==version) return;
         hideLineScroll();
@@ -49,7 +51,7 @@ void ScintillaEditorView::updateLineScroll() {
         m_lineTasks.submit([file,bounds,probe,stop] {
             if (file && !*stop) *bounds=file->lineBounds(probe,*stop);
         },[this,stop,bounds,version](bool ok) {
-            if (!ok || *stop || m_doc->contentVersion()!=version || bounds->second<=bounds->first) return;
+            if (!ok || *stop || m_doc->viewVersion()!=version || bounds->second<=bounds->first) return;
             m_lineStart=bounds->first;
             m_lineEnd=bounds->second;
             updateLineScroll();
@@ -76,29 +78,31 @@ void ScintillaEditorView::updateLineScroll() {
         send(SCI_SETHSCROLLBAR,0);
         setViewportMargins(0,0,viewportMargins().right(),heightBar);
         m_lineScroll->show();
+        updateFileScroll();
     }
     m_lineScroll->setGeometry(viewport()->x(),height()-frameWidth()-heightBar,viewport()->width(),heightBar);
     if (m_lineScroll->isSliderDown() || m_lineDelay.isActive()) return;
     const auto span=m_lineEnd-m_lineStart;
-    const int limit=int(std::min<qint64>(span,INT_MAX));
     const int h=int(send(SCI_TEXTHEIGHT,0));
     const int y=int((head?0:count-1-first)*h+h/2);
     const auto left=send(SCI_POINTXFROMPOSITION,0,local)+send(SCI_GETXOFFSET);
     const auto pos=std::max<qint64>(local,send(SCI_POSITIONFROMPOINT,left+1,y));
     const auto right=send(SCI_POSITIONFROMPOINT,viewport()->width()-1,y);
     const auto visible=std::max<qint64>(1,right-pos);
-    const auto offset=std::clamp<qint64>(m_doc->pageStart()+pos-m_lineStart,0,span);
+    m_lineScrollSpan=std::max<qint64>(0,span-visible);
+    const int limit=int(std::min<qint64>(m_lineScrollSpan,INT_MAX));
+    const auto offset=std::clamp<qint64>(m_doc->pageStart()+pos-m_lineStart,0,m_lineScrollSpan);
     const QSignalBlocker block(m_lineScroll);
     m_lineScroll->setRange(0,limit);
-    m_lineScroll->setPageStep(std::max(1,qRound(double(visible)*limit/span)));
+    m_lineScroll->setPageStep(limit ? std::max(1,qRound(double(visible)*limit/m_lineScrollSpan)) : 1);
     m_lineScroll->setSingleStep(std::max(1,m_lineScroll->pageStep()/40));
-    m_lineScroll->setValue(offset+visible>=span?limit:qRound(double(offset)*limit/span));
+    m_lineScroll->setValue(limit?qRound(double(offset)*limit/m_lineScrollSpan):0);
 }
 
 void ScintillaEditorView::scrollLongLine() {
     m_lineDelay.stop();
     if (!m_doc->isPaged() || m_doc->isBatchEditing() || m_lineStart<0 || !m_lineScroll->maximum()) return;
-    const auto target=m_lineStart+qRound64(double(m_lineScroll->value())*(m_lineEnd-m_lineStart)/m_lineScroll->maximum());
+    const auto target=m_lineStart+qRound64(double(m_lineScroll->value())*m_lineScrollSpan/m_lineScroll->maximum());
     const auto start=m_doc->pageStart(), end=start+m_doc->byteLength();
     if (target>=start && (target+4096<end || end>=m_lineEnd)) {
         m_doc->cancelPageTask();
@@ -110,7 +114,7 @@ void ScintillaEditorView::scrollLongLine() {
 
 void ScintillaEditorView::alignLongLine(qint64 position) {
     if (m_lineStart<0 || position<m_lineStart || position>m_lineEnd) return;
-    m_lineVersion=m_doc->contentVersion();
+    m_lineVersion=m_doc->viewVersion();
     const auto base=m_doc->pageStart();
     const auto begin=std::max<qint64>(0,m_lineStart-base);
     const auto end=std::min<qint64>(m_doc->byteLength(),m_lineEnd-base);

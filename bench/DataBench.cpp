@@ -4,6 +4,8 @@
 #include "core/document/IEditorView.h"
 #include "ui/MainWindow.h"
 #include "ui/data/DataTools.h"
+#include "core/async/SerialTaskQueue.h"
+#include <QScopeGuard>
 #include <QApplication>
 #include <QDialog>
 #include <QDockWidget>
@@ -174,6 +176,7 @@ static int measureDirectory(const QString& root, int files, QTextStream& out) {
 
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
+    const auto shutdown = qScopeGuard(&litetext::SerialTaskQueue::waitForRetiredWorkers);
     const bool quick = app.arguments().contains("--quick");
     const int count = quick ? 10000 : 1000000;
     const int files = quick ? 50 : 5000;

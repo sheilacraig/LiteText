@@ -23,6 +23,7 @@ AiSidebar::AiSidebar(AiService* service, QWidget* parent)
 
     auto* headerRow = new QHBoxLayout();
     m_serviceLabel = new QLabel(QStringLiteral("AI 已关闭"), this);
+    m_serviceLabel->setTextFormat(Qt::PlainText);
     m_serviceLabel->setWordWrap(true);
 
     m_settingsBtn = new QPushButton(AppIcons::get(IconId::AiSettings), QStringLiteral("设置"), this);
@@ -35,6 +36,7 @@ AiSidebar::AiSidebar(AiService* service, QWidget* parent)
     root->addLayout(headerRow);
 
     m_statusLabel = new QLabel(QStringLiteral("状态：空闲"), this);
+    m_statusLabel->setTextFormat(Qt::PlainText);
     root->addWidget(m_statusLabel);
 
     m_tabs = new QTabWidget(this);

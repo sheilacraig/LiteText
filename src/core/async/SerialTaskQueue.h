@@ -21,6 +21,8 @@ public:
 
     quint64 submit(Task task, Completion completion = {});
     bool isBusy() const { return !m_completions.isEmpty(); }
+    // 在窗口及其队列销毁后、应用对象销毁前调用，不依赖主事件循环。
+    static void waitForRetiredWorkers();
 
 signals:
     void taskFinished(quint64 taskId, bool ok);

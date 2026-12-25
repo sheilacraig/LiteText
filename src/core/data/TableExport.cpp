@@ -10,10 +10,21 @@ bool Table::write(const Export& spec, const PagedFile::Sink& sink, const Stop& s
     if (bom)
         buffer.append("\xef\xbb\xbf");
     auto flush = [&] {
-        if (stop || (!buffer.isEmpty() && !sink(buffer.constData(), int(buffer.size()))))
-            return false;
+        constexpr qsizetype chunk = 256 * 1024;
+        for (qsizetype pos = 0; pos < buffer.size(); pos += chunk) {
+            const auto length = std::min(chunk, buffer.size() - pos);
+            if (stop || !sink(buffer.constData() + pos, int(length))) return false;
+        }
+        if (stop) return false;
         buffer.clear();
         return true;
+    };
+    // 限制分组及索引的常驻数据，同时计入空单元格和哈希节点的开销。
+    constexpr qsizetype maxRowChars = maxRecordBytes / sizeof(QChar);
+    qint64 budget = 128 * 1024 * 1024;
+    auto account = [&](const QString& value, qsizetype extra = 0) {
+        budget -= 128 + (value.size() + extra) * 2;
+        return budget >= 0;
     };
     bool first = true;
     auto put = [&](const Row& fields) {
@@ -22,7 +33,10 @@ bool Table::write(const Export& spec, const PagedFile::Sink& sink, const Stop& s
         if (!first)
             buffer += eol;
         first = false;
-        buffer += encode(fields, spec.separator);
+        qsizetype remaining = maxRowChars;
+        for (const auto& field : fields)
+            if ((remaining -= field.size() + 1) < 0) return false;
+        buffer += encode(fields, spec.separator, spec.escapeFormulas);
         return buffer.size() < 256 * 1024 || flush();
     };
     const int a = spec.key, b = spec.other, v = spec.value;
@@ -35,14 +49,13 @@ bool Table::write(const Export& spec, const PagedFile::Sink& sink, const Stop& s
             return false;
     if (op == Transform::Transpose) {
         for (int c = 0; c < header.size(); ++c) {
-            Row line{header[c]};
+            if (!put({header[c]})) return false;
             for (int id : order) {
-                if (stop)
-                    return false;
-                line << cell(id, c);
+                if (stop) return false;
+                buffer += spec.separator;
+                buffer += encode({cell(id, c)}, spec.separator, spec.escapeFormulas);
+                if (buffer.size() >= 256 * 1024 && !flush()) return false;
             }
-            if (!put(line))
-                return false;
         }
     } else if (op == Transform::Unpivot) {
         if (!put({header[a], "字段", "值"}))
@@ -64,6 +77,7 @@ bool Table::write(const Export& spec, const PagedFile::Sink& sink, const Stop& s
                 return false;
             auto r = row(id);
             const auto key = r.value(a), attr = r.value(b);
+            if (!account(key) || !account(attr) || !account(r.value(v), spec.argument.size())) return false;
             if (!groups.contains(key))
                 keys << key;
             if (!seen.contains(attr)) {
@@ -72,6 +86,7 @@ bool Table::write(const Export& spec, const PagedFile::Sink& sink, const Stop& s
             }
             groups[key][attr] << r.value(v);
         }
+        if (cols.size() > maxFields || keys.size() > 50'000'000 / std::max<qsizetype>(1, cols.size())) return false;
         if (!put(Row{header[a]} + cols))
             return false;
         for (auto& key : keys) {
@@ -89,6 +104,8 @@ bool Table::write(const Export& spec, const PagedFile::Sink& sink, const Stop& s
             if (stop)
                 return false;
             auto r = row(id);
+            for (const auto& field : std::as_const(r))
+                if (!account(field, spec.argument.size())) return false;
             auto key = r.value(a);
             if (!groups.contains(key)) {
                 keys << key;
@@ -119,7 +136,9 @@ bool Table::write(const Export& spec, const PagedFile::Sink& sink, const Stop& s
         for (int id : right->order) {
             if (stop)
                 return false;
-            lookup[right->cell(id, b)].append(id);
+            const auto key = right->cell(id, b);
+            if (!account(key)) return false;
+            lookup[key].append(id);
         }
         if (!put(header + right->header))
             return false;
@@ -140,7 +159,9 @@ bool Table::write(const Export& spec, const PagedFile::Sink& sink, const Stop& s
             for (int id : order) {
                 if (stop)
                     return false;
-                width = std::max(width, 1 + int(cell(id, a).count(spec.argument)));
+                const auto parts = cell(id, a).count(spec.argument) + 1;
+            if (parts > maxFields || parts > maxRowChars / (header[a].size() + 6)) return false;
+            width = std::max(width, int(parts));
             }
         }
         if (op == Transform::Merge && (!valid(b) || b == a))
@@ -150,7 +171,8 @@ bool Table::write(const Export& spec, const PagedFile::Sink& sink, const Stop& s
                 r[a] += spec.argument + r[b];
                 r.removeAt(b);
             } else if (op == Transform::Split) {
-                auto parts = r.takeAt(a).split(spec.argument);
+                auto parts = heading ? QStringList{} : r[a].split(spec.argument);
+                r.removeAt(a);
                 for (int i = 0; i < width; ++i)
                     r.insert(a + i, heading ? header[a] + QString::number(i + 1) : parts.value(i));
             } else if (!spec.columns.isEmpty()) {

@@ -1,6 +1,8 @@
 #include "ReplaceOrchestrator.h"
+#include "core/document/FileMetadata.h"
 
 #include <QElapsedTimer>
+#include <QPointer>
 #include <algorithm>
 #include <utility>
 
@@ -29,8 +31,21 @@ bool ReplaceOrchestrator::targetIsCurrent() const {
 }
 
 void ReplaceOrchestrator::start(IDocument* document, ISearchableDocument* searchable,
-                              MatchCountRequest request, int64_t scopeEnd, bool selectionOnly) {
+                              MatchCountRequest request, int64_t scopeEnd, bool selectionOnly, const MatchCountResult* prepared) {
+    QPointer<ReplaceOrchestrator> self(this);
     cancel();
+    if (!self || m_phase != Phase::Idle || !document) return;
+    const auto generation = ++m_generation;
+    auto destroyed = [this] {
+        m_document = nullptr;
+        m_searchable = nullptr;
+        cancel();
+    };
+    auto* owner = dynamic_cast<QObject*>(document);
+    auto* searchOwner = dynamic_cast<QObject*>(searchable);
+    if (owner) m_docDestroyed = connect(owner, &QObject::destroyed, this, destroyed);
+    if (searchOwner && searchOwner != owner)
+        m_searchDestroyed = connect(searchOwner, &QObject::destroyed, this, destroyed);
     m_document = document;
     m_searchable = searchable;
     m_docId = request.docId;
@@ -39,17 +54,27 @@ void ReplaceOrchestrator::start(IDocument* document, ISearchableDocument* search
     m_selectionOnly = selectionOnly;
     m_replacement = request.replacement.has_value();
     m_snapshot = std::move(request);
+    if (prepared) {
+        m_jobId = prepared->jobId;
+        setPhase(Phase::Planning);
+        if (self && generation == m_generation) acceptPlan(*prepared);
+        return;
+    }
     m_snapshot.haystack.reserve(std::max<int64_t>(0, scopeEnd - m_snapshot.scopeStartOffset));
     setPhase(Phase::Snapshotting);
+    if (!self || generation != m_generation) return;
     if (m_replacement) emit statusChanged(tr("正在查找替换位置…"));
-    m_timer.start(0);
+    if (self && generation == m_generation) m_timer.start(0);
 }
 
 void ReplaceOrchestrator::requestCancellation() {
-    if (isApplying()) {
+    if (m_phase == Phase::RollingBack) return;
+    if (m_phase == Phase::Applying) {
+        QPointer<ReplaceOrchestrator> self(this);
         setPhase(Phase::RollingBack);
+        if (!self || m_phase != Phase::RollingBack) return;
         emit statusChanged(tr("正在恢复原文…"));
-        m_timer.start(0);
+        if (self && m_phase == Phase::RollingBack) m_timer.start(0);
     } else {
         cancel();
     }
@@ -61,9 +86,12 @@ void ReplaceOrchestrator::cancel() {
 
 void ReplaceOrchestrator::finish(bool commit, const QString& message) {
     const bool replacing = isReplacing();
-    if (isApplying()) {
-        m_searchable->finishReplacement(commit, {m_selectionOnly, m_snapshot.scopeStartOffset, m_scopeEnd + (commit ? m_shift : 0)});
-    }
+    QPointer<ReplaceOrchestrator> self(this);
+    auto* target = isApplying() ? m_searchable : nullptr;
+    const SearchScope scope{m_selectionOnly, m_snapshot.scopeStartOffset, m_scopeEnd + (commit ? m_shift : 0)};
+    disconnect(m_docDestroyed);
+    disconnect(m_searchDestroyed);
+    const auto generation = ++m_generation;
     const auto count = commit ? m_plan.totalMatches : 0;
     const auto growth = commit ? m_shift : 0;
     m_timer.stop();
@@ -75,8 +103,11 @@ void ReplaceOrchestrator::finish(bool commit, const QString& message) {
     m_searchable = nullptr;
     m_shift = 0;
     m_nextBlock = 0;
-    setPhase(Phase::Idle);
-    if (replacing) emit replacementFinished(commit, count, growth, message);
+    m_phase = Phase::Idle;
+    m_replacement = false;
+    if (target) target->finishReplacement(commit, scope);
+    if (self && generation == m_generation) emit phaseChanged(Phase::Idle);
+    if (self && replacing) emit replacementFinished(commit, count, growth, message);
 }
 
 void ReplaceOrchestrator::advanceTask() {
@@ -85,12 +116,16 @@ void ReplaceOrchestrator::advanceTask() {
         cancel();
         return;
     }
+    QPointer<ReplaceOrchestrator> self(this);
+    const auto generation = m_generation;
     QElapsedTimer slice;
     slice.start();
     switch (m_phase) {
     case Phase::RollingBack:
         do {
-            if (m_searchable->rollbackReplacementSlice()) {
+            const bool done = m_searchable->rollbackReplacementSlice();
+            if (!self || generation != m_generation) return;
+            if (done) {
                 cancel();
                 return;
             }
@@ -102,6 +137,7 @@ void ReplaceOrchestrator::advanceTask() {
         while (pos < m_scopeEnd && slice.elapsed() < kSliceBudgetMs) {
             const auto length = std::min(kSnapshotChunkBytes, m_scopeEnd - pos);
             const auto chunk = m_document->readRange(pos, length);
+            if (!self || generation != m_generation) return;
             if (chunk.size() != length) {
                 finish(false, tr("无法读取完整选区，已取消"));
                 return;
@@ -122,17 +158,19 @@ void ReplaceOrchestrator::advanceTask() {
     }
     case Phase::Applying:
         while (m_phase == Phase::Applying && m_nextBlock < m_plan.blocks.size() && slice.elapsed() < kSliceBudgetMs) {
-            auto& block = m_plan.blocks[m_nextBlock++];
-            if (!m_searchable->applyReplacementBlock(block.start + m_shift, block.end + m_shift, block.bytes)) {
+            auto block = std::move(m_plan.blocks[m_nextBlock++]);
+            const bool applied = m_searchable->applyReplacementBlock(block.start + m_shift, block.end + m_shift, block.bytes);
+            if (!self || generation != m_generation) return;
+            if (!applied) {
                 finish(false, tr("写入失败，已撤销替换"));
                 return;
             }
             m_shift += block.bytes.size() - (block.end - block.start);
-            block.bytes.clear();
         }
+        if (m_phase == Phase::Idle) return;
         if (m_phase == Phase::RollingBack || m_nextBlock < m_plan.blocks.size()) {
             if (m_phase == Phase::Applying) emit progressChanged(static_cast<int>(100 * m_nextBlock / m_plan.blocks.size()));
-            m_timer.start(0);
+            if (self && generation == m_generation) m_timer.start(0);
         } else {
             finish(true, tr("已替换 %1 处").arg(m_plan.totalMatches));
         }
@@ -149,21 +187,32 @@ void ReplaceOrchestrator::acceptPlan(const MatchCountResult& result) {
         cancel();
         return;
     }
+    QPointer<ReplaceOrchestrator> self(this);
+    const auto generation = m_generation;
     if (!isReplacing()) {
         finish(false, {});
-        emit countFinished(result);
+        if (self) emit countFinished(result);
         return;
     }
     if (!result.error.isEmpty()) {
         finish(false, result.error);
+    } else if (result.growth > FileLimits::regularBytes - m_document->byteLength()) {
+        finish(false, tr("替换后文档超过 100 MB，请缩小范围"));
     } else if (result.blocks.isEmpty()) {
         finish(false, tr("无匹配项"));
-    } else if (!m_searchable || !m_searchable->beginReplacement(m_version)) {
-        cancel();
     } else {
+        auto* target = m_searchable;
+        QPointer<QObject> owner(dynamic_cast<QObject*>(target));
+        const bool tracked = bool(owner);
+        const bool began = target && target->beginReplacement(m_version);
+        if (!self || generation != m_generation) {
+            if (began && (!tracked || owner)) target->finishReplacement(false, {});
+            return;
+        }
+        if (!began) return cancel();
         m_plan = result;
         setPhase(Phase::Applying);
-        m_timer.start(0);
+        if (self && generation == m_generation) m_timer.start(0);
     }
 }
 

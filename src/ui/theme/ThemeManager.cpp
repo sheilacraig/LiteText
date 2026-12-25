@@ -3,6 +3,7 @@
 
 #include <QApplication>
 #include <QPalette>
+#include <QPointer>
 #include <QScopedValueRollback>
 #include <QStyleHints>
 
@@ -82,7 +83,7 @@ ThemePalette ThemePalette::dark() {
 }
 
 ThemeManager::ThemeManager()
-    : m_palette(ThemePalette::light()) {
+    : QObject(qApp), m_palette(ThemePalette::light()) {
     connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this,
         [this](Qt::ColorScheme colorScheme) {
             if (!m_settingColorScheme && m_selectedThemeId == QStringLiteral("system")) updateTheme(colorScheme);
@@ -90,8 +91,9 @@ ThemeManager::ThemeManager()
 }
 
 ThemeManager& ThemeManager::instance() {
-    static ThemeManager mgr;
-    return mgr;
+    static QPointer<ThemeManager> manager;
+    if (!manager) manager = new ThemeManager;
+    return *manager;
 }
 
 void ThemeManager::setThemeById(const QString& themeId) {
@@ -192,9 +194,10 @@ QString ThemeManager::findBarStyle() const {
         "#FindReplaceBar { background: %1; border-bottom: 1px solid %2; }"
         "QLineEdit { background: %3; color: %4; border: 1px solid %2; border-radius: 4px; padding: 3px 6px; }"
         "QPushButton { padding: 3px 10px; border: 1px solid %2; border-radius: 4px; background: %3; color: %4; }"
-        "QPushButton:hover { background: %5; }")
+        "QPushButton:hover { background: %5; }"
+        "QPushButton:disabled, QLineEdit:disabled, QCheckBox:disabled { color: %6; background: %1; }")
         .arg(p.surfaceBg.name(), p.border.name(), p.windowBg.name(),
-             p.textPrimary.name(), p.surfaceHoverBg.name());
+             p.textPrimary.name(), p.surfaceHoverBg.name(), p.textMuted.name());
 }
 
 QString ThemeManager::sidebarStyle() const {

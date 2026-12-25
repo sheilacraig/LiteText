@@ -27,7 +27,7 @@ public:
     ~AiService() override;
 
     void registerProvider(std::unique_ptr<IAiProvider> provider);
-    const IAiProvider* resolveProvider(const QString& providerId) const;
+    std::shared_ptr<const IAiProvider> resolveProvider(const QString& providerId) const;
 
     AiRequestSession* createSession(const AiRequestSnapshot& snapshot,
                                     const AiSettings& settings,
@@ -43,10 +43,10 @@ signals:
 private:
     QNetworkAccessManager* ensureNetworkManager();
     void trackSession(AiRequestSession* session);
-    void pruneFinishedSessions();
+    void forgetSession(AiRequestSession* session);
 
     std::unique_ptr<QNetworkAccessManager> m_nam;
-    std::map<QString, std::unique_ptr<IAiProvider>> m_providers;
+    std::map<QString, std::shared_ptr<const IAiProvider>> m_providers;
     QVector<QPointer<AiRequestSession>> m_sessions;
     uint64_t m_nextRequestId = 1;
     bool m_lastBusy = false;

@@ -1,84 +1,29 @@
 #include "DraftStore.h"
 #include "AppPaths.h"
+#include "DraftFileLock.h"
 #include "JsonConfigStore.h"
 #include "TextMarks.h"
 #include "core/io/AtomicFileWriter.h"
 #include "core/io/FileIO.h"
-
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonObject>
-#include <QThread>
 #include <QUuid>
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#endif
+#include <algorithm>
 
 namespace litetext {
 
-namespace {
-
-#ifdef _WIN32
-class Win32FileLockGuard {
-public:
-    Win32FileLockGuard(const QString& lockPath, int maxWaitMs = 3000) {
-        const QFileInfo fi(lockPath);
-        if (!QDir().mkpath(fi.absolutePath())) {
-            return;
-        }
-        const std::wstring wPath = QDir::toNativeSeparators(lockPath).toStdWString();
-        const int maxAttempts = std::max(1, maxWaitMs / 2);
-        for (int attempt = 0; attempt < maxAttempts; ++attempt) {
-            HANDLE h = CreateFileW(
-                wPath.c_str(),
-                GENERIC_READ | GENERIC_WRITE,
-                0, // Exclusive across both processes AND handles in the same process
-                nullptr,
-                OPEN_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE,
-                nullptr);
-            if (h != INVALID_HANDLE_VALUE) {
-                m_handle = h;
-                return;
-            }
-            const DWORD err = GetLastError();
-            if (err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION) {
-                // Non-contention failure (e.g. path blocked / access denied) -> fail immediately
-                return;
-            }
-            QThread::msleep(2);
-        }
-    }
-
-    ~Win32FileLockGuard() {
-        if (m_handle != INVALID_HANDLE_VALUE) {
-            CloseHandle(m_handle);
-        }
-    }
-
-    Win32FileLockGuard(const Win32FileLockGuard&) = delete;
-    Win32FileLockGuard& operator=(const Win32FileLockGuard&) = delete;
-
-    bool isLocked() const { return m_handle != INVALID_HANDLE_VALUE; }
-
-private:
-    HANDLE m_handle = INVALID_HANDLE_VALUE;
-};
-#endif
-
-bool validDraftId(const QString& id) {
+bool DraftStore::validDraftId(const QString& id) {
     if (!id.startsWith(QStringLiteral("draft_")) || id.size() <= 6) return false;
     for (const auto ch : QStringView(id).sliced(6)) {
         if (!ch.isLetterOrNumber() && ch != u'-' && ch != u'_') return false;
     }
     return true;
 }
+
+namespace {
 
 bool isValidEolKey(const QString& key) {
     return key == QStringLiteral("CRLF") ||
@@ -132,7 +77,7 @@ QString DraftStore::dirLockPath() const {
 }
 
 bool DraftStore::isSameDraftFile(const QString& draftId, const QString& filePath) const {
-    if (draftId.isEmpty() || filePath.isEmpty()) return false;
+    if (!validDraftId(draftId) || filePath.isEmpty()) return false;
     const QString targetKey = FileIO::canonicalPathKey(filePath);
     if (targetKey.isEmpty()) return false;
     return targetKey == FileIO::canonicalPathKey(draftFilePath(draftId)) ||
@@ -140,7 +85,7 @@ bool DraftStore::isSameDraftFile(const QString& draftId, const QString& filePath
 }
 
 QString DraftStore::resolveExistingDraftPath(const QString& draftId) const {
-    if (draftId.isEmpty()) return {};
+    if (!validDraftId(draftId)) return {};
     const QString modern = draftFilePath(draftId);
     if (QFileInfo::exists(modern)) return modern;
     const QString legacy = legacyDraftFilePath(draftId);
@@ -152,7 +97,7 @@ bool DraftStore::ensureInstanceLockLocked() {
 #ifdef _WIN32
     if (m_instanceLockHandle != nullptr) return true;
     if (!QDir().mkpath(m_baseDir)) return false;
-    const std::wstring wPath = QDir::toNativeSeparators(instanceLockPath(m_instanceId)).toStdWString();
+    const auto wPath = windowsFilePath(instanceLockPath(m_instanceId));
     HANDLE h = CreateFileW(
         wPath.c_str(),
         GENERIC_READ | GENERIC_WRITE,
@@ -184,7 +129,7 @@ bool DraftStore::isInstanceActiveElsewhere(const QString& otherInstanceId) const
     }
 #ifdef _WIN32
     const QString lockFile = instanceLockPath(otherInstanceId);
-    const std::wstring wPath = QDir::toNativeSeparators(lockFile).toStdWString();
+    const auto wPath = windowsFilePath(lockFile);
     HANDLE h = CreateFileW(
         wPath.c_str(),
         GENERIC_READ | GENERIC_WRITE,
@@ -292,28 +237,38 @@ QSet<QString> DraftStore::extractIdsFromSession(const QJsonObject& sessionObj) c
 }
 
 bool DraftStore::saveDraftContent(const QString& draftId, const QByteArray& utf8Bytes) {
-    if (draftId.isEmpty()) return false;
+    if (!validDraftId(draftId)) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+#ifdef _WIN32
+    DraftFileLock dirLock(dirLockPath());
+    if (!dirLock.isLocked()) return false;
+#endif
     const bool ok = AtomicFileWriter::writeBytes(
         draftFilePath(draftId), utf8Bytes, /*createParentDirs=*/true).error == SaveError::None;
-    if (ok) {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_managedDraftIds.insert(draftId);
-    }
+    if (ok) m_managedDraftIds.insert(draftId);
     return ok;
 }
 
 bool DraftStore::saveDraftStream(const QString& draftId, const AtomicFileWriter::ChunkProvider& provideChunks) {
-    if (draftId.isEmpty() || !provideChunks) return false;
+    if (!validDraftId(draftId) || !provideChunks) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+#ifdef _WIN32
+    DraftFileLock dirLock(dirLockPath());
+    if (!dirLock.isLocked()) return false;
+#endif
     const bool ok = AtomicFileWriter::writeStream(
         draftFilePath(draftId), /*createParentDirs=*/true, provideChunks).error == SaveError::None;
-    if (ok) {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_managedDraftIds.insert(draftId);
-    }
+    if (ok) m_managedDraftIds.insert(draftId);
     return ok;
 }
 
 bool DraftStore::loadDraftContent(const QString& draftId, QByteArray& outBytes) const {
+    if (!validDraftId(draftId)) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+#ifdef _WIN32
+    DraftFileLock dirLock(dirLockPath());
+    if (!dirLock.isLocked()) return false;
+#endif
     const QString path = resolveExistingDraftPath(draftId);
     if (path.isEmpty()) return false;
     QFile f(path);
@@ -326,7 +281,7 @@ bool DraftStore::removeDraftFile(const QString& draftId) {
     if (draftId.isEmpty()) return false;
     std::lock_guard<std::mutex> lock(m_mutex);
 #ifdef _WIN32
-    Win32FileLockGuard dirLock(dirLockPath());
+    DraftFileLock dirLock(dirLockPath());
     if (!dirLock.isLocked()) return false;
 #endif
     if (!validDraftId(draftId)) return false;
@@ -352,344 +307,51 @@ bool DraftStore::removeDraftFile(const QString& draftId) {
     return true;
 }
 
-bool DraftStore::releaseDraftOwnership(const QString& draftId, bool removeMarksIfUnshared) {
+bool DraftStore::releaseDraftOwnership(const QString& draftId, bool removeMarksIfUnshared,
+                                       bool removeFileIfUnshared) {
     if (draftId.isEmpty()) return true;
+    if (!validDraftId(draftId)) return false;
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_managedDraftIds.remove(draftId);
-
+    // 即使本次更新失败，下次刷新清单时也不能删除已转为正式文件的草稿。
+    if (!removeFileIfUnshared) m_preservedFiles.insert(draftId);
 #ifdef _WIN32
-    Win32FileLockGuard dirLock(dirLockPath());
+    DraftFileLock dirLock(dirLockPath());
     if (!dirLock.isLocked()) return false;
 #endif
-
-    const auto maybeRoot = JsonConfigStore::readObject(sessionFilePath());
-    if (!maybeRoot || !isLiteTextV2Manifest(*maybeRoot)) {
-        const bool ok = !QFileInfo::exists(sessionFilePath());
-        if (ok && removeMarksIfUnshared) TextMarks::remove(TextMarks::draftKey(draftId));
-        return ok;
+    const auto manifest = JsonConfigStore::readObject(sessionFilePath());
+    if ((!manifest || !isLiteTextV2Manifest(*manifest)) && QFileInfo::exists(sessionFilePath())) return false;
+    QJsonObject root = manifest.value_or(QJsonObject{});
+    auto instances = root.value(QStringLiteral("instances")).toObject();
+    if (instances.contains(m_instanceId)) {
+        auto mine = parseSessionObject(instances.value(m_instanceId).toObject(), nullptr);
+        mine.drafts.removeIf([&](const DraftEntry& entry) { return entry.draftId == draftId; });
+        if (mine.drafts.isEmpty()) {
+            instances.remove(m_instanceId);
+        } else {
+            mine.activeDraftIndex = std::clamp(mine.activeDraftIndex, 0, int(mine.drafts.size()) - 1);
+            instances.insert(m_instanceId, serializeSessionObject(mine));
+        }
+        root.insert(QStringLiteral("instances"), instances);
+        if (instances.isEmpty() ? !QFile::remove(sessionFilePath())
+                                : !JsonConfigStore::writeObject(sessionFilePath(), root)) return false;
     }
-
-    QJsonObject instances = maybeRoot->value(QStringLiteral("instances")).toObject();
-    bool sharedByOther = false;
+    bool shared = false;
     for (auto it = instances.constBegin(); it != instances.constEnd(); ++it) {
-        if (it.key() == m_instanceId) continue;
         if (extractIdsFromSession(it.value().toObject()).contains(draftId)) {
-            sharedByOther = true;
+            shared = true;
             break;
         }
     }
-    if (removeMarksIfUnshared && !sharedByOther) {
-        TextMarks::remove(TextMarks::draftKey(draftId));
+    // 清单已提交，但文件可能仍被占用。清理成功后再放弃本实例的管理权。
+    if (!shared && m_managedDraftIds.contains(draftId) && removeFileIfUnshared && !m_preservedFiles.contains(draftId)) {
+        const auto path = draftFilePath(draftId);
+        if (QFileInfo::exists(path) && !QFile::remove(path)) return false;
     }
-    if (!instances.contains(m_instanceId)) {
-        return true;
-    }
-
-    DraftSession mine = parseSessionObject(instances.value(m_instanceId).toObject(), nullptr);
-    QVector<DraftEntry> kept;
-    for (const auto& entry : mine.drafts) {
-        if (entry.draftId != draftId) {
-            kept.push_back(entry);
-        }
-    }
-    mine.drafts = std::move(kept);
-
-    if (mine.drafts.isEmpty()) {
-        instances.remove(m_instanceId);
-    } else {
-        mine.activeDraftIndex = std::clamp(mine.activeDraftIndex, 0, static_cast<int>(mine.drafts.size()) - 1);
-        instances.insert(m_instanceId, serializeSessionObject(mine));
-    }
-
-    if (instances.isEmpty()) {
-        if (QFileInfo::exists(sessionFilePath())) {
-            return QFile::remove(sessionFilePath());
-        }
-        return true;
-    }
-
-    QJsonObject root;
-    root.insert(QStringLiteral("app"), QStringLiteral("LiteText"));
-    root.insert(QStringLiteral("schemaVersion"), 2);
-    root.insert(QStringLiteral("instances"), instances);
-    return JsonConfigStore::writeObject(sessionFilePath(), root);
-}
-
-void DraftStore::setUnrestoredDrafts(const QVector<DraftEntry>& entries) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_unrestored = entries;
-}
-
-bool DraftStore::saveSession(const DraftSession& current) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    DraftSession session = current;
-    session.drafts += m_unrestored;
-
-    if (session.drafts.isEmpty() && !QFileInfo::exists(sessionFilePath()) && m_managedDraftIds.isEmpty()) {
-        releaseInstanceLockLocked();
-        return true;
-    }
-
-#ifdef _WIN32
-    Win32FileLockGuard dirLock(dirLockPath());
-    if (!dirLock.isLocked()) {
-        return false;
-    }
-#endif
-
-    if (!session.drafts.isEmpty()) {
-        if (!ensureInstanceLockLocked()) {
-            return false;
-        }
-    }
-
-    QJsonObject instances;
-    const auto maybeRoot = JsonConfigStore::readObject(sessionFilePath());
-    if (maybeRoot && isLiteTextV2Manifest(*maybeRoot)) {
-        instances = maybeRoot->value(QStringLiteral("instances")).toObject();
-    } else if (QFileInfo::exists(sessionFilePath())) {
-        // 清单被占用、损坏或属于其他程序时不能按空会话覆盖。
-        return false;
-    }
-
-    QSet<QString> nextOwnedByMe;
-    if (session.drafts.isEmpty()) {
-        instances.remove(m_instanceId);
-    } else {
-        for (const auto& d : session.drafts) {
-            if (!d.draftId.isEmpty()) {
-                nextOwnedByMe.insert(d.draftId);
-            }
-        }
-        instances.insert(m_instanceId, serializeSessionObject(session));
-    }
-
-    for (auto it = instances.constBegin(); it != instances.constEnd(); ++it) {
-        if (it.key() != m_instanceId && nextOwnedByMe.intersects(extractIdsFromSession(it.value().toObject()))) {
-            return false;
-        }
-    }
-    bool ok = true;
-    if (instances.isEmpty()) {
-        if (QFileInfo::exists(sessionFilePath())) {
-            ok = QFile::remove(sessionFilePath());
-        }
-    } else {
-        QJsonObject root;
-        root.insert(QStringLiteral("app"), QStringLiteral("LiteText"));
-        root.insert(QStringLiteral("schemaVersion"), 2);
-        root.insert(QStringLiteral("instances"), instances);
-        ok = JsonConfigStore::writeObject(sessionFilePath(), root);
-    }
-
-    if (!ok) {
-        return false;
-    }
-
-    // Compute union of ALL draftIds still referenced by ANY instance (never delete another window's drafts!)
-    QSet<QString> keepAcrossAllInstances;
-    for (auto it = instances.constBegin(); it != instances.constEnd(); ++it) {
-        keepAcrossAllInstances.unite(extractIdsFromSession(it.value().toObject()));
-    }
-
-    // 只清理仍由本实例管理的文件。上次清单写入失败时，旧清单可能还包含已另存的正式文件。
-    for (const QString& id : m_managedDraftIds) {
-        if (!id.isEmpty() && !keepAcrossAllInstances.contains(id)) {
-            QFile::remove(draftFilePath(id));
-            TextMarks::remove(TextMarks::draftKey(id));
-        }
-    }
-
-    m_managedDraftIds = nextOwnedByMe;
-    if (session.drafts.isEmpty()) {
-        releaseInstanceLockLocked();
-    }
+    if (!shared && removeMarksIfUnshared && !TextMarks::remove(TextMarks::draftKey(draftId))) return false;
+    m_managedDraftIds.remove(draftId);
+    m_preservedFiles.remove(draftId);
+    if (!instances.contains(m_instanceId) && m_managedDraftIds.isEmpty()) releaseInstanceLockLocked();
     return true;
-}
-
-DraftSession DraftStore::loadSession() const {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    DraftSession combined;
-    QSet<QString> seenIds;
-
-    const auto maybeRoot = JsonConfigStore::readObject(sessionFilePath());
-    if (maybeRoot && isLiteTextV2Manifest(*maybeRoot)) {
-        const QJsonObject instances = maybeRoot->value(QStringLiteral("instances")).toObject();
-        for (auto it = instances.constBegin(); it != instances.constEnd(); ++it) {
-            const DraftSession part = parseSessionObject(it.value().toObject(), this);
-            const int baseOffset = static_cast<int>(combined.drafts.size());
-            for (const auto& d : part.drafts) {
-                if (!seenIds.contains(d.draftId)) {
-                    seenIds.insert(d.draftId);
-                    combined.drafts.push_back(d);
-                }
-            }
-            if (baseOffset == 0 && !part.drafts.isEmpty()) {
-                combined.activeDraftIndex = std::clamp(part.activeDraftIndex, 0, static_cast<int>(part.drafts.size()) - 1);
-            }
-        }
-    }
-
-    // Read-only fallback for legacy LiteText v1 session.json + .txt drafts
-    const auto maybeLegacy = JsonConfigStore::readObject(legacySessionFilePath());
-    if (maybeLegacy && isLiteTextLegacyV1Manifest(*maybeLegacy)) {
-        const DraftSession legacy = parseSessionObject(*maybeLegacy, this);
-        const int baseOffset = static_cast<int>(combined.drafts.size());
-        for (const auto& d : legacy.drafts) {
-            if (!seenIds.contains(d.draftId)) {
-                seenIds.insert(d.draftId);
-                combined.drafts.push_back(d);
-            }
-        }
-        if (baseOffset == 0 && !legacy.drafts.isEmpty()) {
-            combined.activeDraftIndex = std::clamp(legacy.activeDraftIndex, 0, static_cast<int>(legacy.drafts.size()) - 1);
-        }
-    }
-
-    return combined;
-}
-
-DraftSession DraftStore::claimRecoverableSession(bool* committed) {
-    if (committed) *committed = false;
-    std::lock_guard<std::mutex> lock(m_mutex);
-    DraftSession claimed;
-
-    // If neither modern nor legacy manifest exists, don't create directories or locks unnecessarily
-    const bool hasModern = QFileInfo::exists(sessionFilePath());
-    const bool hasLegacy = QFileInfo::exists(legacySessionFilePath());
-    if (!hasModern && !hasLegacy) {
-        if (committed) *committed = true;
-        return claimed;
-    }
-
-#ifdef _WIN32
-    Win32FileLockGuard dirLock(dirLockPath());
-    if (!dirLock.isLocked()) {
-        return claimed;
-    }
-#endif
-
-    QJsonObject instances;
-    if (QFileInfo::exists(sessionFilePath())) {
-        const auto maybeRoot = JsonConfigStore::readObject(sessionFilePath());
-        if (!maybeRoot || !isLiteTextV2Manifest(*maybeRoot)) return {};
-        instances = maybeRoot->value(QStringLiteral("instances")).toObject();
-    }
-
-    // 旧版可能在开关暂存后为同一 ID 留下两条记录，存活的实例始终优先。
-    QSet<QString> liveInstances;
-    QSet<QString> seenIds;
-    for (auto it = instances.constBegin(); it != instances.constEnd(); ++it) {
-        if (it.key() != m_instanceId && isInstanceActiveElsewhere(it.key())) {
-            liveInstances.insert(it.key());
-            seenIds.unite(extractIdsFromSession(it.value().toObject()));
-        }
-    }
-    QStringList claimedOldInstanceKeys;
-    bool setActiveIndex = false;
-
-    // 1. Claim ONLY unlocked (non-live) instances from litetext_draft_session.json
-    for (auto it = instances.constBegin(); it != instances.constEnd(); ++it) {
-        const QString instKey = it.key();
-        if (liveInstances.contains(instKey)) {
-            // Owned by another currently running window/process -> NEVER duplicate-restore or touch!
-            continue;
-        }
-        // 暂时缺失和被占用的文件也要保留索引，等控制器实际读取后再决定是否需要重试。
-        const DraftSession part = parseSessionObject(it.value().toObject(), nullptr);
-        const int baseOffset = static_cast<int>(claimed.drafts.size());
-        for (const auto& d : part.drafts) {
-            if (!seenIds.contains(d.draftId)) {
-                seenIds.insert(d.draftId);
-                claimed.drafts.push_back(d);
-            }
-        }
-        if (!setActiveIndex && !part.drafts.isEmpty()) {
-            claimed.activeDraftIndex = baseOffset + std::clamp(part.activeDraftIndex, 0, static_cast<int>(part.drafts.size()) - 1);
-            setActiveIndex = true;
-        }
-        if (instKey != m_instanceId) {
-            claimedOldInstanceKeys.push_back(instKey);
-        }
-    }
-
-    // 2. Migrate genuine legacy LiteText v1 session.json + <draftId>.txt drafts (NEVER touches third-party session.json!)
-    bool migratedLegacyManifest = false;
-    QStringList legacyTxtFilesToCleanup;
-    if (hasLegacy) {
-        const auto maybeLegacy = JsonConfigStore::readObject(legacySessionFilePath());
-        if (maybeLegacy && isLiteTextLegacyV1Manifest(*maybeLegacy)) {
-            const DraftSession legacy = parseSessionObject(*maybeLegacy, nullptr);
-            bool allLegacyMigrated = true;
-            const int baseOffset = static_cast<int>(claimed.drafts.size());
-            for (const auto& d : legacy.drafts) {
-                if (seenIds.contains(d.draftId)) continue;
-                const QString modernPath = draftFilePath(d.draftId);
-                const QString oldTxtPath = legacyDraftFilePath(d.draftId);
-                if (!QFileInfo::exists(modernPath) && QFileInfo::exists(oldTxtPath)) {
-                    QFile oldFile(oldTxtPath);
-                    if (oldFile.open(QIODevice::ReadOnly)) {
-                        const QByteArray bytes = oldFile.readAll();
-                        const bool complete = oldFile.error() == QFileDevice::NoError && bytes.size() == oldFile.size();
-                        oldFile.close();
-                        const bool copiedOk = complete && AtomicFileWriter::writeBytes(modernPath, bytes, true).error == SaveError::None;
-                        if (copiedOk) {
-                            legacyTxtFilesToCleanup.push_back(oldTxtPath);
-                        } else {
-                            allLegacyMigrated = false;
-                        }
-                    } else {
-                        allLegacyMigrated = false;
-                    }
-                }
-                if (!QFileInfo::exists(modernPath)) {
-                    allLegacyMigrated = false;
-                    continue;
-                }
-                seenIds.insert(d.draftId);
-                claimed.drafts.push_back(d);
-            }
-            if (!setActiveIndex && !legacy.drafts.isEmpty() && baseOffset < claimed.drafts.size()) {
-                claimed.activeDraftIndex = baseOffset +
-                    std::clamp(legacy.activeDraftIndex, 0, static_cast<int>(claimed.drafts.size()) - baseOffset - 1);
-                setActiveIndex = true;
-            }
-            if (!allLegacyMigrated) return {};
-            migratedLegacyManifest = true;
-        }
-    }
-
-    if (claimed.drafts.isEmpty()) {
-        if (committed) *committed = true;
-        return {};
-    }
-
-    // Transfer claimed ownership atomically to THIS instance while holding our OS instance lock
-    if (!ensureInstanceLockLocked()) {
-        return DraftSession{};
-    }
-
-    for (const QString& k : claimedOldInstanceKeys) {
-        instances.remove(k);
-    }
-    instances.insert(m_instanceId, serializeSessionObject(claimed));
-
-    QJsonObject root;
-    root.insert(QStringLiteral("app"), QStringLiteral("LiteText"));
-    root.insert(QStringLiteral("schemaVersion"), 2);
-    root.insert(QStringLiteral("instances"), instances);
-
-    if (!JsonConfigStore::writeObject(sessionFilePath(), root)) {
-        // 清单没有原子提交，所有权仍属于原会话。重试失败也不能释放当前打开的草稿。
-        if (m_managedDraftIds.isEmpty()) releaseInstanceLockLocked();
-        return {};
-    }
-    for (const auto& d : claimed.drafts) m_managedDraftIds.insert(d.draftId);
-    if (migratedLegacyManifest && QFile::remove(legacySessionFilePath())) {
-        for (const QString& oldTxt : legacyTxtFilesToCleanup) QFile::remove(oldTxt);
-    }
-    if (committed) *committed = true;
-    return claimed;
 }
 
 } // namespace litetext

@@ -58,6 +58,7 @@ struct AiSettings {
     QString endpointUrl = QStringLiteral("http://127.0.0.1:1234/v1/chat/completions");
     QString apiKey;               // Active endpoint's API key (never written to project files, logs, or exports)
     QString apiKeyBoundEndpoint;  // Normalized endpointUrl that apiKey belongs to (prevents cross-service leakage)
+    QStringList unavailableKeyEndpoints;
     QMap<QString, QString> endpointApiKeys; // Per-endpoint isolated API key store (normalized endpoint -> key)
     bool persistApiKeyEncrypted = false; // Tracks user opt-in so toggling other settings never wipes saved DPAPI key
     QString model = QStringLiteral("gpt-4o-mini");
@@ -93,18 +94,18 @@ struct AiSettings {
     static QString normalizeEndpointKey(const QString& rawUrl) {
         const QString trimmed = rawUrl.trimmed();
         if (trimmed.isEmpty()) return {};
-        const QUrl parsed(trimmed);
-        if (!parsed.isValid() || parsed.scheme().isEmpty() || parsed.host().isEmpty()) {
-            return trimmed;
-        }
+        const QUrl parsed(trimmed, QUrl::StrictMode);
+        if (!parsed.isValid() || (parsed.scheme() != "http" && parsed.scheme() != "https") ||
+            parsed.host().isEmpty() || parsed.authority().contains('@') || parsed.hasFragment()) return {};
         QUrl norm = parsed;
+        if (norm.port() == (norm.scheme()=="https" ? 443 : 80)) norm.setPort(-1);
         norm.setScheme(parsed.scheme().toLower());
         norm.setHost(parsed.host().toLower());
-        QString path = norm.path();
+        QString path = norm.path(QUrl::FullyEncoded);
         while (path.size() > 1 && path.endsWith(QLatin1Char('/'))) {
             path.chop(1);
         }
-        norm.setPath(path);
+        norm.setPath(path == "/" ? QString() : path, QUrl::StrictMode);
         return norm.toString(QUrl::FullyEncoded);
     }
 
@@ -165,6 +166,8 @@ struct AiSettings {
 };
 
 struct AiRequestSnapshot {
+    static constexpr int64_t maxSelectionBytes = 4 * 1024 * 1024;
+    QString validationError;
     bool webSearch = false;
     QString attachmentName;
     QByteArray attachmentUtf8;

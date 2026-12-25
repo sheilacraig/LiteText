@@ -3,6 +3,8 @@
 #include "core/text/GraphemeUtils.h"
 
 #include <QFileInfo>
+#include <QRegularExpression>
+#include <QStringDecoder>
 #include <algorithm>
 #include <atomic>
 
@@ -23,14 +25,22 @@ QString applyTemplateText(const QString& tplText,
                           const QString& currentLine,
                           const QString& filenameOnly,
                           const QString& cursorContext) {
-    QString out = tplText;
-    out.replace(QStringLiteral("{{selection}}"), selection);
-    out.replace(QStringLiteral("{{current_line}}"),
-                authorized.testFlag(ExtraField::CurrentLine) ? currentLine : QString());
-    out.replace(QStringLiteral("{{filename}}"),
-                authorized.testFlag(ExtraField::Filename) ? filenameOnly : QString());
-    out.replace(QStringLiteral("{{cursor_context}}"),
-                authorized.testFlag(ExtraField::CursorContext) ? cursorContext : QString());
+    // 只扫描原模板。选区和附加字段中出现的占位符都是普通正文。
+    static const QRegularExpression fields(QStringLiteral(R"(\{\{(selection|current_line|filename|cursor_context)\}\})"));
+    QString out;
+    qsizetype start = 0;
+    auto matches = fields.globalMatch(tplText);
+    while (matches.hasNext()) {
+        const auto match = matches.next();
+        out += QStringView(tplText).mid(start, match.capturedStart() - start);
+        const auto name = match.capturedView(1);
+        if (name == u"selection") out += selection;
+        else if (name == u"current_line" && authorized.testFlag(ExtraField::CurrentLine)) out += currentLine;
+        else if (name == u"filename" && authorized.testFlag(ExtraField::Filename)) out += filenameOnly;
+        else if (name == u"cursor_context" && authorized.testFlag(ExtraField::CursorContext)) out += cursorContext;
+        start = match.capturedEnd();
+    }
+    out += QStringView(tplText).mid(start);
     return out;
 }
 
@@ -40,6 +50,11 @@ QString AiRequestSnapshot::buildHumanPreview() const {
     QString out;
     out += QStringLiteral("目标服务：%1\n").arg(endpointUrl);
     out += QStringLiteral("模型名称：%1\n").arg(model);
+    out += webSearch ? QStringLiteral("联网搜索已开启\n") : QStringLiteral("联网搜索已关闭\n");
+    if (!attachmentName.isEmpty() || !attachmentUtf8.isEmpty())
+        out += QStringLiteral("附件 %1（%2 字节）\n").arg(attachmentName).arg(attachmentUtf8.size());
+    if (confidenceThreshold > 0)
+        out += QStringLiteral("请求 logprobs，置信度阈值 %1\n").arg(confidenceThreshold);
     if (temperature>=0) out += QStringLiteral("采样温度：%1\n").arg(temperature);
     out += QStringLiteral("凭据状态：已隐藏（不展示 API Key）\n");
 
@@ -86,15 +101,9 @@ QString AiRequestBuilder::extractCursorContext(const IDocument& doc,
 
     const int64_t rawAfterLen = std::min<int64_t>(totalBytes - clampedCaret, static_cast<int64_t>(afterChars) * 8 + 8);
     const QByteArray rawAfter = doc.readRange(clampedCaret, rawAfterLen);
-    int validEnd = rawAfter.size();
-    while (validEnd > 0 && (static_cast<uint8_t>(rawAfter[validEnd - 1]) & 0xC0) == 0x80) {
-        --validEnd;
-    }
-    if (validEnd > 0 && validEnd < rawAfter.size()) {
-        const uint8_t b = static_cast<uint8_t>(rawAfter[validEnd - 1]);
-        if (b >= 0xC0) --validEnd;
-    }
-    QString afterStr = QString::fromUtf8(rawAfter.constData(), validEnd);
+    // 增量解码器只暂存末尾尚未收齐的字节，完整的汉字和表情均保留。
+    QStringDecoder decoder(QStringDecoder::Utf8, QStringConverter::Flag::ConvertInitialBom);
+    QString afterStr = decoder(rawAfter);
     afterStr = GraphemeUtils::sliceFirstGraphemes(afterStr, afterChars);
 
     if (beforeOut) *beforeOut = beforeStr;
@@ -116,15 +125,18 @@ AiRequestSnapshot AiRequestBuilder::buildSelectionSnapshot(
 
     const SelectionRange sel = doc.selection();
     snap.targetDocId = doc.docId();
-    snap.targetDocVersion = doc.contentVersion();
+    snap.targetDocVersion = doc.viewVersion();
     snap.selectionStart = sel.startByte;
     snap.selectionEnd = sel.endByte;
+    if (sel.selectedBytes() > AiRequestSnapshot::maxSelectionBytes) {
+        snap.validationError = QStringLiteral("选区超过 4 MiB，请缩小选区。");
+        return snap;
+    }
     snap.originalSelectionText = QString::fromUtf8(doc.readRange(sel.startByte, sel.selectedBytes()));
 
     snap.templateId = tpl.id;
     snap.templateName = tpl.name;
     snap.requestedExtras = AiTemplateStore::detectExtraFields(tpl);
-    snap.authorizedExtras = snap.requestedExtras & authorizedExtras;
 
     if (snap.requestedExtras.testFlag(ExtraField::CurrentLine)) {
         snap.currentLinePreview = QString::fromUtf8(doc.lineBytes(sel.line));
@@ -139,6 +151,14 @@ AiRequestSnapshot AiRequestBuilder::buildSelectionSnapshot(
             doc, sel.caretByte, settings.inlineContextBeforeChars, settings.inlineContextAfterChars);
     }
 
+    setSelectionExtras(snap, tpl, authorizedExtras);
+    return snap;
+}
+
+void AiRequestBuilder::setSelectionExtras(AiRequestSnapshot& snap, const AiTemplate& tpl,
+                                           ExtraFieldFlags authorizedExtras) {
+    snap.authorizedExtras = snap.requestedExtras & authorizedExtras;
+    snap.messages.clear();
     const QString sysText = applyTemplateText(
         tpl.systemPrompt,
         snap.originalSelectionText,
@@ -159,7 +179,6 @@ AiRequestSnapshot AiRequestBuilder::buildSelectionSnapshot(
         snap.messages.push_back({QStringLiteral("system"), sysText});
     }
     snap.messages.push_back({QStringLiteral("user"), userText});
-    return snap;
 }
 
 AiRequestSnapshot AiRequestBuilder::buildChatSnapshot(
@@ -179,10 +198,14 @@ AiRequestSnapshot AiRequestBuilder::buildChatSnapshot(
     if (doc != nullptr) {
         const SelectionRange sel = doc->selection();
         snap.targetDocId = doc->docId();
-        snap.targetDocVersion = doc->contentVersion();
+        snap.targetDocVersion = doc->viewVersion();
         snap.selectionStart = sel.startByte;
         snap.selectionEnd = sel.endByte;
         if (attachSelection && !sel.isEmpty()) {
+            if (sel.selectedBytes() > AiRequestSnapshot::maxSelectionBytes) {
+                snap.validationError = QStringLiteral("选区超过 4 MiB，请缩小选区。");
+                return snap;
+            }
             snap.originalSelectionText = QString::fromUtf8(doc->readRange(sel.startByte, sel.selectedBytes()));
             finalUserMsg += QStringLiteral("\n\n[附带选区]\n%1").arg(snap.originalSelectionText);
         }
@@ -205,7 +228,7 @@ AiRequestSnapshot AiRequestBuilder::buildInlineCompletionSnapshot(
 
     const SelectionRange sel = doc.selection();
     snap.targetDocId = doc.docId();
-    snap.targetDocVersion = doc.contentVersion();
+    snap.targetDocVersion = doc.viewVersion();
     snap.selectionStart = sel.caretByte;
     snap.selectionEnd = sel.caretByte;
     snap.requestedExtras = ExtraField::CursorContext;
@@ -235,7 +258,8 @@ AiRequestSnapshot AiRequestBuilder::buildInlineCompletionSnapshot(
 bool AiRequestBuilder::isSnapshotValidForSend(const AiRequestSnapshot& snapshot,
                                               const AiSettings& currentSettings,
                                               const IDocument* currentDoc) {
-    if (AiSettings::normalizeEndpointKey(snapshot.endpointUrl) !=
+    if (!snapshot.validationError.isEmpty() || AiSettings::normalizeEndpointKey(snapshot.endpointUrl).isEmpty() ||
+        AiSettings::normalizeEndpointKey(snapshot.endpointUrl) !=
         AiSettings::normalizeEndpointKey(currentSettings.endpointUrl)) {
         return false;
     }
@@ -247,7 +271,12 @@ bool AiRequestBuilder::isSnapshotValidForSend(const AiRequestSnapshot& snapshot,
     if (referencesSelection || snapshot.kind == AiRequestKind::InlineCompletion) {
         if (!currentDoc) return false;
         if (currentDoc->docId() != snapshot.targetDocId) return false;
-        if (currentDoc->contentVersion() != snapshot.targetDocVersion) return false;
+        if (currentDoc->viewVersion() != snapshot.targetDocVersion) return false;
+        if (snapshot.authorizedExtras.testFlag(ExtraField::Filename) &&
+            safeFileNameOnly(currentDoc->filePath()) != snapshot.filenamePreview) return false;
+        if (snapshot.authorizedExtras.testFlag(ExtraField::CursorContext) &&
+            (snapshot.cursorContextBeforeChars != currentSettings.inlineContextBeforeChars ||
+             snapshot.cursorContextAfterChars != currentSettings.inlineContextAfterChars)) return false;
         const SelectionRange sel = currentDoc->selection();
         if (referencesSelection) {
             if (sel.startByte != snapshot.selectionStart || sel.endByte != snapshot.selectionEnd) {

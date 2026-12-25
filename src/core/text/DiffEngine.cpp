@@ -62,7 +62,7 @@ QVector<DiffSegment> lcsDiffTokens(const QVector<Token>& a,
             if (isStopped(stop, i)) return {};
             pushSeg(DiffSegment::Kind::Delete, toStr(a[prefix + i]));
         }
-    } else if (static_cast<int64_t>(midN) * midM > 2'500'000) {
+    } else if (midN > 9'000'000 / midM || midN > 65535 || midM > 65535) {
         for (qsizetype i = 0; i < midN; ++i) {
             if (isStopped(stop, i)) return {};
             pushSeg(DiffSegment::Kind::Delete, toStr(a[prefix + i]));
@@ -72,8 +72,8 @@ QVector<DiffSegment> lcsDiffTokens(const QVector<Token>& a,
             pushSeg(DiffSegment::Kind::Insert, toStr(b[prefix + j]));
         }
     } else {
-        std::vector<uint32_t> dp(static_cast<size_t>(midN + 1) * static_cast<size_t>(midM + 1), 0);
-        auto at = [&](qsizetype i, qsizetype j) -> uint32_t& {
+        std::vector<uint16_t> dp(static_cast<size_t>(midN + 1) * static_cast<size_t>(midM + 1), 0);
+        auto at = [&](qsizetype i, qsizetype j) -> uint16_t& {
             return dp[static_cast<size_t>(i) * static_cast<size_t>(midM + 1) + static_cast<size_t>(j)];
         };
 
@@ -141,7 +141,8 @@ QVector<DiffSegment> DiffEngine::compute(const QString& original, const QString&
         qsizetype start = 0;
         for (qsizetype i = 0; i < s.size(); ++i) {
             if (isStopped(stop, i)) return QVector<QString>{};
-            if (s[i] == QLatin1Char('\n')) {
+            if (s[i] == QLatin1Char('\n') || s[i] == QLatin1Char('\r')) {
+                if (s[i] == '\r' && i + 1 < s.size() && s[i + 1] == '\n') ++i;
                 lines.push_back(s.mid(start, i - start + 1));
                 start = i + 1;
             }

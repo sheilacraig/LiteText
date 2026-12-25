@@ -38,7 +38,17 @@ int64_t GraphemeUtils::countGraphemes(const QByteArray& utf8) {
 
 int64_t GraphemeUtils::countGraphemes(const QByteArray& utf8, const std::atomic<bool>& cancelled) {
     if (cancelled.load(std::memory_order_relaxed)) return -1;
-    const QString text = QString::fromUtf8(utf8);
+    int64_t count = utf8.size();
+    for (qsizetype i = 0; i < utf8.size(); ++i) {
+        if ((i & 4095) == 0 && cancelled.load(std::memory_order_relaxed)) return -1;
+        if (static_cast<unsigned char>(utf8[i]) >= 0x80)
+            return countGraphemes(QString::fromUtf8(utf8), cancelled);
+        if (i && utf8[i] == '\n' && utf8[i - 1] == '\r') --count;
+    }
+    return cancelled.load(std::memory_order_relaxed) ? -1 : count;
+}
+
+int64_t GraphemeUtils::countGraphemes(const QString& text, const std::atomic<bool>& cancelled) {
     if (cancelled.load(std::memory_order_relaxed)) return -1;
     QTextBoundaryFinder finder(QTextBoundaryFinder::Grapheme, text);
     int64_t count = 0;
@@ -60,12 +70,13 @@ int64_t GraphemeUtils::countGraphemes(const QString& text) {
 }
 
 int64_t GraphemeUtils::utf8OffsetToGraphemeColumn(const QByteArray& lineUtf8, int64_t byteOffsetInLine) {
-    const int64_t clamped = std::clamp<int64_t>(byteOffsetInLine, 0, lineUtf8.size());
+    int64_t clamped = std::clamp<int64_t>(byteOffsetInLine, 0, lineUtf8.size());
+    while (clamped > 0 && clamped < lineUtf8.size() && (lineUtf8[clamped] & 0xc0) == 0x80) --clamped;
     if (clamped == 0) return 0;
     if (isPureAscii(lineUtf8.constData(), clamped)) {
         return countAsciiGraphemes(lineUtf8.constData(), clamped);
     }
-    const QString prefix = QString::fromUtf8(lineUtf8.constData(), static_cast<int>(clamped));
+    const QString prefix = QString::fromUtf8(lineUtf8.constData(), clamped);
     return countGraphemes(prefix);
 }
 

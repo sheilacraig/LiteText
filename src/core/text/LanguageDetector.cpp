@@ -37,8 +37,8 @@ const QList<Rule>& contentRules() {
         {TextLanguage::TypeScript, 85, QRegularExpression(QStringLiteral(R"(^\s*(?:export\s+)?(?:interface\s+\w+\s*(?:extends[^\n{]+)?\{|type\s+\w+\s*=|(?:const|let)\s+\w+\s*:\s*(?:string|number|boolean|\w+\[\])\b))"), multiline)},
         {TextLanguage::JavaScript, 85, QRegularExpression(QStringLiteral(R"(^\s*(?:(?:export\s+)?(?:async\s+)?function\s+\w+\s*\(|(?:const|let|var)\s+\w+\s*=|import\s+[^\n]+\s+from\s+['"]|export\s+default\b))"), multiline)},
         {TextLanguage::Python, 85, QRegularExpression(QStringLiteral(R"(^\s*(?:(?:async\s+)?def\s+\w+\s*\([^\n]*\)\s*(?:->[^\n:]+)?\s*:|class\s+\w+(?:\([^\n]*\))?\s*:|from\s+[\w.]+\s+import\s+\w+))"), multiline)},
-        {TextLanguage::Sql, 85, QRegularExpression(QStringLiteral(R"(^\s*(?:SELECT\s+[^;]+\s+FROM\s+|CREATE\s+TABLE\s+|INSERT\s+INTO\s+|DELETE\s+FROM\s+|UPDATE\s+\w+\s+SET\s+))"), multiline | QRegularExpression::CaseInsensitiveOption)},
-        {TextLanguage::Css, 85, QRegularExpression(QStringLiteral(R"((?:^|\n)\s*[.#@a-zA-Z][\w\s.#:>+*,()=-]*\{\s*(?:[\w-]+\s*:\s*[^{};]+;))"))},
+        {TextLanguage::Sql, 85, QRegularExpression(QStringLiteral(R"(^[ \t]*(?:SELECT[ \t]++[^;\r\n]{1,1024}?[ \t]++FROM[ \t]+|CREATE[ \t]+TABLE[ \t]+|INSERT[ \t]+INTO[ \t]+|DELETE[ \t]+FROM[ \t]+|UPDATE[ \t]+\w+[ \t]+SET[ \t]+))"), multiline | QRegularExpression::CaseInsensitiveOption)},
+        {TextLanguage::Css, 85, QRegularExpression(QStringLiteral(R"((?:^|\n)[ \t]*[.#@a-zA-Z][\w \t.#:>+*,()=-]{0,512}\{[ \t]*(?:[\w-]+[ \t]*:[ \t]*[^{};\r\n]{1,1024};))"))},
     };
     return rules;
 }

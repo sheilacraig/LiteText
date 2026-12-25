@@ -20,6 +20,7 @@ public:
     explicit AiSettingsDialog(const AiSettings& current, QWidget* parent = nullptr);
 
     AiSettings resultSettings() const;
+    void accept() override;
 
     // Programmatic accessors for automated UI verification
     void setEndpointUrl(const QString& url);
@@ -34,6 +35,8 @@ private:
     void updateInlineAuthHint();
 
     AiSettings m_initial;
+    int m_authorizedBefore = 0;
+    int m_authorizedAfter = 0;
     QMap<QString, QString> m_endpointKeys;
     QString m_activeEndpointKey;
     bool m_updatingKeyField = false;

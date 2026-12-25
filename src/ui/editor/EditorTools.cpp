@@ -98,10 +98,12 @@ void EditorTools::bind(ScintillaEditorView* v) {
 void EditorTools::goLine() {
     if (!current()) return;
     auto d = current()->scintillaDocument();
+    const auto version = d->viewVersion();
     bool ok = false;
     const auto n = QInputDialog::getText(m_window, tr("跳转到行"), tr("行号（从 1 开始）"),
         QLineEdit::Normal, {}, &ok).toLongLong();
-    if (!ok || n < 1) return;
+    if (!ok || n < 1 || !current() || current()->scintillaDocument() != d ||
+        d->viewVersion() != version || d->isApplyingReplacement()) return;
     if (d->isPaged()) d->navigate(Jump::Line, n);
     else if (n <= d->lineCount()) current()->send(SCI_GOTOLINE, n-1);
     else message(tr("行号超出范围"));

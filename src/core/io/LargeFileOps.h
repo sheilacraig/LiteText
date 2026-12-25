@@ -89,13 +89,15 @@ public:
 
     // 逐行流式查询分页大文件（仅支持 Regex / Filter / Extract / Frequency；
     // 正则匹配按单行执行，不支持跨行模式。高频结果默认受普通文档容量限制，截断时保留完整词条数。
+    // 高频统计需要溢写时优先使用 tempDir，留空时使用应用的本地数据目录。
     static LargeQueryResult queryPaged(const PagedFile& file,
                                        const data::Query& query,
                                        const std::atomic<bool>& stop,
                                        int hitLimit = 5000,
                                        qint64 extractByteLimit = 0,
                                        const FirstHit& onFirst = {},
-                                       const Progress& onProgress = {});
+                                       const Progress& onProgress = {},
+                                       const QString& tempDir = {});
 
     static ExternalOpResult filterToFile(const PagedFile& file,
                                          const data::Query& query,

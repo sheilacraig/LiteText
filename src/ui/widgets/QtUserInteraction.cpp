@@ -20,13 +20,10 @@ void QtUserInteraction::showInfo(const QString& title, const QString& message) {
 }
 
 bool QtUserInteraction::askConfirm(const QString& title, const QString& message, bool defaultYes) {
-    const auto ans = QMessageBox::question(
-        m_parent,
-        title,
-        message,
-        QMessageBox::Yes | QMessageBox::No,
-        defaultYes ? QMessageBox::Yes : QMessageBox::No);
-    return ans == QMessageBox::Yes;
+    QMessageBox box(QMessageBox::Question, title, message, QMessageBox::Yes | QMessageBox::No, m_parent);
+    box.setTextFormat(Qt::PlainText);
+    box.setDefaultButton(defaultYes ? QMessageBox::Yes : QMessageBox::No);
+    return box.exec() == QMessageBox::Yes;
 }
 
 bool QtUserInteraction::askSaveAfterFailure(const QString& title, const QString& errorMessage) {

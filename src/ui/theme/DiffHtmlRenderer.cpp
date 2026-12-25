@@ -19,7 +19,9 @@ QString escapeHtmlPreservingSpaces(const QString& s, const std::atomic<bool>* st
         else if (ch == QLatin1Char('<')) out += QStringLiteral("&lt;");
         else if (ch == QLatin1Char('>')) out += QStringLiteral("&gt;");
         else if (ch == QLatin1Char('\n')) out += QStringLiteral("<br/>");
-        else if (ch == QLatin1Char('\r')) continue;
+        else if (ch == QLatin1Char('\r')) {
+            if (step == s.size() || s.at(step) != QLatin1Char('\n')) out += QStringLiteral("<br/>");
+        }
         else if (ch == QLatin1Char('\t')) out += QStringLiteral("&nbsp;&nbsp;&nbsp;&nbsp;");
         else if (ch == QLatin1Char(' ')) out += QStringLiteral("&nbsp;");
         else out += ch;

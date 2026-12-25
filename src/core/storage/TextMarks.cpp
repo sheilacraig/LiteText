@@ -1,3 +1,4 @@
+#include "core/io/AtomicFileWriter.h"
 #include "TextMarks.h"
 #include "AppPaths.h"
 #include <QCryptographicHash>
@@ -38,6 +39,7 @@ bool TextMarks::covers(const QVector<Range>& ranges,Attribute flag) const {
 }
 
 bool TextMarks::apply(QVector<Range> ranges,Attribute attribute,int color,int step) {
+    ranges.removeIf([](const Range& r) { return r.first < 0 || r.second <= r.first; });
     if (ranges.isEmpty()) return false;
     const bool shouldRemove=attribute>=Bold && attribute!=Clear && covers(ranges,attribute);
     std::sort(ranges.begin(),ranges.end());
@@ -83,15 +85,28 @@ bool TextMarks::apply(QVector<Range> ranges,Attribute attribute,int color,int st
 void TextMarks::splice(qint64 start,qint64 length,bool insertion,int step,bool undo,bool redo) {
     if (!undo && !redo) {
         m_redo.clear();
-        while (!m_deleted.isEmpty() && m_deleted.lastKey()>=step) m_deleted.erase(std::prev(m_deleted.end()));
+        while (!m_deleted.isEmpty() && m_deleted.lastKey()>step) m_deleted.erase(std::prev(m_deleted.end()));
+        m_undoneInserts.clear();
         while (!m_undo.isEmpty() && m_undo.last().step>step) m_undo.removeLast();
     }
-    if (m_spans.isEmpty() && m_deleted.isEmpty()) return;
+    if (m_spans.isEmpty() && m_deleted.isEmpty() && m_undoneInserts.isEmpty()) return;
     // 被删除的标注与原生撤销动作一起恢复。选区外侧紧挨边界输入的文字不继承样式。
     Spans next;
     if (insertion) {
-        const bool restoring=m_deleted.contains(step);
-        const auto restore=m_deleted.take(step);
+        // 替换的删除和插入可能同属一步，两个方向的记录不能相互遮挡。
+        auto& history=redo?m_undoneInserts:m_deleted;
+        auto it=history.find(step);
+        bool restoring=false;
+        Spans restore;
+        if ((undo || redo) && it!=history.end() && !it->entries.isEmpty()) {
+            const auto& entry=it->entries.last();
+            restoring=entry.start==start && entry.length==length;
+            if (restoring) {
+                it->cost-=1+entry.spans.size();
+                restore=it->entries.takeLast().spans;
+                if (it->entries.isEmpty()) history.erase(it);
+            }
+        }
         for (const auto& s:std::as_const(m_spans)) {
             if (s.start>=start) break;
             append(next,s.start,std::min(start,s.end),s.style);
@@ -111,7 +126,21 @@ void TextMarks::splice(qint64 start,qint64 length,bool insertion,int step,bool u
         const bool gap=std::any_of(next.cbegin(),next.cend(),[start](const Span& s) {
             return s.start<start && s.end>start;
         });
-        if (!removed.isEmpty() || gap) m_deleted.insert(step,std::move(removed));
+        auto& history=undo?m_undoneInserts:m_deleted;
+        if (!removed.isEmpty() || gap || history.contains(step)) {
+            // 撤销按步号倒序记录。整步超限时不保留残缺记录，避免恢复到错误的位置。
+            constexpr int maxSteps=64;
+            constexpr qsizetype maxCost=4096;
+            auto& group=history[step];
+            if (group.cost<=maxCost) {
+                group.cost+=1+removed.size();
+                if (group.cost<=maxCost)
+                    group.entries.push_back({start,length,std::move(removed)});
+                else group.entries={};
+            }
+            if (history.size()>maxSteps)
+                history.erase(undo?std::prev(history.end()):history.begin());
+        }
     }
     m_spans=std::move(next);
 }
@@ -133,6 +162,7 @@ void TextMarks::resetHistory() {
     m_undo.clear();
     m_redo.clear();
     m_deleted.clear();
+    m_undoneInserts.clear();
 }
 
 void TextMarks::reset(Spans spans) {
@@ -160,12 +190,15 @@ bool TextMarks::write(const QString& key,const QString& revision,const Spans& sp
     const auto data=QJsonDocument(QJsonObject{{"version",1},{"revision",revision},{"spans",records}})
         .toJson(QJsonDocument::Compact);
     QSaveFile file(path);
-    return file.open(QIODevice::WriteOnly) && file.write(data)==data.size() && file.commit();
+    return file.open(QIODevice::WriteOnly) && file.write(data)==data.size() && AtomicFileWriter::syncToDisk(file) && file.commit();
 }
 
 bool TextMarks::read(const QString& key,const QString& revision,qint64 length,Spans& spans) {
     QFile file(storagePath(key));
-    if (!file.exists()) return true;
+    if (!file.exists()) {
+        spans.clear();
+        return true;
+    }
     if (!file.open(QIODevice::ReadOnly) || file.size()>64*1024*1024) return false;
     const auto root=QJsonDocument::fromJson(file.readAll()).object();
     if (root.value("version").toInt()!=1 || root.value("revision").toString()!=revision ||

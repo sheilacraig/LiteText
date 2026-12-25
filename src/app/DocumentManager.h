@@ -8,7 +8,7 @@
 
 #include <QFileSystemWatcher>
 #include <QObject>
-#include <QSet>
+#include <QHash>
 #include <QString>
 #include <functional>
 #include <utility>
@@ -50,6 +50,7 @@ public:
     void cancelCloseAll() { m_closeDiscardedDocs.clear(); }
     bool closeTab(int index, bool interactive = true, bool draftAutoSaveActive = false);
     bool reloadCurrentFromDisk(bool interactive = true);
+    bool reloadPrepared(const QString& path, uint64_t id, uint64_t version, const PreparedLoad& prepared);
 
     // Returns true if window close may proceed (all dirty named files & un-persisted untitled drafts handled)
     bool confirmCloseAllDocuments(bool draftAutoSaveActive, bool draftsFlushedOk = true);
@@ -80,7 +81,9 @@ private:
     IUserInteraction* interaction(bool interactive) const;
     void watchFilePath(const QString& path);
     void unwatchFilePathIfUnused(const QString& path);
-    bool confirmSaveBeforeClose(IEditorView* view, bool interactive);
+    bool savingDocument(uint64_t id) const { return m_savingDocId == id || m_deferredSaveDocId == id; }
+    IEditorView* unchangedView(uint64_t id, uint64_t version) const;
+    bool saveView(IEditorView* view, bool interactive);
     bool requestSave(IEditorView* view, const QString& path, bool interactive, bool saveAs,
                      std::optional<FileDiskMeta> expectedMeta);
     void completeSave(const SaveRequest& request, const SaveResult& result);
@@ -98,7 +101,7 @@ private:
     uint64_t m_deferredSaveDocId = 0;
     struct PendingClose { uint64_t docId; bool interactive; bool draftAutoSaveActive; };
     std::optional<PendingClose> m_closeAfterSave;
-    QSet<uint64_t> m_closeDiscardedDocs;
+    QHash<uint64_t, uint64_t> m_closeDiscardedDocs;
 };
 
 } // namespace litetext

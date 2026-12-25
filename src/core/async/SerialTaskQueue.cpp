@@ -2,11 +2,17 @@
 
 #include <QDebug>
 #include <QPointer>
+#include <QSet>
 #include <QThread>
 #include <exception>
 #include <utility>
 
 namespace litetext {
+
+namespace {
+// 仅由创建队列的线程维护，运行期间仍由 deleteLater 及时回收已退出的线程。
+thread_local QSet<QThread*> retiredWorkers;
+}
 
 class TaskWorker final : public QObject {
     Q_OBJECT
@@ -34,8 +40,18 @@ SerialTaskQueue::SerialTaskQueue(QObject* parent) : QObject(parent) {}
 
 SerialTaskQueue::~SerialTaskQueue() {
     if (!m_worker) return;
+    retiredWorkers.insert(m_thread);
+    connect(m_thread, &QObject::destroyed, [thread = m_thread] { retiredWorkers.remove(thread); });
     // 停止指令排在所有任务之后，工作线程不引用控制器或编辑器。
     QMetaObject::invokeMethod(m_worker, []() { QThread::currentThread()->quit(); }, Qt::QueuedConnection);
+}
+
+void SerialTaskQueue::waitForRetiredWorkers() {
+    while (!retiredWorkers.isEmpty()) {
+        auto* thread = *retiredWorkers.begin();
+        thread->wait();
+        delete thread;
+    }
 }
 
 void SerialTaskQueue::ensureWorker() {

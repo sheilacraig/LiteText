@@ -84,6 +84,7 @@ private slots:
         view.setInitialContent(initial, true);
         FindReplaceBar bar;
         bar.setTargetView(&view);
+        bar.setMatchCase(false);
         bar.openReplace(QStringLiteral("ss"));
         bar.setReplaceText(QStringLiteral("替"));
         bar.replaceAllAction();

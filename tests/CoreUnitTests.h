@@ -12,6 +12,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QSemaphore>
 #include <stdexcept>
@@ -54,6 +55,21 @@ private slots:
         QVERIFY(completed->tryAcquire(1, 2000));
         QCoreApplication::processEvents();
         QVERIFY(!callbackCalled);
+    }
+
+    void test_exit_waits_for_final_writes_without_event_loop() {
+        auto release = std::make_shared<QSemaphore>();
+        auto finished = std::make_shared<QSemaphore>();
+        {
+            SerialTaskQueue tasks;
+            tasks.submit([release] { release->acquire(); });
+            tasks.submit([finished] { finished->release(); });
+        }
+        QCOMPARE(finished->available(), 0);
+        release->release();
+        SerialTaskQueue::waitForRetiredWorkers();
+        QCOMPARE(finished->available(), 1);
+        SerialTaskQueue::waitForRetiredWorkers();
     }
 
     void test_eol_serialization_and_labels() {
@@ -119,6 +135,8 @@ private slots:
     void test_app_paths_portable_mode_and_atomic_settings() {
         QTemporaryDir tempDir;
         QVERIFY(tempDir.isValid());
+        const auto previous = AppPaths::portableBaseDir();
+        const auto restore = qScopeGuard([&] { AppPaths::setPortableBaseDir(previous); });
         AppPaths::setPortableBaseDir(tempDir.path());
 
         QVERIFY(AppPaths::appSettingsFile().startsWith(QDir::cleanPath(tempDir.path())));
@@ -132,7 +150,6 @@ private slots:
         QCOMPARE(loaded.tabWidth, 2);
         QCOMPARE(loaded.themeId, QStringLiteral("dark"));
 
-        AppPaths::setPortableBaseDir({});
     }
 
     void test_E02_invalid_utf8_and_binary_blocked() {

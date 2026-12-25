@@ -4,10 +4,7 @@
 #include <QVector>
 #include <algorithm>
 #include <cstring>
-#include <mutex>
-#include <string>
-#include "CaseConvert.h"
-#include "UniConversion.h"
+#include "UnicodeFold.h"
 
 namespace litetext {
 namespace {
@@ -24,21 +21,13 @@ QByteArrayView foldedCharacter(QByteArrayView text, qsizetype pos, qsizetype& wi
         ascii = static_cast<char>(lead >= 'A' && lead <= 'Z' ? lead + 32 : lead);
         return {&ascii, 1};
     }
-    using namespace Scintilla::Internal;
-    const auto available = std::min<qsizetype>(UTF8BytesOfLead[lead], text.size() - pos);
-    width = UTF8Classify(reinterpret_cast<const unsigned char*>(text.data() + pos), static_cast<int>(available)) & UTF8MaskWidth;
-    if (width <= 0) width = 1;
-    const auto original = text.sliced(pos, width);
-    const auto cp = UnicodeFromUTF8(std::string_view(original.data(), static_cast<size_t>(width)));
-    if (const char* fold = CaseConvert(cp, CaseConversion::fold)) return {fold, static_cast<qsizetype>(std::strlen(fold))};
-    return original;
+    return unicode::foldNonAscii(text, pos, width);
 }
 
 } // namespace
 
 void initializeLiteralMatching() {
-    static std::once_flag initialized;
-    std::call_once(initialized, []() { Scintilla::Internal::ConverterFor(Scintilla::Internal::CaseConversion::fold); });
+    unicode::initializeFold();
 }
 
 bool scanLiteralMatches(QByteArrayView text, QByteArrayView query, bool matchCase,

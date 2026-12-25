@@ -11,6 +11,7 @@
 #include <QPixmap>
 #include <QTimer>
 
+#include <chrono>
 #include <cstdio>
 
 namespace litetext {
@@ -64,13 +65,13 @@ void BenchHooks::installIfRequested(QApplication& app, MainWindow& window, const
         return;
     }
 
-    if (opts.benchIdleSeconds > 0) {
+    if (opts.benchIdleSeconds > 0 && opts.benchIdleSeconds <= CliOptions::maxIdleSeconds) {
         const int idleSec = opts.benchIdleSeconds;
         QObject::connect(&window, &MainWindow::firstPaintReady, &app, [&app, idleSec]() {
             const int settleMs = idleSec >= 30 ? 10000 : 1000;
             QTimer::singleShot(settleMs, &app, [&app, idleSec]() {
                 const auto before = ProcessMetrics::captureCurrentProcess();
-                QTimer::singleShot(idleSec * 1000, &app, [&app, before, idleSec]() {
+                QTimer::singleShot(std::chrono::seconds(idleSec), &app, [&app, before, idleSec]() {
                     const auto after = ProcessMetrics::captureCurrentProcess();
                     const double deltaCpuMs = after.cpuTimeMs - before.cpuTimeMs;
                     const double cpuPctOneCore = (deltaCpuMs / (idleSec * 1000.0)) * 100.0;

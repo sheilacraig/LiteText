@@ -4,12 +4,16 @@
 #include "ui/MainWindow.h"
 #include "ui/icons/AppIcons.h"
 
+#include "core/async/SerialTaskQueue.h"
+#include <QScopeGuard>
 #include <QApplication>
 #include <QFileInfo>
 #include <QFont>
+#include <cstdio>
 
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
+    const auto shutdown = qScopeGuard(&litetext::SerialTaskQueue::waitForRetiredWorkers);
     app.setApplicationName(QStringLiteral("LiteText"));
     app.setOrganizationName(QStringLiteral("LiteText"));
     app.setApplicationVersion(QStringLiteral("0.1.0"));
@@ -18,6 +22,10 @@ int main(int argc, char* argv[]) {
     app.setWindowIcon(litetext::AppIcons::appIcon());
 
     const litetext::CliOptions opts = litetext::CliOptions::parse(app.arguments());
+    if (!opts.error.isEmpty()) {
+        std::fprintf(stderr, "%s\n", opts.error.toUtf8().constData());
+        return 2;
+    }
     if (!opts.portableDir.isEmpty()) {
         litetext::AppPaths::setPortableBaseDir(opts.portableDir);
     }

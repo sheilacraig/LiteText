@@ -78,7 +78,7 @@ private:
         uint64_t docId = 0;
         uint64_t docVersion = 0;
         QString query;
-        bool matchCase = false;
+        bool matchCase = true;
         bool selectionOnly = false;
         int64_t scopeStart = -1;
         int64_t scopeEnd = -1;
@@ -130,6 +130,7 @@ private:
     // Cached match count & background async counting
     ReplaceOrchestrator m_orchestrator;
     uint64_t m_viewVersion = 0;
+    uint64_t m_contentVersion = 0;
     bool m_hasSplice = false;
     bool m_editing = false;
     int64_t m_lastReplacementCount = 0;

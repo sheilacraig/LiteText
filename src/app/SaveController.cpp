@@ -1,4 +1,5 @@
 #include "SaveController.h"
+#include "core/document/IPagedDocument.h"
 #include "core/io/FileIO.h"
 #include "core/io/PagedFile.h"
 #include "core/io/TextCodec.h"
@@ -32,13 +33,14 @@ bool SaveController::start(SaveRequest request, DocumentProvider provider) {
 void SaveController::advanceSnapshot() {
     if (!m_snapshot) return;
     auto* doc = m_document ? m_document() : nullptr;
-    if (!doc || doc->docId() != m_snapshot->request.docId || doc->isApplyingReplacement()) {
+    const auto fail = [this](const QString& message) {
         const auto request = m_snapshot->request;
         m_snapshot.reset();
         m_document = {};
-        emit finished(request, {SaveError::WriteFailed, tr("文档不可用，已取消保存。"), {}});
-        return;
-    }
+        emit finished(request, {SaveError::WriteFailed, message, {}});
+    };
+    if (!doc || doc->docId() != m_snapshot->request.docId || doc->isApplyingReplacement())
+        return fail(tr("文档不可用，已取消保存。"));
     // 输入继续发生时重建尚未提交的快照，绝不把不同版本的分块混在一起。
     if (doc->contentVersion() != m_snapshot->request.version) {
         m_snapshot->request.version = doc->contentVersion();
@@ -47,20 +49,19 @@ void SaveController::advanceSnapshot() {
     }
     m_snapshot->request.encoding = doc->encoding().name;
     m_snapshot->request.writeBom = doc->encoding().hasBom;
-    if (doc->isPaged()) m_snapshot->paged = doc->pagedSnapshot();
+    if (doc->isPaged()) {
+        const auto* paged = dynamic_cast<const IPagedDocument*>(doc);
+        m_snapshot->paged = paged ? paged->pagedSnapshot() : nullptr;
+        if (!m_snapshot->paged || !m_snapshot->paged->valid() || m_snapshot->request.encoding != "UTF-8")
+            return fail(tr("分页快照无效或编码不受支持，已取消保存。"));
+    }
     QElapsedTimer slice;
     slice.start();
     const auto length = m_snapshot->paged ? 0 : doc->byteLength();
     while (m_snapshot->capturedBytes < length && slice.elapsed() < 3) {
         const auto count = std::min<int64_t>(256 * 1024, length - m_snapshot->capturedBytes);
         auto chunk = doc->readRange(m_snapshot->capturedBytes, count);
-        if (chunk.size() != count) {
-            const auto request = m_snapshot->request;
-            m_snapshot.reset();
-            m_document = {};
-            emit finished(request, {SaveError::WriteFailed, tr("无法读取完整正文，已取消保存。"), {}});
-            return;
-        }
+        if (chunk.size() != count) return fail(tr("无法读取完整正文，已取消保存。"));
         m_snapshot->chunks.push_back(std::move(chunk));
         m_snapshot->capturedBytes += count;
     }
@@ -83,6 +84,8 @@ void SaveController::advanceSnapshot() {
 }
 
 SaveResult SaveController::writeSnapshot(const SaveSnapshot& snapshot) {
+    if (snapshot.paged && (!snapshot.paged->valid() || snapshot.request.encoding != "UTF-8"))
+        return {SaveError::WriteFailed, tr("分页快照无效或编码不受支持，已取消保存。"), {}};
     if (snapshot.request.encoding != QStringLiteral("UTF-8"))
         return TextCodec::save(snapshot.request.targetPath, snapshot.request.encoding, snapshot.request.writeBom,
             snapshot.request.expectedDiskMeta ? &*snapshot.request.expectedDiskMeta : nullptr, snapshot.chunks);

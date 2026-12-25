@@ -13,7 +13,7 @@ struct SearchScope {
 };
 
 struct SearchOptions {
-    bool matchCase = false;
+    bool matchCase = true;
     SearchScope scope;
 };
 

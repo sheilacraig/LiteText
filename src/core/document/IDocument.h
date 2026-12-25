@@ -9,11 +9,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
-#include <memory>
 
 namespace litetext {
-
-class PagedFile;
 
 struct SelectionRange {
     int64_t startByte = 0;
@@ -34,6 +31,8 @@ public:
 
     virtual uint64_t docId() const = 0;
     virtual uint64_t contentVersion() const = 0;
+    // 页内坐标同时依赖正文和当前窗口，全文操作只检查正文版本。
+    virtual uint64_t viewVersion() const { return contentVersion(); }
     virtual TextLanguage languageSelection() const = 0;
     virtual TextLanguage effectiveLanguage() const = 0;
     virtual void setLanguage(TextLanguage language) = 0;
@@ -44,18 +43,13 @@ public:
     virtual bool isModified() const = 0;
     virtual bool isReadOnly() const = 0;
     virtual bool isApplyingReplacement() const { return false; }
-    virtual void lockPagedSave(bool) {}
     virtual void captureSaveMetadata() {}
     virtual bool isPaged() const { return false; }
-    virtual int64_t lineOffset() const { return 0; }
-    virtual std::shared_ptr<const PagedFile> pagedSnapshot() const { return {}; }
     virtual bool usesLongLineMode() const { return false; }
     virtual bool isUntitled() const { return filePath().isEmpty(); }
 
     virtual int64_t byteLength() const = 0;
     virtual int64_t lineCount() const = 0;
-    virtual qint64 totalBytes() const { return byteLength(); }
-    virtual qint64 indexedLines() const { return lineCount(); }
 
     virtual QByteArray readRange(int64_t startByte, int64_t lengthBytes) const = 0;
     virtual QByteArray lineBytes(int64_t lineIndex) const = 0;
@@ -68,7 +62,7 @@ public:
         while (pos < total) {
             const int64_t len = std::min<int64_t>(kChunk, total - pos);
             const QByteArray chunk = readRange(pos, len);
-            if (!chunk.isEmpty() && !writeChunk(chunk.constData(), static_cast<int>(chunk.size()))) {
+            if (chunk.size() != len || !writeChunk(chunk.constData(), static_cast<int>(chunk.size()))) {
                 return false;
             }
             pos += len;

@@ -1,0 +1,108 @@
+#include "ScintillaDocument.h"
+#include "ScintillaEditBase.h"
+#include "core/text/GraphemeUtils.h"
+#include <QElapsedTimer>
+#include <algorithm>
+
+namespace litetext {
+
+SelectionRange ScintillaDocument::selectionGeometry() const {
+    SelectionRange sel;
+    if (!m_view) return sel;
+    sel.startByte = static_cast<int64_t>(m_view->send(SCI_GETSELECTIONSTART));
+    sel.endByte = static_cast<int64_t>(m_view->send(SCI_GETSELECTIONEND));
+    sel.caretByte = static_cast<int64_t>(m_view->send(SCI_GETCURRENTPOS));
+    sel.line = static_cast<int64_t>(m_view->send(SCI_LINEFROMPOSITION, static_cast<uptr_t>(sel.caretByte)));
+    return sel;
+}
+
+SelectionRange ScintillaDocument::selection() const {
+    auto sel = selectionGeometry();
+    if (!m_view) return sel;
+    const bool sameGeometry = sel.startByte == m_metricsCache.startByte &&
+        sel.endByte == m_metricsCache.endByte && sel.caretByte == m_metricsCache.caretByte;
+    if (m_metricsCacheVersion == viewVersion() && sameGeometry) return m_metricsCache;
+
+    constexpr int64_t syncLimit = 64 * 1024;
+    const auto lineStart = static_cast<int64_t>(m_view->send(SCI_POSITIONFROMLINE, static_cast<uptr_t>(sel.line)));
+    const auto prefixBytes = std::max<int64_t>(0, sel.caretByte - lineStart);
+    sel.graphemeColumn = prefixBytes <= syncLimit
+        ? GraphemeUtils::countGraphemes(readRange(lineStart, prefixBytes)) : -1;
+    sel.selectedGraphemes = sel.selectedBytes() <= syncLimit
+        ? GraphemeUtils::countGraphemes(readRange(sel.startByte, sel.selectedBytes())) : -1;
+    m_metricsCacheVersion = viewVersion();
+    m_metricsCache = sel;
+
+    auto* self = const_cast<ScintillaDocument*>(this);
+    if (m_metricsCancel) m_metricsCancel->store(true, std::memory_order_relaxed);
+    self->m_metricsWanted.reset();
+    self->m_metricsTimer.stop();
+    if (sel.graphemeColumn < 0 || sel.selectedGraphemes < 0) {
+        auto request = std::make_shared<MetricsRequest>();
+        request->version = viewVersion();
+        request->selection = sel;
+        request->lineStart = lineStart;
+        self->m_metricsWanted = std::move(request);
+        if (!m_metricsRunning) self->m_metricsTimer.start(0);
+    }
+    return sel;
+}
+
+bool ScintillaDocument::metricsAreCurrent(const MetricsRequest& request) const {
+    if (!m_view || request.version != viewVersion()) return false;
+    const auto current = selectionGeometry();
+    return current.startByte == request.selection.startByte && current.endByte == request.selection.endByte &&
+        current.caretByte == request.selection.caretByte;
+}
+
+void ScintillaDocument::advanceMetricsSnapshot() {
+    if (m_metricsRunning || !m_metricsWanted) return;
+    auto request = m_metricsWanted;
+    if (!metricsAreCurrent(*request)) {
+        m_metricsWanted.reset();
+        return;
+    }
+    QElapsedTimer slice;
+    slice.start();
+    const auto copyRange = [&](QByteArray& bytes, int64_t start, int64_t end) {
+        // 长行快照按最终长度预留，避免扩容时在界面线程重复搬移已复制的前缀。
+        if (bytes.isEmpty()) bytes.reserve(end - start);
+        while (start + bytes.size() < end && slice.elapsed() < 3) {
+            const auto length = std::min<int64_t>(256 * 1024, end - start - bytes.size());
+            const auto chunk = readRange(start + bytes.size(), length);
+            if (chunk.size() != length) return false;
+            bytes.append(chunk);
+        }
+        return true;
+    };
+    const auto& sel = request->selection;
+    if ((sel.selectedGraphemes < 0 && !copyRange(request->selectedBytes, sel.startByte, sel.endByte)) ||
+        (sel.graphemeColumn < 0 && !copyRange(request->columnBytes, request->lineStart, sel.caretByte))) {
+        m_metricsWanted.reset();
+        return;
+    }
+    if ((sel.selectedGraphemes < 0 && request->selectedBytes.size() < sel.selectedBytes()) ||
+        (sel.graphemeColumn < 0 && request->columnBytes.size() < sel.caretByte - request->lineStart)) {
+        m_metricsTimer.start(0);
+        return;
+    }
+    m_metricsWanted.reset();
+    m_metricsRunning = true;
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    m_metricsCancel = cancelled;
+    auto result = std::make_shared<SelectionRange>(sel);
+    m_metricsTasks.submit([request, cancelled, result]() {
+        if (result->selectedGraphemes < 0) result->selectedGraphemes = GraphemeUtils::countGraphemes(request->selectedBytes, *cancelled);
+        if (result->graphemeColumn < 0) result->graphemeColumn = GraphemeUtils::countGraphemes(request->columnBytes, *cancelled);
+    }, [this, request, cancelled, result](bool ok) {
+        m_metricsRunning = false;
+        if (ok && !cancelled->load(std::memory_order_relaxed) && metricsAreCurrent(*request)) {
+            m_metricsCacheVersion = request->version;
+            m_metricsCache = *result;
+            emit selectionChanged();
+        }
+        if (m_metricsWanted) m_metricsTimer.start(0);
+    });
+}
+
+} // namespace litetext

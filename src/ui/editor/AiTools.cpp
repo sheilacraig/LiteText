@@ -26,6 +26,7 @@ void EditorTools::installAi(QMenu* ai) {
     });
     ai->addAction(tr("自动补全设置…"),this,[this] {
         auto* controller=m_window->aiController();
+        const auto revision=controller->settingsRevision();
         auto s=controller->settings();
         QDialog dialog(m_window);
         dialog.setWindowTitle(tr("自动补全"));
@@ -50,7 +51,7 @@ void EditorTools::installAi(QMenu* ai) {
         form.addRow(&box);
         connect(&box,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
         connect(&box,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
-        if (dialog.exec()!=QDialog::Accepted) return;
+        if (dialog.exec()!=QDialog::Accepted || revision!=controller->settingsRevision()) return;
         s.autoInline=enabled.isChecked();
         s.inlineDelayMs=delay.value();
         s.inlineConfidence=confidence.value();
@@ -63,7 +64,7 @@ void EditorTools::installAi(QMenu* ai) {
                 QMessageBox::Yes|QMessageBox::No,m_window);
             prompt.setTextFormat(Qt::PlainText);
             prompt.setDefaultButton(QMessageBox::No);
-            if (prompt.exec()!=QMessageBox::Yes) return;
+            if (prompt.exec()!=QMessageBox::Yes || revision!=controller->settingsRevision()) return;
             s.grantInlineContextAuthorization();
             s.automaticEndpoint=s.inlineAuthorizedEndpoint;
             s.automaticBefore=s.inlineContextBeforeChars;
@@ -78,21 +79,24 @@ void EditorTools::armCompletion(ScintillaEditorView* v) {
     const auto& settings=m_window->aiController()->settings();
     if (!settings.automaticAllowed()) return;
     auto d=v->scintillaDocument();
-    const auto caret=d->selection().caretByte;
-    const auto version=d->contentVersion();
+    const auto caret=d->selectionGeometry().caretByte;
+    const auto version=d->viewVersion();
     const auto allowed=settings.inlineSuffixes.split(',',Qt::SkipEmptyParts);
     const auto ext=QFileInfo(d->filePath()).suffix().toLower();
     if (!allowed.contains("*") && !allowed.contains(ext)) return;
     const auto start=std::max<int64_t>(0,caret-4);
     auto prev=QString::fromUtf8(d->readRange(start,caret-start));
-    if (prev.isEmpty() || settings.inlineSkip.contains(prev.back())) return;
+    if (prev.isEmpty()) return;
+    const int length = prev.size() >= 2 && prev.back().isLowSurrogate() &&
+                       prev.at(prev.size() - 2).isHighSurrogate() ? 2 : 1;
+    if (settings.inlineSkip.contains(prev.right(length))) return;
     disconnect(m_completionTimer,&QTimer::timeout,nullptr,nullptr);
     connect(m_completionTimer,&QTimer::timeout,v,[this,v,version,caret] {
         if (v!=current() || !v->hasFocus() || v->isImeComposing() || v->send(SCI_GETSELECTIONS)!=1) return;
         auto* ai=m_window->aiController();
         auto* doc=v->document();
-        auto sel=doc->selection();
-        if (!ai->settings().automaticAllowed() || doc->contentVersion()!=version ||
+        auto sel=v->scintillaDocument()->selectionGeometry();
+        if (!ai->settings().automaticAllowed() || doc->viewVersion()!=version ||
             sel.caretByte!=caret || sel.startByte!=sel.endByte || v->hasGhostSuggestion()) return;
         ai->triggerManualInlineCompletion(false);
     });

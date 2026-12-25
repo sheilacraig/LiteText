@@ -159,7 +159,9 @@ void ScintillaDocument::writeMarks(const TextMarks::Spans& spans, bool isCurrent
     if (!m_markDirty && spans.isEmpty()) return;
     const auto key=keyFor(*this);
     if (key.isEmpty()) return;
-    if (spans.isEmpty() && !QFile::exists(TextMarks::storagePath(key))) {
+    // 队列中尚有旧写入时，即便当前文件不存在，也要排队执行最终的清空操作。
+    const bool queued = m_filePath.isEmpty() && m_markTasks.isBusy();
+    if (!queued && spans.isEmpty() && !QFile::exists(TextMarks::storagePath(key))) {
         m_markWriteGen->fetch_add(1, std::memory_order_acq_rel);
         if (isCurrent) m_markDirty=false;
         return;
@@ -170,14 +172,10 @@ void ScintillaDocument::writeMarks(const TextMarks::Spans& spans, bool isCurrent
     }
     // 大型未命名草稿若尚未缓存哈希，放到后台线程计算并写入，避免阻塞界面；
     // 通过代次号 + 队列忙节流，避免连续修改重复拷贝全文以及过期任务回写覆盖新状态。
-    if (m_filePath.isEmpty() && !spans.isEmpty() &&
+    if (queued || (m_filePath.isEmpty() && !spans.isEmpty() &&
         (m_draftHashVersion!=m_contentVersion || m_draftHash.isEmpty()) &&
-        byteLength()>kSyncDraftHashLimit) {
-        if (m_markTasks.isBusy()) {
-            m_markWritePending = true;
-            return;
-        }
-        auto bytes=allBytes();
+        byteLength()>kSyncDraftHashLimit)) {
+        auto bytes=spans.isEmpty()?QByteArray{}:allBytes();
         const auto version=m_contentVersion;
         const auto expectedDraft=m_draftId;
         const uint64_t myGen = m_markWriteGen->fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -188,13 +186,13 @@ void ScintillaDocument::writeMarks(const TextMarks::Spans& spans, bool isCurrent
         m_markTasks.submit(
             [key,spans,bytes=std::move(bytes),myGen,genRef,hashOut,written,skipped] {
                 if (genRef->load(std::memory_order_acquire) != myGen) { *skipped = true; return; }
-                *hashOut=QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex());
+                if (!spans.isEmpty())
+                    *hashOut=QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex());
                 if (genRef->load(std::memory_order_acquire) != myGen) { *skipped = true; return; }
                 *written=TextMarks::write(key,*hashOut,spans);
             },
             [this,version,expectedDraft,spans,isCurrent,myGen,hashOut,written,skipped](bool ok) {
-                const bool retry = std::exchange(m_markWritePending, false);
-                if (!*skipped && m_filePath.isEmpty() && m_draftId == expectedDraft && m_contentVersion==version) {
+                if (!*skipped && !spans.isEmpty() && m_filePath.isEmpty() && m_draftId == expectedDraft && m_contentVersion==version) {
                     m_draftHash=*hashOut;
                     m_draftHashVersion=version;
                 }
@@ -205,7 +203,6 @@ void ScintillaDocument::writeMarks(const TextMarks::Spans& spans, bool isCurrent
                            m_markWriteGen->load(std::memory_order_acquire) == myGen) {
                     m_markDirty=false;
                 }
-                if (retry) persistMarks();
             });
         return;
     }
@@ -218,15 +215,37 @@ void ScintillaDocument::writeMarks(const TextMarks::Spans& spans, bool isCurrent
     if (isCurrent) m_markDirty=false;
 }
 
-void ScintillaDocument::persistMarks() {
+void ScintillaDocument::persistMarks(bool detaching) {
     if (!m_markDirty || !m_view || m_batchEditing) return;
     if (m_filePath.isEmpty()? !isDraftSynced() : isModified()) return;
+    if (m_filePath.isEmpty() && m_markTasks.isBusy()) {
+        // 编辑时合并连续变更。分离视图后不能再读取正文，需立即排入最后一次变更的快照。
+        if (!detaching) {
+            m_markWritePending = true;
+            return;
+        }
+        if (!m_markWritePending) return;
+        m_markWritePending = false;
+    }
     writeMarks(m_marks.spans());
 }
 
 void ScintillaDocument::markDraftPersisted(uint64_t version) {
     m_lastSavedDraftVersion=version;
     persistMarks();
+}
+
+void ScintillaDocument::flushDraftMarks(std::function<void(bool)> done) {
+    if (!isDraftSynced()) {
+        done(true);
+        return;
+    }
+    if (!m_markTasks.isBusy()) persistMarks();
+    if (!m_markTasks.isBusy()) {
+        done(!m_markDirty);
+        return;
+    }
+    connect(this, &ScintillaDocument::draftMarksSettled, this, std::move(done), Qt::SingleShotConnection);
 }
 
 void ScintillaDocument::captureSaveMetadata() {

@@ -1,45 +1,52 @@
 #pragma once
 
-#include <cstdint>
+#include <stdint.h>
+#include <stdbool.h>
 
-// LiteText Phase 1 Plugin Interface Declaration (ABI v1.0)
-// Note: Phase 1 declares the binary interface contract only.
-// Plugin loading, installation, updating, and management UI are intentionally out of scope.
+#ifdef _WIN32
+#define LITETEXT_CALL __cdecl
+#else
+#define LITETEXT_CALL
+#endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-constexpr uint32_t LITETEXT_PLUGIN_API_VERSION_MAJOR = 1;
-constexpr uint32_t LITETEXT_PLUGIN_API_VERSION_MINOR = 0;
+// 回调增加上下文参数，布局不兼容旧版。宿主须先核对主版本和结构体大小。
+#define LITETEXT_PLUGIN_API_VERSION_MAJOR 2u
+#define LITETEXT_PLUGIN_API_VERSION_MINOR 0u
 
-struct LiteTextCommandDescriptor {
-    const char* id;              // Stable UTF-8 identifier, e.g. "sample.command"
-    const char* displayName;     // UTF-8 display label
-    const char* defaultShortcut; // Optional default shortcut string (may be null)
-};
+typedef struct LiteTextCommandDescriptor {
+    uint32_t structSize;
+    const char* id;
+    const char* displayName;
+    const char* defaultShortcut;
+} LiteTextCommandDescriptor;
 
-struct LiteTextDocumentEventInfo {
+typedef struct LiteTextDocumentEventInfo {
+    uint32_t structSize;
     uint64_t docId;
     uint64_t contentVersion;
-    const char* filePathUtf8;    // Empty string for untitled documents
+    const char* filePathUtf8;
     bool hasBom;
     bool isReadOnly;
-};
+} LiteTextDocumentEventInfo;
 
-struct LiteTextPluginDescriptor {
+typedef struct LiteTextPluginDescriptor {
     uint32_t apiVersionMajor;
     uint32_t apiVersionMinor;
+    uint32_t structSize;
     const char* pluginId;
     const char* name;
     const char* version;
     const LiteTextCommandDescriptor* commands;
     uint32_t commandCount;
-
-    void (*onDocumentOpened)(const LiteTextDocumentEventInfo* info);
-    void (*onDocumentSaved)(const LiteTextDocumentEventInfo* info);
-    void (*onDocumentClosed)(uint64_t docId);
-};
+    void* userData;
+    void (LITETEXT_CALL *onDocumentOpened)(void* userData, const LiteTextDocumentEventInfo* info);
+    void (LITETEXT_CALL *onDocumentSaved)(void* userData, const LiteTextDocumentEventInfo* info);
+    void (LITETEXT_CALL *onDocumentClosed)(void* userData, uint64_t docId);
+} LiteTextPluginDescriptor;
 
 #ifdef __cplusplus
 }

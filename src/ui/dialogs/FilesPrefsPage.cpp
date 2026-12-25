@@ -5,6 +5,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDesktopServices>
+#include <QMessageBox>
 #include <QDir>
 #include <QFileDialog>
 #include <QFormLayout>
@@ -139,7 +140,6 @@ void FilesPrefsPage::onBrowseDraftDir() {
     AppSettings preview;
     applyToSettings(preview);
     const QString startDir = preview.effectiveDraftDir();
-    QDir().mkpath(startDir);
     const QString chosen = QFileDialog::getExistingDirectory(
         this, QStringLiteral("选择未命名草稿临时目录"), startDir);
     if (!chosen.isEmpty()) {
@@ -151,7 +151,10 @@ void FilesPrefsPage::onOpenDraftDir() {
     AppSettings preview;
     applyToSettings(preview);
     const QString dir = preview.effectiveDraftDir();
-    QDir().mkpath(dir);
+    if (!QDir(dir).exists()) {
+        QMessageBox::information(this, tr("草稿目录"), tr("目录尚不存在，请确认路径并保存设置。"));
+        return;
+    }
     QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
 }
 

@@ -189,6 +189,25 @@ static bool nearMatch(QStringView line, const QString& needle, int distance, con
     }
     return false;
 }
+void indexHitOffsets(const QString& text, QVector<Hit>& hits, const std::atomic<bool>& stop) {
+    qsizetype pos = 0;
+    qint64 bytes = 0;
+    auto advance = [&](qsizetype to) {
+        while (pos < to && !stop) {
+            auto n = std::min<qsizetype>(to - pos, 64 * 1024);
+            if (pos + n < to && text[pos + n - 1].isHighSurrogate()) --n;
+            bytes += QStringView(text).sliced(pos, n).toUtf8().size();
+            pos += n;
+        }
+        return bytes;
+    };
+    for (auto& hit : hits) {
+        if (stop || hit.pos < pos || hit.pos > text.size() - hit.len) return;
+        hit.byteStart = advance(hit.pos);
+        hit.byteEnd = advance(hit.pos + hit.len);
+    }
+}
+
 Result analyze(const QString& text, const Query& query, const std::atomic<bool>& stop, int limit,
                const QSet<int>& skipped, RegexPreview* preview) {
     Result result;
@@ -263,6 +282,10 @@ Result analyze(const QString& text, const Query& query, const std::atomic<bool>&
             }
             if (!error.isEmpty())
                 return result;
+            if (stop) {
+                error = "已取消";
+                return result;
+            }
             if (accepted != query.exclude) {
                 if (result.count++ < limit)
                     result.hits.append({pos, end - pos, line, content.left(256).toString(), {}});
@@ -381,6 +404,7 @@ void scanDirectory(const QString& dir, const QStringList& masks, const QStringLi
             auto result = analyze(src.text, query, stop, limit);
             file.error = result.error;
             file.hits = std::move(result.hits);
+            if (query.mode != Mode::Rules) indexHitOffsets(src.text, file.hits, stop);
             file.count = result.count;
             file.changed =
                 result.changed ||
@@ -443,7 +467,7 @@ void scanDirectory(const QString& dir, const QStringList& masks, const QStringLi
     drain();
 }
 QString applyFile(const FilePreview& file, const Query& query, const QSet<int>& skipped,
-                  const std::atomic<bool>& stop) {
+                  const std::atomic<bool>& stop, const std::atomic<bool>* opened) {
     if (!file.changed || !file.error.isEmpty())
         return "没有可写入的变更";
     auto src = loadText(file.path, stop);
@@ -463,7 +487,12 @@ QString applyFile(const FilePreview& file, const Query& query, const QSet<int>& 
         return {};
     auto saved = TextCodec::save(file.path, convert ? query.encoding : src.encoding.name,
                                  convert ? query.encoding.startsWith("UTF-16") : src.encoding.hasBom, &file.disk,
-                                 {result.output.toUtf8()});
+                                 {result.output.toUtf8()}, [&](SaveResult& error) {
+                                     if (!stop && !(opened && *opened)) return true;
+                                     error.error = SaveError::WriteFailed;
+                                     error.errorMessage = stop ? QStringLiteral("已取消") : QStringLiteral("已打开，跳过");
+                                     return false;
+                                 });
     return saved.error == SaveError::None ? QString()
            : saved.errorMessage.isEmpty() ? QString("写入失败")
                                           : saved.errorMessage;

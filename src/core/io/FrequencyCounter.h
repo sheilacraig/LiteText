@@ -1,6 +1,9 @@
 #pragma once
 
 #include "LargeFileOps.h"
+#include "core/storage/AppPaths.h"
+#include <QDir>
+#include <QDebug>
 #include <QDataStream>
 #include <QFile>
 #include <QHash>
@@ -27,6 +30,7 @@ class FrequencyCounter {
     QHash<QString, qint64> counts;
     QVector<Entry> batch;
     QVector<Run> runs;
+    QString tempBase;
     std::unique_ptr<QTemporaryDir> dir;
     qint64 bytes = 0, serial = 0;
     bool ranking = false;
@@ -41,9 +45,18 @@ class FrequencyCounter {
         return false;
     }
     QString nextPath() {
-        if (!dir) dir = std::make_unique<QTemporaryDir>();
+        if (!dir) {
+            if (tempBase.isEmpty()) tempBase = AppPaths::localDataDir();
+            if (!QDir().mkpath(tempBase)) return {};
+            dir = std::make_unique<QTemporaryDir>(QDir(tempBase).filePath(QStringLiteral("litetext_freq_XXXXXX")));
+        }
         if (!dir->isValid()) return {};
         return dir->filePath(QString::number(serial++));
+    }
+    static void discard(const Run& run) {
+        QFile file(run.path);
+        if (!file.remove() && file.exists())
+            qWarning() << "高频统计临时文件清理失败，任务结束时重试" << file.errorString();
     }
     struct Reader {
         QFile file;
@@ -84,7 +97,9 @@ class FrequencyCounter {
         }
         a.file.close();
         b.file.close();
-        if (!file.flush() || !QFile::remove(left.path) || !QFile::remove(right.path)) return fail();
+        if (!file.flush()) return fail();
+        discard(left);
+        discard(right);
         return true;
     }
     void sortedBatch() {
@@ -133,7 +148,8 @@ class FrequencyCounter {
         return true;
     }
 public:
-    FrequencyCounter(const std::atomic<bool>& token, LargeQueryResult& out) : stop(token), result(out) {}
+    FrequencyCounter(const std::atomic<bool>& token, LargeQueryResult& out, const QString& tempDir)
+        : stop(token), result(out), tempBase(tempDir) {}
     bool add(const QString& key) {
         if (key.isEmpty()) return true;
         auto it = counts.find(key);
@@ -186,7 +202,7 @@ public:
             bytes += cost;
         }
         reader.file.close();
-        if (!QFile::remove(terms.path)) { fail(); return; }
+        discard(terms);
         Run ranked;
         if (!consolidate(ranked)) return;
         Reader sorted(ranked);

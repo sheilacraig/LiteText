@@ -1,0 +1,217 @@
+#include "MainWindow.h"
+#include "app/AiController.h"
+#include "app/DocumentManager.h"
+#include "ui/commands/CommandRegistry.h"
+#include "ui/widgets/FindReplaceBar.h"
+#include "ui/editor/EditorTools.h"
+#include "ui/editor/FileOpenQueue.h"
+#include "ui/widgets/ExternalChangeBanner.h"
+#include "ui/widgets/StatusBarController.h"
+#include "ui/ai/AiSidebar.h"
+#include "ui/editor/ScintillaEditorView.h"
+#include <QStatusBar>
+#include <QTabWidget>
+
+namespace litetext {
+
+IEditorView* MainWindow::createEditorView() {
+    auto* view = new ScintillaEditorView(m_tabs);
+    m_tools->bind(view);
+    connect(view, &ScintillaEditorView::languageChanged, this, [this, view]() {
+        if (view == currentView()) m_statusBar->updateDocumentState(view, m_drafts->isEnabled());
+        if (view->document()->isUntitled() && m_drafts->isEnabled()) m_drafts->scheduleFlush();
+    });
+    connect(view, &ScintillaEditorView::textSpliced, this, [this, view](int64_t pos, int64_t removed, int64_t inserted) {
+        m_findBar->onTextSpliced(view, pos, removed, inserted);
+    });
+    connect(view, &ScintillaEditorView::documentStateChanged, this, [this, view]() {
+        auto* doc = view->document();
+        if (!doc) return;
+        m_findBar->onDocumentChanged(view);
+        m_ai->onDocumentVersionChanged(doc->docId(), doc->viewVersion());
+        if (doc->isUntitled() && m_drafts->isEnabled()) {
+            m_drafts->scheduleFlush();
+        }
+        const bool draftActive = m_drafts->isEnabled();
+        m_docs->refreshAllTabTitles(draftActive, [this](const IEditorView* v) {
+            return m_drafts->tooltipForDraft(v);
+        });
+        if (view == currentView()) {
+            setWindowTitle(m_docs->formatWindowTitle(view, draftActive));
+            const SelectionRange sel = doc->selection();
+            m_statusBar->updateDocumentState(view, sel, draftActive);
+            m_commands->syncEditorActionStates(view, sel);
+            if (m_aiSidebar) m_aiSidebar->setActiveDocument(doc);
+        }
+    });
+    connect(view, &ScintillaEditorView::selectionOrCaretChanged, this, [this, view]() {
+        auto* doc = view->document();
+        if (!doc) return;
+        const SelectionRange sel = doc->selection();
+        m_ai->onCaretPositionChanged(doc->docId(), sel.caretByte);
+        if (view == currentView()) {
+            m_statusBar->updateDocumentState(view, sel, m_drafts->isEnabled());
+            m_commands->syncEditorActionStates(view, sel);
+            if (m_aiSidebar) m_aiSidebar->setActiveDocument(doc);
+        }
+    });
+    connect(view, &ScintillaEditorView::ghostSuggestionDismissed, this, [this, view]() {
+        if (auto* doc = view->document()) {
+            m_ai->onGhostDismissed(doc->docId());
+        }
+    });
+    connect(view, &ScintillaEditorView::contextMenuRequested, this, [this, view](const QPoint& globalPos) {
+        m_commands->execEditorContextMenu(
+            globalPos,
+            view,
+            m_ai->settings(),
+            m_ai->templates(),
+            [this](const AiTemplate& tpl) { m_ai->invokeSelectionTemplate(tpl, true); },
+            [this]() { openAiChat(true); },
+            this);
+    });
+    connect(view, &ScintillaEditorView::localFilesDropped, this, [this](const QStringList& paths) {
+        if (m_closePhase != ClosePhase::Idle) return;
+        for (const QString& path : paths) {
+            requestOpenFile(path);
+        }
+    });
+    return view;
+}
+
+int MainWindow::addViewTab(IEditorView* view, const QString& label) {
+    auto* widget = dynamic_cast<QWidget*>(view);
+    return widget ? m_tabs->addTab(widget, label) : -1;
+}
+
+void MainWindow::removeAndDestroyTab(int index) {
+    m_tools->unsplit();
+    QWidget* w = m_tabs->widget(index);
+    m_tabs->removeTab(index);
+    delete w;
+}
+
+int MainWindow::tabCount() const { return m_tabs ? m_tabs->count() : 0; }
+int MainWindow::currentTabIndex() const { return m_tabs ? m_tabs->currentIndex() : -1; }
+void MainWindow::setCurrentTabIndex(int index) { if (m_tabs) m_tabs->setCurrentIndex(index); }
+
+IEditorView* MainWindow::viewAt(int index) const {
+    return m_tabs ? dynamic_cast<IEditorView*>(m_tabs->widget(index)) : nullptr;
+}
+
+IEditorView* MainWindow::currentView() const {
+    return m_tabs ? dynamic_cast<IEditorView*>(m_tabs->currentWidget()) : nullptr;
+}
+
+int MainWindow::indexOfView(const IEditorView* view) const {
+    if (!m_tabs) return -1;
+    auto* w = dynamic_cast<QWidget*>(const_cast<IEditorView*>(view));
+    return w ? m_tabs->indexOf(w) : -1;
+}
+
+void MainWindow::setTabTitleAndTooltip(int index, const QString& title, const QString& tooltip) {
+    m_tabs->setTabText(index, title);
+    m_tabs->setTabToolTip(index, tooltip);
+}
+
+ScintillaEditorView* MainWindow::currentScintillaView() const {
+    return qobject_cast<ScintillaEditorView*>(m_tabs->currentWidget());
+}
+
+ScintillaEditorView* MainWindow::scintillaViewAt(int index) const {
+    return qobject_cast<ScintillaEditorView*>(m_tabs->widget(index));
+}
+
+void MainWindow::syncAllUiState() {
+    const bool draftActive = m_drafts->isEnabled();
+    m_docs->refreshAllTabTitles(draftActive, [this](const IEditorView* v) {
+        return m_drafts->tooltipForDraft(v);
+    });
+
+    auto* active = currentView();
+    const SelectionRange sel = (active && active->document()) ? active->document()->selection() : SelectionRange{};
+    setWindowTitle(m_docs->formatWindowTitle(active, draftActive));
+    m_findBar->setTargetView(active);
+    m_commands->syncEditorActionStates(active, sel);
+    m_statusBar->updateDocumentState(active, sel, draftActive);
+    m_statusBar->updateAiStatus(m_ai->formattedStatusText());
+    updateExternalBanner();
+
+    if (m_aiSidebar) {
+        m_aiSidebar->setActiveDocument(active ? active->document() : nullptr);
+    }
+}
+
+void MainWindow::updateExternalBanner() {
+    auto* active = currentView();
+    if (active && active->document() && active->hasExternalModification()) {
+        m_extChangeBanner->showForDocument(active->document()->displayName());
+    } else {
+        m_extChangeBanner->hide();
+    }
+}
+
+bool MainWindow::isExternalBannerVisible() const {
+    return m_extChangeBanner && m_extChangeBanner->isVisible();
+}
+
+IEditorView* MainWindow::createNewTab(const QString& title, const QByteArray& initialUtf8, bool markClean) {
+    return m_docs->createNewTab(title, initialUtf8, markClean);
+}
+
+void MainWindow::requestOpenFile(const QString& path, bool interactive, const FileLimits& limits) {
+    if (m_closePhase == ClosePhase::Idle) m_fileOpen->enqueue(path, interactive, limits);
+}
+
+void MainWindow::requestModeChange(uint64_t id, uint64_t version, bool paged) {
+    if (m_closePhase != ClosePhase::Idle || !currentView() || m_docs->isSaving()) return;
+    auto* doc = currentView()->document();
+    if (!doc || doc->docId() != id || doc->contentVersion() != version) return;
+    m_findBar->cancelReplacement();
+    m_tools->cancelTextJob();
+    FileLimits limits;
+    limits.forcePaged = paged;
+    m_fileOpen->enqueue(doc->filePath(), true, limits, id, version);
+}
+
+bool MainWindow::isOpeningFile() const { return m_fileOpen->busy(); }
+void MainWindow::cancelFileOpen() { m_fileOpen->cancel(); }
+
+IEditorView* MainWindow::openFile(const QString& path, bool interactive, const FileLimits& limits) {
+    return m_docs->openFile(path, interactive, limits);
+}
+
+bool MainWindow::closeTab(int index, bool interactive) {
+    if (index == currentTabIndex()) {
+        m_findBar->cancelReplacement();
+        m_tools->cancelTextJob();
+    }
+    auto* view = viewAt(index);
+    if (view && view->document() && view->document()->isApplyingReplacement()) {
+        statusBar()->showMessage(tr("替换或回滚尚未结束，请稍后关闭标签"), 3000);
+        return false;
+    }
+    return m_docs->closeTab(index, interactive, m_drafts->isEnabled());
+}
+
+bool MainWindow::saveCurrentDocument(bool interactive) {
+    if (m_findBar->isReplacing()) {
+        statusBar()->showMessage(QStringLiteral("正在替换，请等替换完成或取消后再保存"), 3000);
+        return false;
+    }
+    return m_docs->saveCurrentDocument(interactive);
+}
+
+bool MainWindow::saveDocumentAs(IEditorView* view, const QString& explicitPath, bool interactive) {
+    if (view == currentView() && m_findBar->isReplacing()) {
+        statusBar()->showMessage(QStringLiteral("正在替换，请等替换完成或取消后再保存"), 3000);
+        return false;
+    }
+    return m_docs->saveDocumentAs(view, explicitPath, interactive);
+}
+
+QString MainWindow::resolveInitialSavePath(const IEditorView* view) const {
+    return m_docs->resolveInitialSavePath(view);
+}
+
+} // namespace litetext

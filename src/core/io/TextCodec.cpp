@@ -1,4 +1,5 @@
 #include "TextCodec.h"
+#include "Utf8Validator.h"
 #include "FileIO.h"
 #include "PagedFile.h"
 #include <QFile>
@@ -53,6 +54,24 @@ QByteArray TextCodec::encode(const QString& text, const QString& name, bool* val
     return bytes;
 }
 
+// 取不拆分 GB18030 四字节序列或 UTF-16 代理对的最大完整前缀。
+static qsizetype completePrefix(QByteArrayView bytes, const QString& name) {
+    if (name != "GB18030") {
+        qsizetype size = bytes.size() & ~qsizetype(1);
+        if (size && (quint8(bytes[size - (name == "UTF-16LE" ? 1 : 2)]) & 0xfc) == 0xd8) size -= 2;
+        return size;
+    }
+    qsizetype pos = 0;
+    while (pos < bytes.size()) {
+        if (quint8(bytes[pos]) < 0x80) { ++pos; continue; }
+        if (pos + 1 >= bytes.size()) break;
+        const int width = bytes[pos + 1] >= '0' && bytes[pos + 1] <= '9' ? 4 : 2;
+        if (pos + width > bytes.size()) break;
+        pos += width;
+    }
+    return pos;
+}
+
 PreflightResult TextCodec::inspect(const QString& path, const FileLimits& limits, const std::atomic<bool>* cancel) {
     const auto disk = FileIO::queryDiskMeta(path);
     QFile file(path);
@@ -79,8 +98,8 @@ PreflightResult TextCodec::inspect(const QString& path, const FileLimits& limits
     }
     PreflightResult result;
     result.diskMeta = disk;
-    const auto fail = [&](QString message) {
-        result.error = OpenError::CannotOpen;
+    const auto fail = [&](QString message, OpenError code = OpenError::CannotOpen) {
+        result.error = code;
         result.errorMessage = std::move(message);
         return result;
     };
@@ -88,6 +107,8 @@ PreflightResult TextCodec::inspect(const QString& path, const FileLimits& limits
         if (!name.isEmpty() && name != "UTF-8") return fail(QStringLiteral("按字节区间切片目前仅支持 UTF-8。"));
         const auto len = std::min<int64_t>(limits.sliceLength, FileLimits::regularBytes);
         const auto source = PagedFile::open(path);
+        if (source.size > 0 && limits.sliceStart >= source.size)
+            return fail(QStringLiteral("切片起点超出文件正文范围。"));
         auto slice = PagedFile::readSlice(path, limits.sliceStart, len);
         if (!slice.error.isEmpty()) return fail(slice.error);
         result.encoding.hasBom = source.bom;
@@ -120,24 +141,34 @@ PreflightResult TextCodec::inspect(const QString& path, const FileLimits& limits
         const auto bom = mark(name);
         result.encoding.name = name;
         result.encoding.hasBom = !bom.isEmpty() && head.startsWith(bom);
-        if (result.encoding.hasBom) file.seek(bom.size());
-        QTextCodec::ConverterState state(QTextCodec::IgnoreHeader);
-        QByteArray original;
-        QString text;
+        if (result.encoding.hasBom && !file.seek(bom.size())) return fail(file.errorString());
+        QByteArray carry;
+        result.initialUtf8.reserve(disk.fileSize);
         while (!file.atEnd()) {
-            if (cancel && *cancel) return fail(QStringLiteral("打开已取消。"));
-            auto chunk = file.read(FileIO::kStreamChunkSize);
+            if (cancel && *cancel) return fail(QStringLiteral("打开已取消。"), OpenError::Cancelled);
+            const auto chunk = file.read(FileIO::kStreamChunkSize);
             if (chunk.isEmpty()) return fail(QStringLiteral("读取文件失败。"));
-            if (!nativeGb) text += codec->toUnicode(chunk.constData(), int(chunk.size()), &state);
-            original += chunk;
-        }
+            carry += chunk;
+            const auto size = file.atEnd() ? carry.size() : completePrefix(carry, name);
+            const auto original = carry.first(size);
+            QString text;
 #ifdef _WIN32
-        if (nativeGb) text = fromGb(original);
+            if (nativeGb) text = fromGb(original);
+            else
 #endif
-        bool valid = false;
-        if (state.invalidChars || state.remainingChars || encode(text, name, &valid) != original || !valid)
-            return fail(QStringLiteral("无法以 %1 无损解码，未打开文件。").arg(name));
-        result.initialUtf8 = text.toUtf8();
+            {
+                QTextCodec::ConverterState state(QTextCodec::IgnoreHeader);
+                text = codec->toUnicode(original.constData(), int(size), &state);
+                if (state.invalidChars || state.remainingChars) return fail(QStringLiteral("不完整的编码序列。"));
+            }
+            bool valid = false;
+            if (encode(text, name, &valid) != original || !valid)
+                return fail(QStringLiteral("无法以 %1 无损解码，未打开文件。").arg(name));
+            result.initialUtf8 += text.toUtf8();
+            carry.remove(0, size);
+        }
+        if (!carry.isEmpty() || file.pos()!=disk.fileSize || file.error()!=QFileDevice::NoError)
+            return fail(QStringLiteral("读取文件不完整。"));
     }
     if (FileIO::queryDiskMeta(path) != disk) return fail(QStringLiteral("读取期间原件发生变化。"));
     result.prepared = true;
@@ -147,6 +178,8 @@ PreflightResult TextCodec::inspect(const QString& path, const FileLimits& limits
     int lf = 0, cr = 0, crlf = 0;
     qint64 start = 0;
     for (qint64 i = 0; i < data.size(); ++i) {
+        if ((i & 65535) == 0 && cancel && *cancel)
+            return fail(QStringLiteral("打开已取消。"), OpenError::Cancelled);
         if (data.at(i) != '\r' && data.at(i) != '\n') continue;
         result.maxLineBytes = std::max<int64_t>(result.maxLineBytes, i - start);
         if (data.at(i) == '\n') ++lf;
@@ -156,7 +189,7 @@ PreflightResult TextCodec::inspect(const QString& path, const FileLimits& limits
     }
     result.maxLineBytes = std::max<int64_t>(result.maxLineBytes, data.size() - start);
     if (limits.maxSingleLineBytes > 0 && result.maxLineBytes > limits.maxSingleLineBytes)
-        return fail(QStringLiteral("行长度超过指定限制。"));
+        return fail(QStringLiteral("行长度超过指定限制。"), OpenError::ExceedsLineLengthLimit);
     result.lineCount = lf + cr + crlf + !result.encoding.trailingNewline;
     result.encoding.eol = (bool(lf)+bool(cr)+bool(crlf)>1) ? EolStyle::Mixed :
         lf ? EolStyle::LF : cr ? EolStyle::CR : crlf ? EolStyle::CRLF : EolStyle::None;
@@ -164,20 +197,27 @@ PreflightResult TextCodec::inspect(const QString& path, const FileLimits& limits
 }
 
 SaveResult TextCodec::save(const QString& path, const QString& name, bool bom,
-                           const FileDiskMeta* expected, const QVector<QByteArray>& chunks) {
+                           const FileDiskMeta* expected, const QVector<QByteArray>& chunks,
+                           const std::function<bool(SaveResult&)>& validateInputs) {
     QStringDecoder decode(QStringDecoder::Utf8, QStringConverter::Flag::ConvertInitialBom);
+    Utf8StreamValidator validator;
+    int64_t total = 0;
     bool valid = true;
     auto result = FileIO::atomicSave(path, false, expected, [&](const auto& write) {
         const auto prefix = mark(name);
         if (bom && !prefix.isEmpty() && !write(prefix.constData(), int(prefix.size()))) return false;
         for (const auto& chunk : chunks) {
+            if (!validator.feed(reinterpret_cast<const uint8_t*>(chunk.constData()), int(chunk.size()), total))
+                return false;
+            total += chunk.size();
             const QString text = decode(chunk);
             const auto bytes = encode(text, name, &valid);
             if (decode.hasError() || !valid || !write(bytes.constData(), int(bytes.size()))) return false;
         }
-        return true;
-    });
-    if (!valid || decode.hasError()) result.errorMessage = QStringLiteral("存在 %1 无法表示的字符，保存已取消。").arg(name);
+        return validator.finish(total);
+    }, validateInputs);
+    if (validator.errorOffset() >= 0) result.errorMessage = QStringLiteral("正文含无效或不完整的 UTF-8 字符，已取消保存。");
+    else if (!valid || decode.hasError()) result.errorMessage = QStringLiteral("存在 %1 无法表示的字符，保存已取消。").arg(name);
     return result;
 }
 } // namespace litetext

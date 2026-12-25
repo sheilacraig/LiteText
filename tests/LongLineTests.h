@@ -5,6 +5,7 @@
 #include "ui/MainWindow.h"
 #include "ui/editor/ScintillaEditorView.h"
 #include "ScintillaQt.h"
+#include "UndoHistory.h"
 
 #include <QElapsedTimer>
 #include <QEventLoop>
@@ -34,6 +35,50 @@ private:
     }
 
 private slots:
+    void test_windowed_layout_navigation();
+    void test_long_line_ime_context();
+    void test_windowed_layout_cache_and_resize();
+    void test_document_cache_line_changes();
+    void test_windowed_brace_styles_and_positions();
+
+    void test_undo_blocks_validate_bounds_and_preserve_redo() {
+        Scintilla::Internal::ScrapStack stack;
+        QVERIFY(!stack.CurrentText(1));
+        QVERIFY(!stack.TextAt(1));
+        const std::string large(1024 * 1024 + 1, 'x');
+        stack.Push("abc", 3);
+        stack.Push(large.data(), large.size());
+        stack.Push(nullptr, 0);
+        QVERIFY(!stack.TextAt(2, 2));
+        QVERIFY(!stack.TextAt(large.size() + 4));
+        stack.MoveBack(large.size());
+        QCOMPARE(QByteArray(stack.CurrentText(3, 3), 3), QByteArray("abc"));
+        QVERIFY(!stack.CurrentText(4));
+        // 用长度溢出可重复地触发分配前的异常路径，不实际耗尽内存。
+        QVERIFY_EXCEPTION_THROWN(stack.Push("x", SIZE_MAX), std::length_error);
+        QVERIFY(stack.CurrentText(0, large.size()));
+        QCOMPARE(stack.CurrentText(0, large.size())[large.size()-1], 'x');
+        stack.MoveBack(1);
+        stack.Push("de", 2);
+        QCOMPARE(QByteArray(stack.TextAt(0, 4), 4), QByteArray("abde"));
+        QVERIFY(!stack.TextAt(0, 5));
+        stack.SetCurrent(100);
+        QVERIFY_EXCEPTION_THROWN(stack.Push("x", 1), std::out_of_range);
+
+        Scintilla::Internal::UndoHistory history;
+        bool sequence = false;
+        using Scintilla::Internal::ActionType;
+        history.AppendAction(ActionType::insert, 0, "abc", 3, sequence);
+        QVERIFY_EXCEPTION_THROWN(history.SetCurrent(-1, 3), std::out_of_range);
+        QVERIFY_EXCEPTION_THROWN(history.SetCurrent(2, 3), std::out_of_range);
+        QCOMPARE(history.Current(), 1);
+        history.PushUndoActionType(static_cast<int>(ActionType::insert), 3);
+        QVERIFY_EXCEPTION_THROWN(history.ChangeLastUndoActionText(SIZE_MAX, "x"), std::length_error);
+        QCOMPARE(history.Length(1), 0);
+        history.ChangeLastUndoActionText(1, "d");
+        QCOMPARE(history.Text(1), std::string_view("d"));
+    }
+
     void test_page_cache_reuses_lines_and_evicts_oldest_by_bytes() {
         using Scintilla::Internal::LineLayoutCache;
         LineLayoutCache cache;
@@ -230,6 +275,7 @@ private slots:
         QTest::newRow("ascii-100MB") << 100'000'000 << false;
         QTest::newRow("unicode-10MB") << 10'000'000 << true;
         QTest::newRow("unicode-50MB") << 50'000'000 << true;
+        QTest::newRow("unicode-100MB") << 100'000'000 << true;
     }
 
     void test_window_long_lines() {
@@ -275,13 +321,18 @@ private slots:
         QCOMPARE(view->document()->byteLength(), bytes);
         view->viewport()->repaint();
         const auto openMs = elapsed.nsecsElapsed() / 1e6;
+        const double openGapMs = std::max(maxGap, elapsed.nsecsElapsed() - previous) / 1e6;
         double longestActionMs = 0;
-        const auto measure = [&](const std::function<void()>& action) {
+        const auto measure = [&](const char* name, int64_t pos, const std::function<void()>& action) {
             QElapsedTimer timer;
             timer.start();
             action();
+            const auto actionMs = timer.nsecsElapsed() / 1e6;
             view->viewport()->repaint();
-            longestActionMs = std::max(longestActionMs, timer.nsecsElapsed() / 1e6);
+            const auto totalMs = timer.nsecsElapsed() / 1e6;
+            longestActionMs = std::max(longestActionMs, totalMs);
+            if (bytes >= 50'000'000)
+                qInfo("position=%lld %s=%.3fms repaint=%.3fms", static_cast<long long>(pos), name, actionMs, totalMs - actionMs);
             QCoreApplication::processEvents();
         };
         // 首尾和中间均触发真实排版；编辑并撤销必须逐字节恢复原文。
@@ -290,15 +341,15 @@ private slots:
                 position = view->send(SCI_POSITIONAFTER,
                     static_cast<uptr_t>(view->send(SCI_POSITIONBEFORE, static_cast<uptr_t>(position))));
             }
-            measure([&]() { view->setByteSelection(position, position); });
-            measure([&]() { view->insertUtf8AtCaret("!"); });
-            measure([&]() { view->document()->undo(); });
+            measure("jump", position, [&]() { view->setByteSelection(position, position); });
+            measure("insert", position, [&]() { view->insertUtf8AtCaret("!"); });
+            measure("undo", position, [&]() { view->document()->undo(); });
         }
         view->setByteSelection(0, 0);
         SearchOptions options;
         options.matchCase = true;
         FindResult hit;
-        measure([&]() { hit = view->searchableDocument()->findNext(QStringLiteral("FINDME_END"), true, options); });
+        measure("find", bytes - 12, [&]() { hit = view->searchableDocument()->findNext(QStringLiteral("FINDME_END"), true, options); });
         QVERIFY(hit.found);
         QCOMPARE(hit.matchStart, int64_t(bytes - 12));
         bool saved = false;
@@ -313,15 +364,23 @@ private slots:
         QVERIFY(waitFor([&]() { return finished; }));
         const auto saveMs = saveTimer.nsecsElapsed() / 1e6;
         QVERIFY(saved);
-        QTest::qWait(20);
+        // 继续派发真实事件，避免 qWait 内部睡眠干扰心跳间隔。
+        QEventLoop settle;
+        QTimer::singleShot(20, &settle, &QEventLoop::quit);
+        settle.exec();
         maxGap = std::max(maxGap, elapsed.nsecsElapsed() - previous);
         heartbeat.stop();
         QFile file(target);
         QVERIFY(file.open(QIODevice::ReadOnly));
         QCOMPARE(file.readAll(), content);
         QVERIFY(!view->document()->isModified());
-        qInfo("LongLine bytes=%d unicode=%d open=%.2fms actionMax=%.2fms save=%.2fms eventLoopMaxGap=%.2fms",
-            bytes, unicode, openMs, longestActionMs, saveMs, maxGap / 1e6);
+        qInfo("LongLine bytes=%d unicode=%d open=%.2fms openGap=%.2fms actionMax=%.2fms save=%.2fms eventLoopMaxGap=%.2fms",
+            bytes, unicode, openMs, openGapMs, longestActionMs, saveMs, maxGap / 1e6);
+        // 为共享测试机保留调度余量，同时拦截整行重排引起的秒级停顿。
+        if (bytes >= 50'000'000) {
+            QVERIFY2(longestActionMs < 250, "单次编辑或重绘阻塞界面超过 250 毫秒");
+            QVERIFY2(maxGap < 250'000'000, "事件循环停顿超过 250 毫秒");
+        }
     }
 };
 
