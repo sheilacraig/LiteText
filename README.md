@@ -133,4 +133,4 @@ LiteText.exe -- --notes.txt
 
 ## 许可证
 
-本仓库目前尚未包含项目自身的 `LICENSE` 文件。第三方依赖分别遵循 Qt、Scintilla 与 Lexilla 的许可证（构建时会自动复制 `Lexilla-LICENSE.txt` 至输出目录，分发时请一并保留）。
+本项目基于 [MIT License](LICENSE) 开源。第三方依赖分别遵循 Qt、Scintilla 与 Lexilla 的许可证（分发包内已保留对应许可声明）。
