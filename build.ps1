@@ -144,8 +144,19 @@ try {
         # 仅导入开发环境，项目和工具路径始终以独立参数传给 CMake。
         $VcvarsPath = (Resolve-Path -LiteralPath $Vcvars).Path
         if ($VcvarsPath -match '["%\r\n]') { throw "MSVC 环境脚本路径包含非法字符。" }
-        $Variables = & $env:ComSpec /d /v:off /s /c ('""{0}" >nul && set"' -f $VcvarsPath)
-        if ($LASTEXITCODE -ne 0) { throw "初始化 MSVC 环境失败。" }
+        $Psi = New-Object Diagnostics.ProcessStartInfo
+        $Psi.FileName = $env:ComSpec
+        $Psi.Arguments = '/d /v:off /s /c ""{0}" >nul && set"' -f $VcvarsPath
+        $Psi.UseShellExecute = $false
+        $Psi.RedirectStandardOutput = $true
+        $Psi.RedirectStandardError = $true
+        $Proc = [Diagnostics.Process]::Start($Psi)
+        $StdErrTask = $Proc.StandardError.ReadToEndAsync()
+        $StdOut = $Proc.StandardOutput.ReadToEnd()
+        $StdErr = $StdErrTask.GetAwaiter().GetResult()
+        $Proc.WaitForExit()
+        if ($Proc.ExitCode -ne 0) { throw "初始化 MSVC 环境失败：$StdErr" }
+        $Variables = $StdOut -split "`r?`n"
         foreach ($Line in $Variables) {
             if ($Line -match '^([^=]+)=(.*)$') {
                 $Key = $Matches[1]

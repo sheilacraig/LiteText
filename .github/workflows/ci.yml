@@ -66,8 +66,8 @@ jobs:
             $candidate = Join-Path $vsRoot "Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe"
             if (Test-Path $candidate) { $ninja = $candidate }
           }
-          $extra = @()
-          if ($ninja) { $extra += @("-Ninja", $ninja) }
+          $extra = @{}
+          if ($ninja) { $extra.Ninja = $ninja }
           $qtDir = if ($env:QT_ROOT_DIR) { $env:QT_ROOT_DIR } else { $env:Qt6_DIR }
           .\build.ps1 -Config Release -Toolchain MSVC -QtDir "$qtDir" @extra -RunTests
 
