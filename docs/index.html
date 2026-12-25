@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LiteText — Windows 文本编辑器</title>
+  <meta name="description" content="LiteText 是一个用 C++20 和 Qt 6 写的 Windows 文本编辑器，支持中文写作、代码高亮、CSV/TSV 表格编辑和大文件分段查看。" />
+  <link rel="icon" href="favicon.ico" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="navbar">
+    <div class="container nav-inner">
+      <a class="brand" href="#">
+        <img src="favicon.ico" alt="LiteText" />
+        <span>LiteText</span>
+      </a>
+      <nav class="nav-links" aria-label="主导航">
+        <a href="#features">核心特性</a>
+        <a href="#showcase">功能预览</a>
+        <a href="#usage">用法速查</a>
+        <a href="#download">下载</a>
+      </nav>
+      <div class="nav-actions">
+        <button id="theme-toggle" class="icon-btn" type="button" aria-label="切换浅色或深色主题">
+          <span id="theme-label">深色</span>
+        </button>
+        <a class="icon-btn" href="https://github.com/sheilacraig/LiteText" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container">
+        <div class="hero-content">
+          <div class="eyebrow">Windows 10 / 11 x64 · C++20 / Qt 6 · MIT</div>
+          <h1>顺手的 Windows 文本编辑器</h1>
+          <p class="hero-desc">
+            用 C++20、Qt 6 和 Scintilla 写的本地编辑器。平时记笔记、看代码、改 CSV 表格、翻几百 MB 的日志都能直接用，不改你的换行符，也不会悄悄覆盖文件。
+          </p>
+          <div class="hero-cta">
+            <a id="hero-download" class="btn btn-primary" href="https://github.com/sheilacraig/LiteText/releases" target="_blank" rel="noopener">
+              下载 Windows 版
+            </a>
+            <a class="btn btn-secondary" href="https://github.com/sheilacraig/LiteText" target="_blank" rel="noopener">
+              GitHub 源码
+            </a>
+          </div>
+          <div class="hero-meta">
+            <span>不联网、无统计</span>
+            <span>·</span>
+            <span>提供安装版和免安装便携版</span>
+            <span>·</span>
+            <span>AI 功能默认关闭</span>
+          </div>
+        </div>
+
+        <div class="window-frame">
+          <div class="window-bar">
+            <div class="window-dots" aria-hidden="true">
+              <span></span><span></span><span></span>
+            </div>
+            <span>出行清单.txt | 路线.json（点图片可看大图）</span>
+            <span>UTF-8 · LF</span>
+          </div>
+          <div class="window-body" data-zoomable>
+            <img src="images/editor.png" alt="LiteText 主界面：分屏对照、文本样式与语法高亮" />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2>主要特性</h2>
+          <p>写这个编辑器的出发点很简单：打开快、不丢内容，常见文本活不用来回切软件。</p>
+        </div>
+
+        <div class="features-grid">
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+            </div>
+            <h3>原样读写，不乱改格式</h3>
+            <p>保留原来的 BOM、LF / CRLF / CR 和混合换行，末尾没换行也不会擅自补。中文、生僻字和 Emoji 的字数与光标列数都按实际字符算。</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+            </div>
+            <h3>13 种常见格式语法高亮</h3>
+            <p>支持 JSON、YAML、XML、Markdown、C/C++、Java、JS/TS、Python、SQL、HTML、CSS 等，先按扩展名再按内容判断，也可以在右下角手动改。</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            </div>
+            <h3>查找、正则与批量替换</h3>
+            <p>普通查找栏会直接在后台统计命中数并预览替换结果；需要正则、多规则或查整个目录时，打开「检索与批量处理」就能先看再改。</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18"/></svg>
+            </div>
+            <h3>直接按表格改 CSV / TSV</h3>
+            <p>不用专门开 Excel，菜单里直接把 CSV / TSV 切到表格视图，排序、筛选、填充、算合计和均值，改完点一下写回原文。</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>
+            </div>
+            <h3>大文件分段查看</h3>
+            <p>超过 100 MB 的 UTF-8 文件自动分段载入，只读当前窗口。支持按字节偏移、百分比或行号跳转，也可以切片、拆分合并或做外部排序去重。</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>
+            </div>
+            <h3>保存检查冲突，AI 默认关闭</h3>
+            <p>写临时文件再原子替换，提交前检查磁盘上有没有被别的程序改过；未保存的新建标签会自动存草稿。AI 功能默认关着，要用时可接本地模型。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="showcase" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <h2>界面截图</h2>
+          <p>下面都是实际运行截图，点图片可以放大看。</p>
+        </div>
+
+        <div class="tabs" role="tablist" aria-label="功能预览切换">
+          <button class="tab-btn active" type="button" data-tab="editor">编辑与样式</button>
+          <button class="tab-btn" type="button" data-tab="find">查找与替换</button>
+          <button class="tab-btn" type="button" data-tab="regex">正则批处理</button>
+          <button class="tab-btn" type="button" data-tab="table">CSV 表格</button>
+          <button class="tab-btn" type="button" data-tab="large">大文件工具</button>
+          <button class="tab-btn" type="button" data-tab="ai">AI 预览授权</button>
+        </div>
+
+        <div class="showcase-card">
+          <div class="showcase-info">
+            <h3 id="sc-title">多标签、分屏对照与独立文本样式</h3>
+            <p id="sc-desc"></p>
+            <ul id="sc-points" class="showcase-points"></ul>
+          </div>
+          <div class="showcase-img-wrap" data-zoomable>
+            <img id="sc-img" src="images/editor.png" alt="LiteText 界面预览" />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="usage" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2>常用快捷键与命令行</h2>
+          <p>快捷键基本沿用 Windows 常见习惯，也支持用参数指定便携目录。</p>
+        </div>
+
+        <div class="usage-grid">
+          <div class="panel">
+            <h3>常用快捷键</h3>
+            <div class="shortcut-list">
+              <div class="shortcut-row"><span>新建 / 打开 / 保存</span><span><kbd>Ctrl+N</kbd> <kbd>Ctrl+O</kbd> <kbd>Ctrl+S</kbd></span></div>
+              <div class="shortcut-row"><span>另存为 / 关闭标签</span><span><kbd>Ctrl+Shift+S</kbd> <kbd>Ctrl+W</kbd></span></div>
+              <div class="shortcut-row"><span>查找 / 替换</span><span><kbd>Ctrl+F</kbd> <kbd>Ctrl+H</kbd></span></div>
+              <div class="shortcut-row"><span>查找下一个 / 上一个</span><span><kbd>F3</kbd> <kbd>Shift+F3</kbd></span></div>
+              <div class="shortcut-row"><span>偏好设置</span><span><kbd>Ctrl+,</kbd></span></div>
+              <div class="shortcut-row"><span>AI 行内补全（触发 / 接受 / 取消）</span><span><kbd>Ctrl+Space</kbd> <kbd>Tab</kbd> <kbd>Esc</kbd></span></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <h3>命令行与便携模式</h3>
+            <div class="code-block">
+              <button id="copy-cli" class="copy-btn" type="button">复制</button>
+              <code id="cli-code"># 打开多个文件（已打开标签自动复用）
+LiteText.exe notes.txt data.csv
+
+# 便携模式：配置、草稿与样式存放在指定目录
+LiteText.exe --portable-dir D:\LiteTextData
+
+# 打开文件名以 -- 开头的文件
+LiteText.exe -- --notes.txt</code>
+            </div>
+            <p class="panel-note">
+              点击右下角状态栏语言按钮可手动切换语法高亮；表格与批处理位于「数据」菜单，大文件工具位于「文件」菜单，主题切换位于「视图」菜单。
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="download" class="section section-alt">
+      <div class="container">
+        <div class="download-box">
+          <h2>下载 LiteText</h2>
+          <p>每次发布都会同时提供安装版（.exe）和解压就能用的便携版（.zip），并附上 SHA-256 校验值。</p>
+          <div class="download-actions">
+            <a id="download-setup" class="btn btn-primary" href="https://github.com/sheilacraig/LiteText/releases" target="_blank" rel="noopener">
+              下载安装版 (.exe)
+            </a>
+            <a id="download-portable" class="btn btn-secondary" href="https://github.com/sheilacraig/LiteText/releases" target="_blank" rel="noopener">
+              下载便携版 (.zip)
+            </a>
+          </div>
+          <div id="release-status" class="release-status">
+            仅支持 Windows 10 / 11 x64 · MIT 开源 · 从 GitHub Releases 下载
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <span>© 2026 LiteText · 基于 MIT License 开源</span>
+      <div class="footer-links">
+        <a href="https://github.com/sheilacraig/LiteText" target="_blank" rel="noopener">GitHub 仓库</a>
+        <a href="https://github.com/sheilacraig/LiteText/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/sheilacraig/LiteText/issues" target="_blank" rel="noopener">问题反馈</a>
+      </div>
+    </div>
+  </footer>
+
+  <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="图片放大预览">
+    <img id="lightbox-img" src="" alt="" />
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
