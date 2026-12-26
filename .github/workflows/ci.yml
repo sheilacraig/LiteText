@@ -7,6 +7,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '从已有标签构建并发布（如 v0.2.0），留空仅构建'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -19,6 +24,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
+          persist-credentials: false
 
       - name: Install Qt 6.8.3
         uses: jurplel/install-qt-action@v4
@@ -48,9 +56,14 @@ jobs:
 
       - name: Package portable ZIP and Inno Setup installer
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           $ErrorActionPreference = "Stop"
-          $version = if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -match '^v(.+)$') {
+          $version = if ($env:RELEASE_TAG) {
+            if ($env:RELEASE_TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw "发布标签格式应为 v主版本.次版本.修订号" }
+            $env:RELEASE_TAG.Substring(1)
+          } elseif ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -match '^v(.+)$') {
             $Matches[1]
           } else {
             "0.2.0-ci-$($env:GITHUB_RUN_NUMBER)"
@@ -87,20 +100,15 @@ jobs:
           $portableZip = Join-Path $distDir "LiteText-$version-win64-portable.zip"
           Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $portableZip -Force
 
-          # Inno Setup installer (ChineseSimplified.isl 需要 6.5.0+)
+          # 中文语言文件需要 6.5.0+。ISCC.exe 的文件版本可能为零，改用预处理器的 Ver。
+          choco upgrade innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw "升级 Inno Setup 失败，Chocolatey 退出码 $LASTEXITCODE" }
           $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue)?.Source
-          if (-not $iscc) {
-            $defaultIscc = "C:/Program Files (x86)/Inno Setup 6/ISCC.exe"
-            if (Test-Path $defaultIscc) { $iscc = $defaultIscc }
-          }
-          $isccVer = if ($iscc) { (Get-Item $iscc).VersionInfo.FileVersionRaw } else { $null }
-          if (-not $iscc -or -not $isccVer -or $isccVer -lt [Version]"6.5.0") {
-            choco upgrade innosetup --no-progress -y
-            $iscc = "C:/Program Files (x86)/Inno Setup 6/ISCC.exe"
-          }
-          $isccVer = (Get-Item $iscc).VersionInfo.FileVersionRaw
-          if ($isccVer -lt [Version]"6.5.0") { throw "Inno Setup 版本过低（需要 >= 6.5.0，当前 $isccVer）" }
-          & $iscc "/DMyAppVersion=$version" "/DSourceDir=$stageDir" "/DOutputDir=$distDir" "installer/LiteText.iss"
+          if (-not $iscc) { $iscc = "C:/Program Files (x86)/Inno Setup 6/ISCC.exe" }
+          if (-not (Test-Path $iscc)) { throw "找不到 ISCC.exe：$iscc" }
+          $versionCheck = Join-Path $env:RUNNER_TEMP "CheckInnoVersion.iss"
+          @('#if Ver < 0x06050000', '#error Inno Setup 6.5.0+ required', '#endif') | Set-Content -LiteralPath $versionCheck -Encoding utf8
+          & $iscc "/J$versionCheck" "/DMyAppVersion=$version" "/DSourceDir=$stageDir" "/DOutputDir=$distDir" "installer/LiteText.iss"
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
           $installerExe = Join-Path $distDir "LiteText-Setup-$version-x64.exe"
@@ -127,7 +135,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build-windows
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.release_tag != '')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -142,6 +150,8 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          fail_on_unmatched_files: true
           generate_release_notes: true
           files: |
             dist/LiteText-Setup-*-x64.exe
