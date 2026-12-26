@@ -21,11 +21,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "LiteText"
             VALUE "FileDescription", "LiteText"
-            VALUE "FileVersion", "0.1.0.0"
+            VALUE "FileVersion", "0.1.1.0"
             VALUE "InternalName", "LiteText"
             VALUE "OriginalFilename", "LiteText.exe"
             VALUE "ProductName", "LiteText"
-            VALUE "ProductVersion", "0.1.0.0"
+            VALUE "ProductVersion", "0.1.1.0"
         END
     END
     BLOCK "VarFileInfo"
