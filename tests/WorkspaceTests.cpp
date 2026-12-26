@@ -413,6 +413,157 @@ void IntegrationTests::test_workspace_reopen_split_and_close_edge_cases() {
     }
 }
 
+void IntegrationTests::test_workspace_handoff_crash_no_duplicate() {
+    const auto phase = qEnvironmentVariable("LITETEXT_TEST_HANDOFF_PHASE");
+    const auto childDir = qEnvironmentVariable("LITETEXT_TEST_HANDOFF_PROFILE");
+    if (!phase.isEmpty() && !childDir.isEmpty()) {
+        AppPaths::setPortableBaseDir(childDir);
+        if (phase == "1") {
+            MainWindow w(true);
+            auto* v = w.openFile(QDir(childDir).filePath("two.txt"), false);
+            QVERIFY(v);
+            v->setByteSelection(3, 3);
+            v->insertUtf8AtCaret("recovered");
+            QSignalSpy saved(w.findChild<WorkspaceController*>(), &WorkspaceController::checkpointSaved);
+            QTRY_VERIFY_WITH_TIMEOUT(!saved.isEmpty(), 8000);
+            std::_Exit(27);
+        }
+        if (phase == "2") {
+            // 模拟交接竞态窗口：草稿刚落盘（draftsFlushed）而工作区尚未提交新清单即崩溃。
+            MainWindow w(true);
+            QObject::connect(w.draftController(), &DraftSessionController::draftsFlushed, &w, [&] {
+                for (int i = 0; i < w.tabCount(); ++i) {
+                    auto* v = w.viewAt(i);
+                    if (v && v->document()->isUntitled() && v->isDraftSynced() &&
+                        v->draftId().startsWith("draft_recovery_")) {
+                        std::_Exit(28);
+                    }
+                }
+            });
+            QTRY_VERIFY_WITH_TIMEOUT(false, 8000);
+        }
+    }
+
+    Profile p;
+    const auto two = p.path("two.txt");
+    QVERIFY(putText(two, "two"));
+
+    auto runChild = [&](const char* step, int expectedExit) {
+        QProcess child;
+        auto env = QProcessEnvironment::systemEnvironment();
+        env.insert("LITETEXT_TEST_HANDOFF_PROFILE", p.dir.path());
+        env.insert("LITETEXT_TEST_HANDOFF_PHASE", step);
+        child.setProcessEnvironment(env);
+        child.start(QCoreApplication::applicationFilePath(),
+            {"--suite", "integration", "test_workspace_handoff_crash_no_duplicate"});
+        QVERIFY(child.waitForFinished(15000));
+        QCOMPARE(child.exitCode(), expectedExit);
+    };
+
+    // 1. 首次崩溃：产生 two.txt 的恢复副本，随后外部改写 two.txt 触发独立恢复标签。
+    runChild("1", 27);
+    QCOMPARE(p.copies().size(), 1);
+    const auto copyName = p.copies().first();
+    const auto expectedDraftId = QStringLiteral("draft_recovery_") + copyName.left(32);
+    QVERIFY(putText(two, "external update"));
+
+    // 2. 第二次崩溃：草稿仓库已落盘 draft_recovery_<stem>，但工作区清单仍保留旧 copy。
+    runChild("2", 28);
+    QCOMPARE(p.copies(), QStringList{copyName});
+    QVERIFY(QFile::exists(p.path("data/temp_drafts/" + expectedDraftId + ".ltdraft")));
+
+    // 3. 再次启动（原件仍为外部改写状态）：只应还原出 1 份恢复副本，不能重复生成两份。
+    {
+        MainWindow w(true);
+        QTRY_VERIFY(!w.isOpeningFile());
+        int recoveryTabs = 0;
+        for (int i = 0; i < w.tabCount(); ++i) {
+            auto* v = w.viewAt(i);
+            if (v->document()->isUntitled() && v->document()->allBytes() == QByteArray("tworecovered")) {
+                ++recoveryTabs;
+                QCOMPARE(v->draftId(), expectedDraftId);
+            }
+        }
+        QCOMPARE(recoveryTabs, 1);
+        QSignalSpy saved(w.findChild<WorkspaceController*>(), &WorkspaceController::checkpointSaved);
+        QTRY_VERIFY_WITH_TIMEOUT(!saved.isEmpty(), 5000);
+        QVERIFY(p.copies().isEmpty());
+        QVERIFY(closeWindow(w));
+    }
+
+    // 4. 原件 stamp 仍一致且工作区清单同时残留旧 copy 条目与 draft 条目：
+    //    原件标签必须保持未修改，不得把旧 copy 再次套用到原件上，恢复副本仍只出现 1 份。
+    Profile p2;
+    const auto one = p2.path("one.txt");
+    QVERIFY(putText(one, "one"));
+    {
+        MainWindow w(true);
+        auto* v = w.openFile(one, false);
+        QVERIFY(v);
+        v->setByteSelection(3, 3);
+        v->insertUtf8AtCaret(" edited");
+        QSignalSpy saved(w.findChild<WorkspaceController*>(), &WorkspaceController::checkpointSaved);
+        QTRY_VERIFY_WITH_TIMEOUT(!saved.isEmpty(), 5000);
+    }
+    SerialTaskQueue::waitForRetiredWorkers();
+    QCOMPARE(p2.copies().size(), 1);
+    const auto copy2 = p2.copies().first();
+    const auto draft2 = QStringLiteral("draft_recovery_") + copy2.left(32);
+    // 手工把该副本落盘为同名交接草稿，并在 sessions.json 中同时放入原件干净项、旧 copy 项与 draft 项。
+    {
+        DraftStore store(p2.path("data/temp_drafts"));
+        QVERIFY(store.saveDraftContent(draft2, "one edited"));
+        DraftSession ds;
+        DraftEntry de;
+        de.draftId = draft2;
+        de.title = QStringLiteral("one.txt（恢复副本）");
+        ds.drafts.push_back(de);
+        QVERIFY(store.saveSession(ds));
+    }
+    const auto manifestPath = p2.path("data/workspace/sessions.json");
+    auto root = JsonConfigStore::readObject(manifestPath);
+    QVERIFY(root.has_value());
+    auto windows = root->value("windows").toObject();
+    QVERIFY(!windows.isEmpty());
+    const auto winId = windows.keys().first();
+    auto entries = windows.value(winId).toArray();
+    QCOMPARE(entries.size(), 1);
+    auto cleanEntry = entries.at(0).toObject();
+    cleanEntry.remove("copy");
+    cleanEntry.remove("sha256");
+    cleanEntry.remove("size");
+    cleanEntry.remove("marked");
+    entries.prepend(cleanEntry);
+    entries.append(QJsonObject{{"draft", draft2}, {"active", true}});
+    windows.insert(winId, entries);
+    root->insert("windows", windows);
+    QVERIFY(JsonConfigStore::writeObject(manifestPath, *root));
+
+    {
+        MainWindow w(true);
+        QTRY_VERIFY(!w.isOpeningFile());
+        QCOMPARE(w.tabCount(), 2);
+        int cleanFileTabs = 0, recoveryDraftTabs = 0;
+        for (int i = 0; i < w.tabCount(); ++i) {
+            auto* v = w.viewAt(i);
+            if (!v->document()->isUntitled()) {
+                ++cleanFileTabs;
+                QCOMPARE(v->document()->filePath(), one);
+                QCOMPARE(v->document()->allBytes(), QByteArray("one"));
+                QVERIFY(!v->document()->isModified());
+            } else {
+                ++recoveryDraftTabs;
+                QCOMPARE(v->draftId(), draft2);
+                QCOMPARE(v->document()->allBytes(), QByteArray("one edited"));
+            }
+        }
+        QCOMPARE(cleanFileTabs, 1);
+        QCOMPARE(recoveryDraftTabs, 1);
+        QVERIFY(closeWindow(w));
+    }
+    QVERIFY(p2.copies().isEmpty());
+}
+
 void IntegrationTests::test_workspace_large_snapshot() {
     Profile p;
     const auto path = p.path("big.txt");

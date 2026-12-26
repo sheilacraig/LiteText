@@ -54,6 +54,7 @@ private:
     void checkpoint();
     void advanceSnapshot();
     QJsonArray collect(bool closing, Snapshot* pending = nullptr);
+    bool hasSyncedHandoff() const;
     bool enabled() const;
 
     MainWindow* m_window;

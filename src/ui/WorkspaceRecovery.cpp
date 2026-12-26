@@ -39,6 +39,15 @@ QString validEncodingName(const QString& name) {
     if (name == "UTF-8" || name == "UTF-16LE" || name == "UTF-16BE" || name == "GB18030") return name;
     return QStringLiteral("UTF-8");
 }
+
+QString handoffDraftId(const QString& copyName) {
+    if (!copyName.endsWith(QLatin1String(".utf8")) || copyName.size() != 37) return {};
+    const auto stem = copyName.left(32);
+    for (const QChar ch : stem) {
+        if (!((ch >= u'0' && ch <= u'9') || (ch >= u'a' && ch <= u'f'))) return {};
+    }
+    return QStringLiteral("draft_recovery_") + stem;
+}
 } // namespace
 
 QJsonObject WorkspaceController::describe(int index) const {
@@ -172,6 +181,20 @@ ScintillaEditorView* WorkspaceController::restoreFile(ScintillaEditorView* view,
         return view;
     }
     auto doc = view->scintillaDocument();
+    if (doc->isUntitled() && doc->byteLength() > 0) {
+        // 用与副本绑定的确定性草稿 ID 完成跨仓库交接，避免交接窗口崩溃后重复恢复同一副本。
+        if (const auto id = handoffDraftId(state.value("copy").toString()); !id.isEmpty()) {
+            bool inUse = false;
+            for (int j = 0; j < m_window->tabCount(); ++j) {
+                auto* other = m_window->scintillaViewAt(j);
+                if (other && other != view && other->draftId() == id) {
+                    inUse = true;
+                    break;
+                }
+            }
+            if (!inUse) view->setDraftId(id);
+        }
+    }
     if (copy.marksValid) doc->restoreMarks(std::move(copy.marks));
     m_backups.insert(doc->docId(), {doc->contentVersion(), doc->markVersion(), state});
     applyView(view, state);
@@ -196,21 +219,39 @@ void WorkspaceController::restore() {
     }
     m_last = tabs;
     m_order.resize(tabs.size());
+    QHash<QString, ScintillaEditorView*> openDrafts;
+    for (int j = 0; j < m_window->tabCount(); ++j) {
+        auto* view = m_window->scintillaViewAt(j);
+        if (view && !view->draftId().isEmpty()) openDrafts.insert(view->draftId(), view);
+    }
+    QSet<QString> explicitDrafts;
+    for (const auto& entry : std::as_const(tabs)) {
+        const auto draft = entry.toObject().value("draft").toString();
+        if (!draft.isEmpty()) explicitDrafts.insert(draft);
+    }
     for (qsizetype i = 0; i < tabs.size(); ++i) {
         auto state = tabs.at(i).toObject();
         const auto draft = state.value("draft").toString();
         const auto path = state.value("path").toString();
         if (!path.isEmpty() && QDir::isAbsolutePath(path)) {
+            const auto handoffId = handoffDraftId(state.value("copy").toString());
+            if (!handoffId.isEmpty() && openDrafts.contains(handoffId)) {
+                // 草稿仓库已成功接管该恢复副本，跳过再次套用或新建第二份恢复标签。
+                if (!explicitDrafts.contains(handoffId)) {
+                    auto* view = openDrafts.value(handoffId);
+                    view->setProperty("pinned", state.value("pinned").toBool());
+                    m_order[i] = view;
+                    if (state.value("active").toBool()) m_active = view;
+                }
+                continue;
+            }
             state.insert("index", i);
             m_pending.append(state);
         } else if (!draft.isEmpty()) {
-            for (int j = 0; j < m_window->tabCount(); ++j) {
-                auto* view = m_window->scintillaViewAt(j);
-                if (view->draftId() != draft) continue;
+            if (auto* view = openDrafts.value(draft)) {
                 applyView(view, state);
                 m_order[i] = view;
                 if (state.value("active").toBool()) m_active = view;
-                break;
             }
         }
     }
@@ -334,6 +375,16 @@ void WorkspaceController::cancelClose() {
     schedule();
 }
 
+bool WorkspaceController::hasSyncedHandoff() const {
+    for (int i = 0; i < m_window->tabCount(); ++i) {
+        auto* view = m_window->scintillaViewAt(i);
+        if (view && view->document()->isUntitled() && view->isDraftSynced() &&
+            m_backups.contains(view->document()->docId()))
+            return true;
+    }
+    return false;
+}
+
 QJsonArray WorkspaceController::collect(bool closing, Snapshot* pending) {
     QJsonArray tabs;
     if (!enabled()) return m_unresolved;
@@ -343,12 +394,12 @@ QJsonArray WorkspaceController::collect(bool closing, Snapshot* pending) {
         auto state = describe(i);
         const auto previous = m_backups.constFind(doc->docId());
         if (doc->isUntitled()) {
-            // 草稿正文只归草稿仓库管理。独立的冲突副本需等草稿成功暂存才可释放。
-            if (doc->byteLength() && (!m_window->m_drafts->isEnabled() || view->draftId().isEmpty())) {
+            // 草稿正文只归草稿仓库管理。独立的冲突副本需等草稿成功暂存才可释放，
+            // 未同步前不把旧 copy 条目与尚未落盘的新 draft 条目同时写入清单。
+            if (doc->byteLength() && (!m_window->m_drafts->isEnabled() || !view->isDraftSynced())) {
                 if (!closing && previous != m_backups.cend()) tabs.append(previous->state);
                 continue;
             }
-            if (!closing && previous != m_backups.cend() && !view->isDraftSynced()) tabs.append(previous->state);
             if (!doc->byteLength() && m_window->tabCount() == 1 && !pinned(view)) continue;
         } else if (!closing && doc->isModified()) {
             const bool cached = previous != m_backups.cend() &&

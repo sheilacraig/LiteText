@@ -53,7 +53,10 @@ WorkspaceController::WorkspaceController(MainWindow* window, bool persistent)
         schedule();
         if (m_timer.isActive()) m_timer.start(0);
     });
-    connect(window->m_drafts, &DraftSessionController::draftsFlushed, this, &WorkspaceController::schedule);
+    connect(window->m_drafts, &DraftSessionController::draftsFlushed, this, [this] {
+        schedule();
+        if (m_timer.isActive() && hasSyncedHandoff()) m_timer.start(0);
+    });
 }
 
 void WorkspaceController::watch(ScintillaEditorView* view) {
