@@ -16,7 +16,7 @@ int main(int argc, char* argv[]) {
     const auto shutdown = qScopeGuard(&litetext::SerialTaskQueue::waitForRetiredWorkers);
     app.setApplicationName(QStringLiteral("LiteText"));
     app.setOrganizationName(QStringLiteral("LiteText"));
-    app.setApplicationVersion(QStringLiteral("0.1.1"));
+    app.setApplicationVersion(QStringLiteral("0.2.0"));
 
     app.setFont(QFont(QStringLiteral("Microsoft YaHei UI"), 9));
     app.setWindowIcon(litetext::AppIcons::appIcon());
