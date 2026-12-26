@@ -550,8 +550,7 @@
         portableBtn.textContent = `下载便携版 ${data.tag_name} (.zip)`;
       }
       if (releaseStatus) {
-        const pending = data.tag_name === "v0.1.1" ? " · v0.2.0 尚未发布" : "";
-        releaseStatus.textContent = `当前最新正式版：${data.tag_name}${pending} · Windows 10 / 11 x64 · MIT 开源`;
+        releaseStatus.textContent = `当前最新正式版：${data.tag_name} · Windows 10 / 11 x64 · MIT 开源`;
       }
     } catch {
       /* Offline, rate-limited, or blocked: the static Releases links still work. */
