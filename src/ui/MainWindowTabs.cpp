@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "WorkspaceController.h"
 #include "app/AiController.h"
 #include "app/DocumentManager.h"
 #include "ui/commands/CommandRegistry.h"
@@ -21,6 +22,7 @@ IEditorView* MainWindow::createEditorView() {
 }
 
 void MainWindow::bindEditorView(ScintillaEditorView* view) {
+    if (m_workspace) m_workspace->watch(view);
     m_tools->bind(view);
     connect(view, &ScintillaEditorView::languageChanged, this, [this, view]() {
         if (view == currentView()) m_statusBar->updateDocumentState(view, m_drafts->isEnabled());
@@ -91,6 +93,7 @@ int MainWindow::addViewTab(IEditorView* view, const QString& label) {
 }
 
 void MainWindow::removeAndDestroyTab(int index) {
+    m_workspace->rememberClosed(index);
     m_tools->unsplit();
     QWidget* w = m_tabs->widget(index);
     m_tabs->removeTab(index);
@@ -98,6 +101,7 @@ void MainWindow::removeAndDestroyTab(int index) {
 }
 
 int MainWindow::tabCount() const { return m_tabs ? m_tabs->count() : 0; }
+bool MainWindow::isTabPinned(int index) const { return WorkspaceController::pinned(scintillaViewAt(index)); }
 int MainWindow::currentTabIndex() const { return indexOfView(currentView()); }
 void MainWindow::setCurrentTabIndex(int index) {
     if (!m_tabs) return;
@@ -121,7 +125,7 @@ int MainWindow::indexOfView(const IEditorView* view) const {
 }
 
 void MainWindow::setTabTitleAndTooltip(int index, const QString& title, const QString& tooltip) {
-    m_tabs->setTabText(index, title);
+    m_tabs->setTabText(index, WorkspaceController::pinned(scintillaViewAt(index)) ? tr("[固定] ") + title : title);
     m_tabs->setTabToolTip(index, tooltip);
 }
 
@@ -145,6 +149,7 @@ void MainWindow::syncAllUiState() {
     setWindowTitle(m_docs->formatWindowTitle(active, draftActive));
     m_findBar->setTargetView(active);
     m_commands->syncEditorActionStates(active, sel);
+    if (m_workspace) m_workspace->syncPinState();
     m_statusBar->updateDocumentState(active, sel, draftActive);
     m_statusBar->updateAiStatus(m_ai->formattedStatusText());
     updateExternalBanner();
@@ -187,13 +192,20 @@ void MainWindow::requestModeChange(uint64_t id, uint64_t version, bool paged) {
 }
 
 bool MainWindow::isOpeningFile() const { return m_fileOpen->busy(); }
-void MainWindow::cancelFileOpen() { m_fileOpen->cancel(); }
+void MainWindow::cancelFileOpen() {
+    m_fileOpen->cancel();
+    if (m_workspace) m_workspace->cancelRestore();
+}
 
 IEditorView* MainWindow::openFile(const QString& path, bool interactive, const FileLimits& limits) {
     return m_docs->openFile(path, interactive, limits);
 }
 
 bool MainWindow::closeTab(int index, bool interactive) {
+    if (WorkspaceController::pinned(scintillaViewAt(index))) {
+        statusBar()->showMessage(tr("请先取消固定，再关闭标签。"), 3000);
+        return false;
+    }
     if (index == currentTabIndex()) {
         m_findBar->cancelReplacement();
         m_tools->cancelTextJob();

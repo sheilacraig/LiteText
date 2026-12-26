@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "WorkspaceController.h"
 #include "ui/ai/AiSidebar.h"
 #include "app/AiController.h"
 #include "app/DocumentManager.h"
@@ -34,7 +35,8 @@ MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent, DraftSession
     ThemeManager::instance().setThemeById(m_appSettings.themeId);
 
     m_userInteraction = std::make_unique<QtUserInteraction>(this, [this]() { openAiSettingsDialog(); });
-    m_docs = new DocumentManager(this, m_userInteraction.get(), this);
+    m_activeUserInteraction = m_userInteraction.get();
+    m_docs = new DocumentManager(this, m_activeUserInteraction, this);
     m_drafts = new DraftSessionController(this, m_docs, this, std::move(draftWriter));
     m_ai = new AiController(this, m_userInteraction.get(), loadPersistedSettings, this);
     m_commands = new CommandRegistry(this);
@@ -42,6 +44,7 @@ MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent, DraftSession
     buildWorkspace();
     connectDocumentSignals();
     connectAiSignals();
+    m_workspace = new WorkspaceController(this, loadPersistedSettings);
 
     int restored = 0;
     if (loadPersistedSettings && m_appSettings.draftAutoSaveEnabled) {
@@ -51,12 +54,14 @@ MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent, DraftSession
     if (restored == 0) {
         createNewTab();
     }
+    m_workspace->restore();
 
     QTimer::singleShot(0, this, &MainWindow::firstPaintReady);
 }
 
 MainWindow::~MainWindow() {
-    cancelFileOpen();
+    if (m_fileOpen) m_fileOpen->cancel();
+    if (m_workspace) m_workspace->cancelRestore(true);
     disconnect(m_tabs, nullptr, m_tools, nullptr);
     disconnect(m_tabs, nullptr, this, nullptr);
     data::cancelBackgroundTasks(this);
@@ -68,6 +73,7 @@ MainWindow::~MainWindow() {
     delete m_aiSidebar;
     m_aiSidebar = nullptr;
     delete m_fileOpen;
+    delete m_workspace;
     delete m_tools;
     delete m_ai;
     delete m_drafts;
@@ -216,6 +222,7 @@ void MainWindow::setAppSettings(const AppSettings& settings, bool persist) {
     }
     m_commands->syncToolbarLabelsState(m_appSettings.showToolbarLabels);
     m_drafts->reconfigure(previous, m_appSettings);
+    m_workspace->schedule();
 
     if (persist) {
         AppSettingsStore::save(m_appSettings);
@@ -231,6 +238,7 @@ QString MainWindow::draftDirectory() const { return m_drafts->draftDirectory(); 
 
 void MainWindow::setUserInteraction(IUserInteraction* customUi) {
     IUserInteraction* effective = customUi ? customUi : m_userInteraction.get();
+    m_activeUserInteraction = effective;
     m_docs->setUserInteraction(effective);
     m_ai->setUserInteraction(dynamic_cast<IAiUserInteraction*>(effective));
 }

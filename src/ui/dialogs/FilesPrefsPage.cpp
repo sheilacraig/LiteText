@@ -50,6 +50,10 @@ FilesPrefsPage::FilesPrefsPage(QWidget* parent)
     saveForm->addRow(QStringLiteral("新建默认换行符："), m_defaultEolCombo);
     fileLayout->addWidget(saveBox);
 
+    m_restoreWorkspace = new QCheckBox(tr("启动时恢复工作区，并在本机暂存已打开文件的未保存修改"), this);
+    m_restoreWorkspace->setToolTip(tr("保留标签顺序、固定状态、选区和滚动位置。异常退出后恢复副本不会自动写回原件。"));
+    fileLayout->addWidget(m_restoreWorkspace);
+
     auto* draftBox = new QGroupBox(QStringLiteral("未命名草稿自动暂存"), this);
     auto* draftForm = new QFormLayout(draftBox);
 
@@ -104,6 +108,7 @@ void FilesPrefsPage::loadFromSettings(const AppSettings& s) {
     const int eolIdx = m_defaultEolCombo->findData(static_cast<int>(s.defaultNewFileEol));
     m_defaultEolCombo->setCurrentIndex(eolIdx >= 0 ? eolIdx : 0);
     m_draftAutoSaveCheck->setChecked(s.draftAutoSaveEnabled);
+    m_restoreWorkspace->setChecked(s.restoreWorkspace);
     m_customDraftDirEdit->setText(s.customDraftDir);
     m_customDraftDirEdit->setEnabled(s.draftAutoSaveEnabled);
     m_browseDraftBtn->setEnabled(s.draftAutoSaveEnabled);
@@ -114,6 +119,7 @@ void FilesPrefsPage::applyToSettings(AppSettings& s) const {
     s.defaultSaveDir = m_defaultSaveDirEdit->text().trimmed();
     s.defaultNewFileEol = static_cast<EolStyle>(m_defaultEolCombo->currentData().toInt());
     s.draftAutoSaveEnabled = m_draftAutoSaveCheck->isChecked();
+    s.restoreWorkspace = m_restoreWorkspace->isChecked();
     s.customDraftDir = m_customDraftDirEdit->text().trimmed();
 }
 

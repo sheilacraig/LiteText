@@ -104,6 +104,8 @@ void ScintillaDocument::loadMarks() {
     m_markDirty=false;
     m_savingMarks.clear();
     m_lastFontSpans.clear();
+    m_markFonts = false;
+    m_marksRendered = false;
     TextMarks::Spans spans;
     const auto key=keyFor(*this);
     if (!key.isEmpty() && QFile::exists(TextMarks::storagePath(key))) {
@@ -308,6 +310,12 @@ void ScintillaDocument::applyMark(TextMarks::Attribute attribute,int color) {
         if (isModified() && !m_filePath.isEmpty()) emit pageStatus(tr("正文保存后将同步保存本地标注。"));
         else if (m_filePath.isEmpty() && !isDraftSynced()) emit pageStatus(tr("保存文件或草稿后将保留本地标注。"));
     }
+}
+
+void ScintillaDocument::restoreMarks(TextMarks::Spans spans) {
+    if (!isModified()) return;
+    m_marks.reset(std::move(spans));
+    marksEdited();
 }
 
 void ScintillaDocument::marksEdited() {

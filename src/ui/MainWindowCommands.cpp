@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "WorkspaceController.h"
 #include "app/AiController.h"
 #include "app/DocumentManager.h"
 #include "ui/commands/CommandRegistry.h"
@@ -102,6 +103,7 @@ void MainWindow::registerAllCommands() {
         QStringLiteral("切换自动换行显示（不修改实际换行符）"), true, [this](bool checked) {
             if (auto* v = currentView()) {
                 v->setWordWrap(checked);
+                m_workspace->schedule();
                 if (v->document() && v->document()->isUntitled() && m_drafts->isEnabled() && v->document()->byteLength() > 0) {
                     m_drafts->scheduleFlush();
                 }

@@ -58,8 +58,13 @@ public:
     QString filePath() const override { return m_filePath; }
     QString displayName() const override;
     EncodingInfo encoding() const override { return m_encoding; }
+    QString diskEncoding() const { return m_diskEncoding; }
+    bool restoreEdits(intptr_t docPointer, const EncodingInfo& encoding);
+    void restoreMarks(TextMarks::Spans spans);
+    bool restorePage(qint64 offset);
     bool isModified() const override;
     bool isReadOnly() const override;
+    bool isUserReadOnly() const { return m_pages && m_pages->saving ? m_pages->readOnly : isReadOnly(); }
     bool isApplyingReplacement() const override { return m_replacing; }
     bool usesLongLineMode() const override { return m_longLineMode; }
     bool isPaged() const override { return bool(m_pages); }
@@ -265,6 +270,7 @@ private:
     QString m_draftId;
     uint64_t m_lastSavedDraftVersion = 0;
     EncodingInfo m_encoding;
+    QString m_diskEncoding;
     FileDiskMeta m_diskMeta;
     bool m_batchEditing = false;
     bool m_longLineMode = false;

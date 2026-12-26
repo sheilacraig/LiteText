@@ -87,6 +87,7 @@ PreflightResult ScintillaDocument::attachLoadedFile(const QString& path, const P
         m_filePath = path;
         clearDraftIdentity();
         m_diskMeta = pre.diskMeta;
+        m_diskEncoding = pre.encoding.name;
     }
     ++m_contentVersion;
     m_batchEditing = false;
@@ -156,6 +157,7 @@ bool ScintillaDocument::acceptSavedSnapshot(const QString& path, const FileDiskM
     }
     if (path != m_filePath) m_markDirty = true;
     m_filePath = path;
+    m_diskEncoding = m_encoding.name;
     clearDraftIdentity();
     m_diskMeta = meta;
     if (m_pages) {
@@ -229,6 +231,33 @@ void ScintillaDocument::loadDraftContent(const QByteArray& utf8, const DraftEntr
     loadMarks();
     emit stateChanged();
     emit selectionChanged();
+}
+
+bool ScintillaDocument::restoreEdits(intptr_t docPointer, const EncodingInfo& encoding) {
+    if (!docPointer || !m_primaryView || m_pages || isReadOnly() || isModified()) return false;
+    emit beforeContentMutated();
+    m_batchEditing = true;
+    m_view = m_primaryView;
+    m_encoding = encoding;
+    m_view->send(SCI_SETDOCPOINTER, 0, docPointer);
+    m_view->send(SCI_SETCODEPAGE, SC_CP_UTF8);
+    m_view->send(SCI_SETUNDOCOLLECTION, 1);
+    m_marks.reset();
+    m_lastFontSpans.clear();
+    m_markFonts = false;
+    m_marksRendered = false;
+    m_formats.clear();
+    refreshLongLineMode();
+    emit backingDocumentReset();
+    applyEolModeToView(encoding.eol);
+    // 恢复后没有旧撤销栈，不能将空正文或仅编码变更误认为磁盘保存点。
+    m_view->send(SCI_SETUNDOSAVEPOINT, static_cast<uptr_t>(-1));
+    ++m_contentVersion;
+    m_batchEditing = false;
+    scheduleLanguageDetection();
+    emit stateChanged();
+    emit selectionChanged();
+    return true;
 }
 
 void ScintillaDocument::setInitialContent(const QByteArray& utf8, bool markClean) {

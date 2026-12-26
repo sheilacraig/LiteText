@@ -15,6 +15,13 @@ private:
     static bool closeWindow(MainWindow& window);
 
 private slots:
+    void test_workspace_tabs_and_history();
+    void test_workspace_crash_recovery();
+    void test_workspace_paged_and_isolation();
+    void test_workspace_encoding_and_disable();
+    void test_workspace_isolates_unavailable_copies();
+    void test_workspace_reopen_split_and_close_edge_cases();
+    void test_workspace_large_snapshot();
     void test_ai_preview_survives_document_close();
     void test_ai_confirm_rejects_changed_scope();
     void test_ai_settings_clear_keys_and_revoke_grant();

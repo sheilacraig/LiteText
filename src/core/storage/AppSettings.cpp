@@ -48,6 +48,7 @@ AppSettings AppSettingsStore::load(const QString& overridePath) {
         s.defaultNewFileEol = EolStyle::CRLF;
     }
     s.draftAutoSaveEnabled = obj.value(QStringLiteral("draftAutoSaveEnabled")).toBool(true);
+    s.restoreWorkspace = obj.value("restoreWorkspace").toBool(true);
     s.customDraftDir = obj.value(QStringLiteral("customDraftDir")).toString();
 
     const QString fontFam = obj.value(QStringLiteral("fontFamily")).toString();
@@ -71,6 +72,7 @@ bool AppSettingsStore::save(const AppSettings& s, const QString& overridePath) {
     obj.insert(QStringLiteral("defaultSaveDir"), s.defaultSaveDir.trimmed());
     obj.insert(QStringLiteral("defaultNewFileEol"), eolToKey(s.defaultNewFileEol));
     obj.insert(QStringLiteral("draftAutoSaveEnabled"), s.draftAutoSaveEnabled);
+    obj.insert("restoreWorkspace", s.restoreWorkspace);
     obj.insert(QStringLiteral("customDraftDir"), s.customDraftDir.trimmed());
 
     obj.insert(QStringLiteral("fontFamily"), s.fontFamily);

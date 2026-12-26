@@ -113,7 +113,7 @@ IEditorView* DocumentManager::openFile(const QString& path,
     // 后台载入时用户仍可编辑或切换标签，只在提交时决定是否复用空白页。
     IEditorView* target = nullptr;
     bool reusedExisting = false;
-    if (!slice && m_host->tabCount() == 1) {
+    if (!slice && m_host->tabCount() == 1 && !m_host->isTabPinned(0)) {
         if (auto* only = m_host->viewAt(0); only && only->document()) {
             auto* doc = only->document();
             if (doc->isUntitled() && !doc->isModified() && doc->byteLength() == 0) {

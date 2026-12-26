@@ -87,30 +87,29 @@ jobs:
           $portableZip = Join-Path $distDir "LiteText-$version-win64-portable.zip"
           Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $portableZip -Force
 
-          # Inno Setup installer
+          # Inno Setup installer (ChineseSimplified.isl 需要 6.5.0+)
           $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue)?.Source
           if (-not $iscc) {
             $defaultIscc = "C:/Program Files (x86)/Inno Setup 6/ISCC.exe"
             if (Test-Path $defaultIscc) { $iscc = $defaultIscc }
           }
-          if (-not $iscc) {
-            choco install innosetup --no-progress -y
+          $isccVer = if ($iscc) { (Get-Item $iscc).VersionInfo.FileVersionRaw } else { $null }
+          if (-not $iscc -or -not $isccVer -or $isccVer -lt [Version]"6.5.0") {
+            choco upgrade innosetup --no-progress -y
             $iscc = "C:/Program Files (x86)/Inno Setup 6/ISCC.exe"
           }
+          $isccVer = (Get-Item $iscc).VersionInfo.FileVersionRaw
+          if ($isccVer -lt [Version]"6.5.0") { throw "Inno Setup 版本过低（需要 >= 6.5.0，当前 $isccVer）" }
           & $iscc "/DMyAppVersion=$version" "/DSourceDir=$stageDir" "/DOutputDir=$distDir" "installer/LiteText.iss"
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
           $installerExe = Join-Path $distDir "LiteText-Setup-$version-x64.exe"
           $smoke = Join-Path $env:RUNNER_TEMP ([Guid]::NewGuid().ToString("N"))
           $portable = Join-Path $smoke "portable"
-          $installed = Join-Path $smoke "installed"
+          $installed = Join-Path $smoke "LiteText 安装测试"
           Expand-Archive -LiteralPath $portableZip -DestinationPath $portable
           ./installer/TestPackage.ps1 -Directory $portable -Toolchain MSVC
-          $setup = Start-Process -FilePath $installerExe -ArgumentList @(
-            "/CURRENTUSER", "/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOICONS", "/DIR=`"$installed`""
-          ) -PassThru -WindowStyle Hidden
-          if (-not $setup.WaitForExit(90000) -or $setup.ExitCode -ne 0) { throw "静默安装失败或超时" }
-          ./installer/TestPackage.ps1 -Directory $installed -Toolchain MSVC
+          ./installer/TestInstaller.ps1 -Installer $installerExe -Directory $installed -Toolchain MSVC
           Get-FileHash $installerExe, $portableZip -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)" } |
             Set-Content (Join-Path $distDir "SHA256SUMS.txt") -Encoding utf8

@@ -95,6 +95,8 @@ add_library(litetext_core STATIC
     src/core/storage/DraftStore.cpp
     src/core/storage/DraftFileLock.h
     src/core/storage/DraftSession.cpp
+    src/core/storage/WorkspaceStore.h
+    src/core/storage/WorkspaceStore.cpp
     src/core/text/GraphemeUtils.h
     src/core/text/GraphemeUtils.cpp
     src/core/text/TextLanguage.h
@@ -275,6 +277,9 @@ add_library(litetext_ui STATIC
     src/ui/commands/CommandRegistry.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
+    src/ui/WorkspaceController.h
+    src/ui/WorkspaceController.cpp
+    src/ui/WorkspaceRecovery.cpp
     src/ui/MainWindowCommands.cpp
     src/ui/MainWindowAi.cpp
     src/ui/MainWindowTabs.cpp
@@ -328,6 +333,7 @@ add_executable(LiteText_tests
     tests/DraftTimingTests.cpp
     tests/DraftRecoveryTests.cpp
     tests/WindowTests.cpp
+    tests/WorkspaceTests.cpp
     tests/SearchTests.cpp
     tests/AiEditingTests.cpp
     tests/AiServiceTests.cpp

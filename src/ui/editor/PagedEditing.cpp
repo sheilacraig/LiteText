@@ -292,6 +292,16 @@ void ScintillaDocument::pageUndo(bool redo) {
     setByteSelection(at - page.start, at - page.start);
 }
 
+bool ScintillaDocument::restorePage(qint64 offset) {
+    if (!m_pages || !m_view || offset < 0 || offset > totalBytes() || m_view->send(SCI_GETMODIFY)) return false;
+    if (pageStart() == offset) return true;
+    const auto page = m_pages->file.page(offset);
+    if (!page.error.isEmpty()) return false;
+    showPage(page, true);
+    emit stateChanged();
+    return true;
+}
+
 bool ScintillaDocument::saveDiff(const QString& path) {
     return m_view && m_pages && !m_pages->saving && !m_batchEditing && pagedSnapshot()->writeDiff(path);
 }

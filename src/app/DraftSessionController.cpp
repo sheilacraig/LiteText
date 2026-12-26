@@ -277,7 +277,7 @@ int DraftSessionController::restoreSession() {
             continue;
         }
         // 确认至少有一份内容可读，才移除启动时的空白标签。
-        if (!restoredCount && m_host->tabCount() == 1) {
+        if (!restoredCount && m_host->tabCount() == 1 && !m_host->isTabPinned(0)) {
             auto* only = m_host->viewAt(0);
             auto* doc = only ? only->document() : nullptr;
             if (doc && doc->isUntitled() && only->draftId().isEmpty() && !doc->isModified() && !doc->byteLength()) {

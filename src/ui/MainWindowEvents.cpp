@@ -1,6 +1,8 @@
 #include "MainWindow.h"
+#include "WorkspaceController.h"
 #include "app/AiController.h"
 #include "app/DocumentManager.h"
+#include "app/IUserInteraction.h"
 #include "data/DataTools.h"
 #include "LocalFileDrop.h"
 #include "ui/editor/EditorTools.h"
@@ -48,6 +50,7 @@ void MainWindow::resetClose(const QString& message) {
     m_closeRequest = 0;
     m_closePhase = ClosePhase::Idle;
     m_docs->cancelCloseAll();
+    m_workspace->cancelClose();
     setClosePending(false);
     if (!message.isEmpty()) statusBar()->showMessage(message, 5000);
     emit closeFinished(false);
@@ -65,6 +68,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
         statusBar()->showMessage(tr("目录批量写入正在进行，请等待完成或停止后再关闭窗口。"), 5000);
         return;
     }
+    m_workspace->beginClose();
     cancelFileOpen();
     data::cancelBackgroundTasks(this);
     m_findBar->cancelReplacement();
@@ -107,9 +111,20 @@ void MainWindow::handleCloseFlush(quint64 requestId, bool ok) {
             resetClose(tr("后台磁盘写入正在进行，请等待完成后再关闭窗口。"));
             return;
         }
-        m_closePhase = ClosePhase::Ready;
-        m_ai->cancelAllRequests();
-        QTimer::singleShot(0, this, [this]() { close(); });
+        m_closePhase = ClosePhase::Workspace;
+        m_cancelClose->hide();
+        m_workspace->finishClose([this](bool saved) {
+            if (!saved) {
+                const bool quit = m_activeUserInteraction && m_activeUserInteraction->askConfirm(
+                    tr("工作区未保存"),
+                    tr("无法更新工作区，下次启动可能显示上一次的恢复记录。仍要退出吗？"),
+                    false);
+                if (!quit) return resetClose();
+            }
+            m_closePhase = ClosePhase::Ready;
+            m_ai->cancelAllRequests();
+            QTimer::singleShot(0, this, [this]() { close(); });
+        });
     }
 }
 

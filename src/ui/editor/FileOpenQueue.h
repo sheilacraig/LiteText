@@ -4,11 +4,13 @@
 #include <QObject>
 #include <QQueue>
 #include <atomic>
+#include <functional>
 #include <thread>
 
 namespace litetext {
 
 class DocumentManager;
+class IEditorView;
 
 // 每个窗口只预读一份文件，避免多选打开时同时分配多个大文档。
 class FileOpenQueue final : public QObject {
@@ -16,7 +18,10 @@ class FileOpenQueue final : public QObject {
 public:
     explicit FileOpenQueue(DocumentManager* docs, QObject* parent = nullptr);
     ~FileOpenQueue() override;
-    void enqueue(const QString& path, bool interactive, const FileLimits& limits, uint64_t reloadId = 0, uint64_t version = 0);
+    using OnOpen = std::function<void(IEditorView*, bool alreadyOpen)>;
+    using Prepare = std::function<void(FileLimits&, const std::atomic<bool>&)>;
+    void enqueue(const QString& path, bool interactive, const FileLimits& limits, uint64_t reloadId = 0,
+                 uint64_t version = 0, OnOpen onOpen = {}, Prepare prepare = {});
     void cancel();
     bool busy() const { return m_completing || m_worker.joinable() || !m_queue.isEmpty(); }
 
@@ -31,6 +36,8 @@ private:
         FileLimits limits;
         uint64_t reloadId;
         uint64_t version;
+        OnOpen onOpen;
+        Prepare prepare;
     };
     void startNext();
     DocumentManager* m_docs;

@@ -19,6 +19,7 @@ public:
     virtual void setCurrentTabIndex(int index) = 0;
     virtual IEditorView* viewAt(int index) const = 0;
     virtual IEditorView* currentView() const = 0;
+    virtual bool isTabPinned(int) const { return false; }
     virtual int indexOfView(const IEditorView* view) const = 0;
     virtual void setTabTitleAndTooltip(int index, const QString& title, const QString& tooltip) = 0;
 };

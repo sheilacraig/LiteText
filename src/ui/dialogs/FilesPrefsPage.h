@@ -33,6 +33,7 @@ private:
     QLabel* m_defaultSaveHint = nullptr;
     QComboBox* m_defaultEolCombo = nullptr;
     QCheckBox* m_draftAutoSaveCheck = nullptr;
+    QCheckBox* m_restoreWorkspace = nullptr;
     QLineEdit* m_customDraftDirEdit = nullptr;
     QPushButton* m_browseDraftBtn = nullptr;
     QLabel* m_draftDirHint = nullptr;

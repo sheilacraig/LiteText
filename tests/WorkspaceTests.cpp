@@ -1,0 +1,453 @@
+#include "IntegrationTests.h"
+#include "app/IUserInteraction.h"
+#include "core/storage/AppPaths.h"
+#include "core/storage/JsonConfigStore.h"
+#include "ui/MainWindow.h"
+#include "ui/WorkspaceController.h"
+#include "ui/editor/EditorTools.h"
+#include "ui/editor/ScintillaEditorView.h"
+#include <QFile>
+#include <QLockFile>
+#include <QMenu>
+#include <QProcess>
+#include <QScopeGuard>
+#include <QSignalSpy>
+#include <QTabWidget>
+#include <QTemporaryDir>
+#include <QtTest/QtTest>
+#include <cstdlib>
+
+namespace litetext {
+namespace {
+struct Profile {
+    QTemporaryDir dir;
+    QString old = AppPaths::portableBaseDir();
+    Profile() { AppPaths::setPortableBaseDir(dir.path()); }
+    ~Profile() {
+        SerialTaskQueue::waitForRetiredWorkers();
+        AppPaths::setPortableBaseDir(old);
+    }
+    QString path(const QString& name) const { return dir.filePath(name); }
+    QStringList copies() const {
+        return QDir(path("data/workspace")).entryList({"*.utf8", "*.ltdiff"}, QDir::Files);
+    }
+};
+
+bool putText(const QString& path, const QByteArray& bytes) {
+    QFile file(path);
+    return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.flush();
+}
+
+QByteArray readText(const QString& path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
+} // namespace
+
+void IntegrationTests::test_workspace_tabs_and_history() {
+    Profile p;
+    const auto first = p.path("词典.txt"), second = p.path("b.txt");
+    const auto lines = QByteArray("abcdefg\n").repeated(300);
+    QVERIFY(putText(first, lines));
+    QVERIFY(putText(second, "second"));
+    {
+        MainWindow w(true);
+        w.show();
+        auto* a = w.openFile(first, false);
+        QVERIFY(a);
+        a->setWordWrap(true);
+        a->document()->setLanguage(TextLanguage::Python);
+        a->setByteSelection(503, 501);
+        a->setReadOnlyMode(true);
+        auto* draft = w.createNewTab("临时笔记", "note", false);
+        draft->setByteSelection(3, 1);
+        auto* b = w.openFile(second, false);
+        QVERIFY(b);
+        auto* pin = w.findChild<QAction*>("file.pin_tab");
+        QVERIFY(pin);
+        pin->trigger();
+        QCOMPARE(w.viewAt(0), b);
+        QVERIFY(w.isTabPinned(0));
+        QVERIFY(!w.closeTab(0, false));
+        w.setCurrentTabIndex(1);
+        QCoreApplication::processEvents();
+        w.currentScintillaView()->send(SCI_SETFIRSTVISIBLELINE, 50);
+        QCOMPARE(w.currentScintillaView()->send(SCI_GETFIRSTVISIBLELINE), 50);
+        QVERIFY(closeWindow(w));
+    }
+    {
+        MainWindow w(true);
+        w.show();
+        QTRY_VERIFY(!w.isOpeningFile());
+        QCOMPARE(w.tabCount(), 3);
+        QCOMPARE(w.currentTabIndex(), 1);
+        QVERIFY(w.isTabPinned(0));
+        QCOMPARE(w.viewAt(0)->document()->filePath(), second);
+        QCOMPARE(w.viewAt(2)->document()->allBytes(), QByteArray("note"));
+        QCOMPARE(w.viewAt(2)->document()->selection().caretByte, 1);
+        auto* view = w.currentScintillaView();
+        QCOMPARE(view->document()->filePath(), first);
+        QCOMPARE(view->document()->languageSelection(), TextLanguage::Python);
+        QVERIFY(view->document()->isReadOnly() && view->wordWrap());
+        QCOMPARE(view->send(SCI_GETCURRENTPOS), 501);
+        QCOMPARE(view->send(SCI_GETANCHOR), 503);
+        QCOMPARE(view->send(SCI_GETFIRSTVISIBLELINE), 50);
+        auto* menu = w.findChild<QMenu*>("recentFilesMenu");
+        QVERIFY(menu);
+        QVERIFY(QMetaObject::invokeMethod(menu, "aboutToShow"));
+        QCOMPARE(menu->actions().size(), 4);
+        QVERIFY(menu->actions().first()->text().endsWith("b.txt"));
+        QVERIFY(w.closeTab(1, false));
+        auto* reopen = w.findChild<QAction*>("file.reopen_closed");
+        QVERIFY(reopen && reopen->isEnabled());
+        QCOMPARE(reopen->shortcut(), QKeySequence("Ctrl+Shift+T"));
+        w.activateWindow();
+        w.currentScintillaView()->setFocus();
+        QCoreApplication::processEvents();
+        if (w.currentScintillaView()->hasFocus()) {
+            QTest::keyClick(w.currentScintillaView(), Qt::Key_T, Qt::ControlModifier | Qt::ShiftModifier);
+        } else {
+            reopen->trigger();
+        }
+        QTRY_VERIFY(!w.isOpeningFile());
+        QCOMPARE(w.currentTabIndex(), 1);
+        QCOMPARE(w.currentView()->document()->filePath(), first);
+        QCOMPARE(w.currentScintillaView()->send(SCI_GETCURRENTPOS), 501);
+        QVERIFY(w.currentView()->document()->isReadOnly());
+        menu->actions().last()->trigger();
+        QVERIFY(closeWindow(w));
+    }
+    QVERIFY(WorkspaceStore().recentFiles().isEmpty());
+}
+
+void IntegrationTests::test_workspace_crash_recovery() {
+    // 子进程跳过退出事件和析构，验证真实的进程锁释放、恢复副本以及磁盘原文。
+    const auto childDir = qEnvironmentVariable("LITETEXT_TEST_CRASH_PROFILE");
+    if (!childDir.isEmpty()) {
+        AppPaths::setPortableBaseDir(childDir);
+        MainWindow w(true);
+        auto* first = w.openFile(QDir(childDir).filePath("one.txt"), false);
+        QVERIFY(first);
+        first->setByteSelection(3, 3);
+        first->insertUtf8AtCaret(" edited");
+        first->setByteSelection(0, 3);
+        w.currentScintillaView()->scintillaDocument()->applyMark(TextMarks::Bold);
+        first->setByteSelection(4, 10);
+        w.currentScintillaView()->scintillaDocument()->applyMark(TextMarks::Italic);
+        auto* second = w.openFile(QDir(childDir).filePath("two.txt"), false);
+        QVERIFY(second);
+        second->setByteSelection(3, 3);
+        second->insertUtf8AtCaret("recovered");
+        QSignalSpy saved(w.findChild<WorkspaceController*>(), &WorkspaceController::checkpointSaved);
+        QTRY_VERIFY_WITH_TIMEOUT(saved.size() >= 2, 8000);
+        std::_Exit(27);
+    }
+    Profile p;
+    const auto one = p.path("one.txt"), two = p.path("two.txt");
+    QVERIFY(putText(one, "one") && putText(two, "two"));
+    // 预先给磁盘原件保存字体标注，验证崩溃恢复后字形样式不会因 backingDocumentReset 丢失。
+    {
+        MainWindow prep(true);
+        auto* v = prep.openFile(one, false);
+        QVERIFY(v);
+        v->setByteSelection(0, 3);
+        prep.currentScintillaView()->scintillaDocument()->applyMark(TextMarks::Underline);
+        QVERIFY(prep.closeTab(0, false));
+        QVERIFY(closeWindow(prep));
+    }
+    QProcess child;
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.insert("LITETEXT_TEST_CRASH_PROFILE", p.dir.path());
+    child.setProcessEnvironment(env);
+    child.start(QCoreApplication::applicationFilePath(), {"--suite", "integration", "test_workspace_crash_recovery"});
+    QVERIFY(child.waitForFinished(15000));
+    QCOMPARE(child.exitCode(), 27);
+    QCOMPARE(p.copies().size(), 2);
+    QCOMPARE(readText(one), QByteArray("one"));
+    QCOMPARE(readText(two), QByteArray("two"));
+    QVERIFY(putText(two, "external update"));
+    {
+        NullUserInteraction discard;
+        MainWindow w(true);
+        w.setUserInteraction(&discard);
+        QTRY_VERIFY(!w.isOpeningFile());
+        QCOMPARE(w.tabCount(), 3);
+        auto* edited = w.viewAt(0);
+        QCOMPARE(edited->document()->filePath(), one);
+        QCOMPARE(edited->document()->allBytes(), QByteArray("one edited"));
+        QVERIFY(edited->document()->isModified());
+        auto* editedView = w.scintillaViewAt(0);
+        editedView->setByteSelection(0, 3);
+        QVERIFY(editedView->scintillaDocument()->hasMark(TextMarks::Bold));
+        editedView->setByteSelection(4, 10);
+        QVERIFY(editedView->scintillaDocument()->hasMark(TextMarks::Italic));
+        // 字形变体样式 160（加粗）与 168（斜体）必须已重新配置。
+        QCOMPARE(editedView->send(SCI_STYLEGETBOLD, 160), 1);
+        QCOMPARE(editedView->send(SCI_STYLEGETITALIC, 168), 1);
+        auto* recovered = w.currentView();
+        QVERIFY(recovered->document()->isUntitled());
+        QCOMPARE(recovered->document()->allBytes(), QByteArray("tworecovered"));
+        QCOMPARE(readText(two), QByteArray("external update"));
+        QVERIFY(w.closeTab(w.indexOfView(recovered), false));
+        QVERIFY(closeWindow(w));
+    }
+    QVERIFY(p.copies().isEmpty());
+    MainWindow w(true);
+    QTRY_VERIFY(!w.isOpeningFile());
+    QCOMPARE(w.tabCount(), 2);
+    QCOMPARE(w.viewAt(0)->document()->allBytes(), QByteArray("one"));
+    QVERIFY(!w.viewAt(0)->document()->isModified());
+    QCOMPARE(w.viewAt(1)->document()->allBytes(), QByteArray("external update"));
+}
+
+void IntegrationTests::test_workspace_paged_and_isolation() {
+    Profile p;
+    const auto path = p.path("log.txt");
+    const auto original = QByteArray("abc123\n").repeated(200000);
+    QVERIFY(putText(path, original));
+    {
+        MainWindow a(true);
+        FileLimits limits;
+        limits.forcePaged = true;
+        QVERIFY(a.openFile(path, false, limits));
+        auto doc = a.currentScintillaView()->scintillaDocument();
+        doc->navigate(ScintillaDocument::PageAction::Jump, 350000);
+        QTRY_COMPARE(doc->pageStart(), 350000);
+        doc->setByteSelection(5, 5);
+        doc->insertUtf8AtCaret("EDIT");
+        QSignalSpy saved(a.findChild<WorkspaceController*>(), &WorkspaceController::checkpointSaved);
+        QTRY_VERIFY(!saved.isEmpty());
+        QCOMPARE(p.copies().size(), 1);
+        QVERIFY(p.copies().first().endsWith(".ltdiff"));
+        QVERIFY(QFileInfo(p.path("data/workspace/" + p.copies().first())).size() < 1024);
+        MainWindow b(true);
+        QVERIFY(!b.isOpeningFile() && b.currentView()->document()->isUntitled());
+        QVERIFY(putText(p.path("other.txt"), "other"));
+        QVERIFY(b.openFile(p.path("other.txt"), false));
+        QVERIFY(closeWindow(b));
+    }
+    SerialTaskQueue::waitForRetiredWorkers();
+    NullUserInteraction discard;
+    MainWindow w(true);
+    w.setUserInteraction(&discard);
+    QTRY_VERIFY(!w.isOpeningFile());
+    QCOMPARE(w.tabCount(), 2);
+    const int index = w.viewAt(0)->document()->filePath() == path ? 0 : 1;
+    auto doc = w.scintillaViewAt(index)->scintillaDocument();
+    QVERIFY(doc->isPaged() && doc->isModified());
+    QCOMPARE(doc->pageStart(), 350000);
+    QCOMPARE(doc->selection().caretByte, 9);
+    QCOMPARE(doc->pagedSnapshot()->read(350005, 4), QByteArray("EDIT"));
+    QCOMPARE(readText(path), original);
+    QVERIFY(closeWindow(w));
+    QVERIFY(p.copies().isEmpty());
+}
+
+void IntegrationTests::test_workspace_encoding_and_disable() {
+    Profile p;
+    const auto path = p.path("encoding.txt");
+    QVERIFY(putText(path, "ABCD"));
+    {
+        MainWindow w(true);
+        FileLimits limits;
+        limits.requestedEncoding = "UTF-16LE";
+        QVERIFY(w.openFile(path, false, limits));
+        QCOMPARE(w.currentView()->document()->encoding().name, QString("UTF-16LE"));
+        QVERIFY(closeWindow(w));
+    }
+    {
+        MainWindow w(true);
+        QTRY_VERIFY(!w.isOpeningFile());
+        QCOMPARE(w.currentView()->document()->encoding().name, QString("UTF-16LE"));
+        auto settings = w.appSettings();
+        settings.restoreWorkspace = false;
+        w.setAppSettings(settings, true);
+        w.createNewTab("独立草稿", "note", false);
+        QVERIFY(closeWindow(w));
+    }
+    MainWindow w(true);
+    QVERIFY(!w.appSettings().restoreWorkspace);
+    QVERIFY(!w.isOpeningFile());
+    QCOMPARE(w.tabCount(), 1);
+    QCOMPARE(w.currentView()->document()->allBytes(), QByteArray("note"));
+}
+
+void IntegrationTests::test_workspace_isolates_unavailable_copies() {
+    Profile p;
+    const auto source = p.path("source.log");
+    const auto other = p.path("other.txt");
+    QVERIFY(putText(source, "source") && putText(other, "other"));
+    {
+        MainWindow w(true);
+        FileLimits limits;
+        limits.forcePaged = true;
+        auto* log = w.openFile(source, false, limits);
+        QVERIFY(log);
+        log->insertUtf8AtCaret("prefix");
+        QVERIFY(putText(source, "external edit"));
+        auto* v = w.openFile(other, false);
+        QVERIFY(v);
+        v->insertUtf8AtCaret("modified ");
+        QSignalSpy saved(w.findChild<WorkspaceController*>(), &WorkspaceController::checkpointSaved);
+        QTRY_VERIFY_WITH_TIMEOUT(!saved.isEmpty(), 5000);
+        QCOMPARE(p.copies().size(), 1);
+        QVERIFY(p.copies().first().endsWith(".utf8"));
+    }
+    SerialTaskQueue::waitForRetiredWorkers();
+    const auto damaged = p.path("data/workspace/" + p.copies().first());
+    QVERIFY(putText(damaged, "tampered other"));
+    QVERIFY(QFile::remove(source));
+    {
+        MainWindow w(true);
+        QTRY_VERIFY(!w.isOpeningFile());
+        QCOMPARE(w.tabCount(), 1);
+        QCOMPARE(w.currentView()->document()->allBytes(), QByteArray("other"));
+        QVERIFY(!w.currentView()->document()->isModified());
+        // 关闭该标签后，已隔离的损坏副本不应在下次启动重新打开该文件，且副本本身仍保留。
+        QVERIFY(w.closeTab(0, false));
+        QVERIFY(closeWindow(w));
+    }
+    QCOMPARE(readText(damaged), QByteArray("tampered other"));
+    {
+        MainWindow w(true);
+        QTRY_VERIFY(!w.isOpeningFile());
+        QCOMPARE(w.tabCount(), 1);
+        QVERIFY(w.currentView()->document()->isUntitled());
+        QVERIFY(closeWindow(w));
+    }
+    QCOMPARE(readText(damaged), QByteArray("tampered other"));
+    // 孤儿副本（未被清单引用且无其他活跃窗口）在启动认领时被清理。
+    const auto orphan = p.path("data/workspace/" + WorkspaceStore::newName(false));
+    QVERIFY(putText(orphan, "orphan"));
+    {
+        MainWindow w(true);
+        QTRY_VERIFY(!w.isOpeningFile());
+        QVERIFY(closeWindow(w));
+    }
+    QVERIFY(!QFile::exists(orphan));
+    QCOMPARE(readText(damaged), QByteArray("tampered other"));
+    // 损坏的 recent.json 不应被新记录静默清空覆盖。
+    const auto recentPath = p.path("data/workspace/recent.json");
+    QVERIFY(putText(recentPath, "{corrupt"));
+    QVERIFY(!WorkspaceStore().updateRecent(other));
+    QCOMPARE(readText(recentPath), QByteArray("{corrupt"));
+    const auto manifest = p.path("data/workspace/sessions.json");
+    QVERIFY(putText(manifest, "{invalid"));
+    {
+        MainWindow w(true);
+        QVERIFY(!w.isOpeningFile());
+        QVERIFY(closeWindow(w));
+    }
+    QCOMPARE(readText(manifest), QByteArray("{invalid"));
+    QVERIFY(WorkspaceStore().recoveryPath("../../other.txt").isEmpty());
+}
+
+void IntegrationTests::test_workspace_reopen_split_and_close_edge_cases() {
+    Profile p;
+    const auto first = p.path("a.txt"), second = p.path("b.txt");
+    QVERIFY(putText(first, QByteArray("\xff\xfe" "A\0B\0", 6)));
+    QVERIFY(putText(second, "second"));
+    {
+        MainWindow w(true);
+        auto* a = w.openFile(first, false);
+        QVERIFY(a);
+        QCOMPARE(a->document()->encoding().name, QString("UTF-16LE"));
+        auto* b = w.openFile(second, false);
+        QVERIFY(b);
+        // 分屏切换焦点时，固定标签菜单状态应随活动窗格同步。
+        w.setCurrentTabIndex(0);
+        auto* pin = w.findChild<QAction*>("file.pin_tab");
+        QVERIFY(pin);
+        pin->trigger();
+        QVERIFY(pin->isChecked());
+        w.editorTools()->split(Qt::Horizontal, 1);
+        w.editorTools()->activateSplit(true);
+        QVERIFY(!pin->isChecked());
+        w.editorTools()->activateSplit(false);
+        QVERIFY(pin->isChecked());
+        w.editorTools()->unsplit();
+        // 取消固定并关闭后，原件外部改写为 UTF-8，Ctrl+Shift+T 仍应成功重开。
+        pin->trigger();
+        QVERIFY(!pin->isChecked());
+        QVERIFY(w.closeTab(0, false));
+        QVERIFY(putText(first, "utf8 now"));
+        auto* reopen = w.findChild<QAction*>("file.reopen_closed");
+        QVERIFY(reopen && reopen->isEnabled());
+        reopen->trigger();
+        QTRY_VERIFY(!w.isOpeningFile());
+        QCOMPARE(w.currentView()->document()->filePath(), first);
+        QCOMPARE(w.currentView()->document()->encoding().name, QString("UTF-8"));
+        QCOMPARE(w.currentView()->document()->allBytes(), QByteArray("utf8 now"));
+        // 占用 sessions.lock 模拟关窗提交失败，NullUserInteraction 不应弹出阻塞对话框。
+        NullUserInteraction nonInteractive;
+        w.setUserInteraction(&nonInteractive);
+        QLockFile lock(p.path("data/workspace/sessions.lock"));
+        QVERIFY(lock.tryLock());
+        QVERIFY(!closeWindow(w));
+        lock.unlock();
+        QVERIFY(closeWindow(w));
+    }
+    // 禁用恢复后启动会清理旧普通会话，重新开启恢复不会复活历史标签。
+    {
+        auto settings = AppSettingsStore::load();
+        settings.restoreWorkspace = false;
+        QVERIFY(AppSettingsStore::save(settings));
+        MainWindow w(true);
+        QVERIFY(!w.isOpeningFile());
+        settings.restoreWorkspace = true;
+        w.setAppSettings(settings, true);
+        QVERIFY(closeWindow(w));
+    }
+    {
+        MainWindow w(true);
+        QTRY_VERIFY(!w.isOpeningFile());
+        QCOMPARE(w.tabCount(), 1);
+        QVERIFY(w.currentView()->document()->isUntitled());
+        QVERIFY(w.openFile(first, false));
+        QVERIFY(closeWindow(w));
+    }
+    // 恢复尚在进行中即直接析构窗口，不应在析构期间崩溃或重建标签。
+    {
+        MainWindow w(true);
+        QVERIFY(w.isOpeningFile());
+    }
+}
+
+void IntegrationTests::test_workspace_large_snapshot() {
+    Profile p;
+    const auto path = p.path("big.txt");
+    const int lines = qEnvironmentVariableIsSet("LITETEXT_PHASE_BENCH") ? 1000000 : 100000;
+    const auto input = (QByteArray(99, 'A') + "\n").repeated(lines);
+    QVERIFY(putText(path, input));
+    {
+        MainWindow w(true);
+        auto* view = w.openFile(path, false);
+        QVERIFY(view);
+        view->insertUtf8AtCaret("x");
+        QSignalSpy saved(w.findChild<WorkspaceController*>(), &WorkspaceController::checkpointSaved);
+        QElapsedTimer watch;
+        watch.start();
+        QTRY_VERIFY_WITH_TIMEOUT(!saved.isEmpty(), 8000);
+        qInfo("workspaceBytes=%lld backupMs=%lld", qint64(input.size()), watch.elapsed());
+        const auto names = p.copies();
+        QCOMPARE(names.size(), 1);
+        view->setByteSelection(32, 18);
+        QTRY_VERIFY_WITH_TIMEOUT(saved.size() >= 2, 5000);
+        QCOMPARE(p.copies(), names);
+    }
+    SerialTaskQueue::waitForRetiredWorkers();
+    QElapsedTimer watch;
+    watch.start();
+    MainWindow w(true);
+    QTRY_VERIFY_WITH_TIMEOUT(!w.isOpeningFile(), 10000);
+    qInfo("workspaceRestoreMs=%lld", watch.elapsed());
+    QCOMPARE(w.currentView()->document()->allBytes(), "x" + input);
+    QCOMPARE(w.currentView()->document()->selection().caretByte, 18);
+    QVERIFY(w.currentView()->document()->isModified());
+    QVERIFY(saveAndWait(w, [&] { return w.saveCurrentDocument(false); }));
+    QVERIFY(closeWindow(w));
+    QCOMPARE(readText(path), "x" + input);
+    QVERIFY(p.copies().isEmpty());
+}
+
+} // namespace litetext

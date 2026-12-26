@@ -22,9 +22,10 @@ FileOpenQueue::~FileOpenQueue() {
     if (m_worker.joinable()) m_worker.join();
 }
 
-void FileOpenQueue::enqueue(const QString& path, bool interactive, const FileLimits& limits, uint64_t reloadId, uint64_t version) {
+void FileOpenQueue::enqueue(const QString& path, bool interactive, const FileLimits& limits, uint64_t reloadId,
+                            uint64_t version, OnOpen onOpen, Prepare prepare) {
     if (path.isEmpty()) return;
-    m_queue.enqueue({path, interactive, limits, reloadId, version});
+    m_queue.enqueue({path, interactive, limits, reloadId, version, std::move(onOpen), std::move(prepare)});
     if (!m_completing && !m_worker.joinable()) startNext();
 }
 
@@ -38,9 +39,11 @@ void FileOpenQueue::startNext() {
     m_completing = true;
     while (!m_queue.isEmpty()) {
         const Request req = m_queue.dequeue();
-        const bool activated = !req.reloadId && req.limits.sliceLength <= 0 && m_docs->activateIfOpen(req.path);
+        auto* activated = !req.prepare && !req.reloadId && req.limits.sliceLength <= 0 ? m_docs->activateIfOpen(req.path) : nullptr;
         if (!self) return;
         if (activated) {
+            if (req.onOpen) req.onOpen(activated, true);
+            if (!self) return;
             emit finished(req.path, true);
             if (!self) return;
             continue;
@@ -55,7 +58,9 @@ void FileOpenQueue::startNext() {
             std::shared_ptr<Scintilla::ILoader> loader;
             QString sample;
             try {
-                pre = TextCodec::inspect(req.path, req.limits, &m_cancelled);
+                auto limits = req.limits;
+                if (req.prepare) req.prepare(limits, m_cancelled);
+                pre = TextCodec::inspect(req.path, limits, &m_cancelled);
                 if (pre.error == OpenError::None && !m_cancelled) {
                     loader = ScintillaDocument::createLoader(pre.payloadBytes + 64);
                 }
@@ -110,7 +115,9 @@ void FileOpenQueue::startNext() {
                         const auto& settings = m_docs->appSettings();
                         (void)QFontMetricsF(QFont(settings.fontFamily, settings.fontSizePt)).horizontalAdvance(sample);
                     }
+                    bool attached = false;
                     const auto attach = [&](IEditorView* view) {
+                        attached = true;
                         if (pre.error != OpenError::None) return pre;
                         auto* ed = dynamic_cast<ScintillaEditorView*>(view);
                         if (!ed || !loader || FileIO::queryDiskMeta(req.path) != pre.diskMeta) {
@@ -122,8 +129,13 @@ void FileOpenQueue::startNext() {
                         return ed->scintillaDocument()->attachLoadedFile(req.path, pre,
                             reinterpret_cast<intptr_t>(loader->ConvertToDocument()));
                     };
-                    opened = req.reloadId ? m_docs->reloadPrepared(req.path, req.reloadId, req.version, attach)
-                        : m_docs->openFile(req.path, req.interactive, req.limits, attach) != nullptr;
+                    if (req.reloadId) {
+                        opened = m_docs->reloadPrepared(req.path, req.reloadId, req.version, attach);
+                    } else {
+                        auto* view = m_docs->openFile(req.path, req.interactive, req.limits, attach);
+                        opened = view != nullptr;
+                        if (guard && req.onOpen) req.onOpen(view, opened && !attached);
+                    }
                 }
                 if (!guard) return;
                 emit finished(req.path, opened);

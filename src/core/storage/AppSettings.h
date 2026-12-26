@@ -11,6 +11,7 @@ struct AppSettings {
     QString defaultSaveDir;                    // Empty => system Documents directory
     EolStyle defaultNewFileEol = EolStyle::CRLF;
     bool draftAutoSaveEnabled = true;          // Auto-persist unnamed/untitled drafts to temp dir
+    bool restoreWorkspace = true;
     QString customDraftDir;                    // Empty => AppPaths::defaultDraftDir()
 
     // Editor & Display

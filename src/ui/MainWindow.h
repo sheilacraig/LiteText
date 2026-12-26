@@ -20,6 +20,7 @@ class QPushButton;
 
 namespace litetext {
 class EditorTools;
+class WorkspaceController;
 
 class AiController;
 class AiService;
@@ -54,6 +55,7 @@ public:
     void setCurrentTabIndex(int index) override;
     IEditorView* viewAt(int index) const override;
     IEditorView* currentView() const override;
+    bool isTabPinned(int index) const override;
     int indexOfView(const IEditorView* view) const override;
     void setTabTitleAndTooltip(int index, const QString& title, const QString& tooltip) override;
 
@@ -124,6 +126,7 @@ protected:
 
 private:
     friend class EditorTools;
+    friend class WorkspaceController;
     void bindEditorView(ScintillaEditorView* view);
     void buildWorkspace();
     void buildToolBars();
@@ -148,7 +151,7 @@ private:
     void resetClose(const QString& message = {});
     void setClosePending(bool pending);
 
-    enum class ClosePhase { Idle, WaitingForSave, Flushing, Confirming, Saving, Draining, Ready };
+    enum class ClosePhase { Idle, WaitingForSave, Flushing, Confirming, Saving, Draining, Workspace, Ready };
     ClosePhase m_closePhase = ClosePhase::Idle;
     quint64 m_closeRequest = 0;
     bool m_closeDraftsFlushedOk = true;
@@ -159,8 +162,10 @@ private:
 
     // Controllers & services
     std::unique_ptr<QtUserInteraction> m_userInteraction;
+    IUserInteraction* m_activeUserInteraction = nullptr;
     DocumentManager* m_docs = nullptr;
     FileOpenQueue* m_fileOpen = nullptr;
+    WorkspaceController* m_workspace = nullptr;
     DraftSessionController* m_drafts = nullptr;
     AiController* m_ai = nullptr;
     CommandRegistry* m_commands = nullptr;
