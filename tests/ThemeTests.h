@@ -41,6 +41,12 @@ private:
 
 private slots:
     void test_icons_rebuild_after_platform_cache_cleanup() {
+        ThemeManager::instance().setThemeById("light");
+        const auto retained = AppIcons::get(IconId::Copy);
+        const auto light = retained.pixmap(20).toImage();
+        ThemeManager::instance().setThemeById("dark");
+        QVERIFY(retained.pixmap(20).toImage() != light);
+        QCOMPARE(retained.pixmap(20).toImage(), AppIcons::get(IconId::Copy).pixmap(20).toImage());
         QCOMPARE(ThemeManager::instance().parent(), static_cast<QObject*>(qApp));
         const auto logo = AppIcons::appIcon().pixmap(48).toImage();
         const auto eye = AppIcons::get(IconId::PreviewEye).pixmap(16).toImage();

@@ -217,12 +217,17 @@ bool DocumentManager::requestSave(IEditorView* view, const QString& path, bool i
     m_savingDocId = docId;
     auto* paged = dynamic_cast<IPagedDocument*>(doc);
     if (paged) paged->lockPagedSave(true);
-    m_fileWatcher.removePath(path);
+    // 另存到其他标签的文件时，保留该标签的监视，成功替换也应触发外部修改通知。
+    const bool unwatch = path == request.oldPath && m_fileWatcher.removePath(path);
     const bool accepted = m_saver.start(std::move(request), [this, docId]() -> IDocument* {
         const auto* target = findViewByDocId(docId);
         return target ? target->document() : nullptr;
     });
-    if (!accepted) { m_savingDocId = 0; if (paged) paged->lockPagedSave(false); }
+    if (!accepted) {
+        if (unwatch) watchFilePath(path);
+        m_savingDocId = 0;
+        if (paged) paged->lockPagedSave(false);
+    }
     if (accepted) emit saveStatusChanged(tr("正在保存 %1…").arg(doc->displayName()));
     return accepted;
 }
@@ -289,7 +294,8 @@ void DocumentManager::completeSave(const SaveRequest& request, const SaveResult&
     }
     const auto version = view->document()->contentVersion();
     if (request.interactive && result.error == SaveError::ExternallyModified) {
-        const auto choice = interaction(true)->askExternalConflict(view->document()->displayName());
+        const bool sameFile = FileIO::canonicalPathKey(request.oldPath) == FileIO::canonicalPathKey(request.targetPath);
+        const auto choice = interaction(true)->askExternalConflict(request.targetPath, sameFile);
         view = unchangedView(request.docId, version);
         if (!view || isSaving()) {
             finishSave(request.docId, false);
@@ -299,10 +305,14 @@ void DocumentManager::completeSave(const SaveRequest& request, const SaveResult&
             if (requestSave(view, request.targetPath, true, request.saveAs, FileIO::queryDiskMeta(request.targetPath))) return;
         } else if (choice == ExternalConflictChoice::SaveAs) {
             if (saveDocumentAs(view, {}, true) || savingDocument(request.docId)) return;
-        } else if (choice == ExternalConflictChoice::Reload) {
+        } else if (choice == ExternalConflictChoice::Reload && sameFile) {
             const int index = m_host->indexOfView(view);
             if (index >= 0) m_host->setCurrentTabIndex(index);
-            if (m_host->currentView() == view) reloadCurrentFromDisk(true);
+            const bool reloaded = index >= 0 && unchangedView(request.docId, version) == view &&
+                m_host->currentView() == view && reloadFromDisk(true, false);
+            emit saveStatusChanged(reloaded ? tr("已重新加载磁盘内容。") : tr("未能重新加载，已保留当前内容。"));
+            finishSave(request.docId, reloaded);
+            return;
         }
     } else if (request.interactive) {
         if (!request.saveAs && interaction(true)->askSaveAfterFailure(tr("保存失败"), result.errorMessage)) {
@@ -322,9 +332,11 @@ void DocumentManager::finishSave(uint64_t docId, bool ok) {
     if (m_closeAfterSave && m_closeAfterSave->docId == docId)
         pendingClose = std::exchange(m_closeAfterSave, std::nullopt);
     emit saveFinished(docId, ok);
-    if (ok && pendingClose) {
-        QTimer::singleShot(0, this, [this, pendingClose]() {
+    if (pendingClose && (ok || (pendingClose->interactive && pendingClose->waitingForExistingSave))) {
+        QTimer::singleShot(0, this, [this, pendingClose, ok]() {
             if (auto* view = findViewByDocId(pendingClose->docId)) {
+                // 只有在已进行的保存期间才可能尚未问过用户；失败后不自动丢弃内容。
+                if (!ok && (!view->document()->isModified() || savingDocument(pendingClose->docId))) return;
                 closeTab(m_host->indexOfView(view), pendingClose->interactive, pendingClose->draftAutoSaveActive);
             }
         });
@@ -356,6 +368,10 @@ bool DocumentManager::reloadPrepared(const QString& path, uint64_t id, uint64_t 
 }
 
 bool DocumentManager::reloadCurrentFromDisk(bool interactive) {
+    return reloadFromDisk(interactive, interactive);
+}
+
+bool DocumentManager::reloadFromDisk(bool interactive, bool confirmDiscard) {
     if (!m_host) return false;
     IEditorView* view = m_host->currentView();
     if (!view || !view->document() || view->document()->isUntitled()) return false;
@@ -365,7 +381,7 @@ bool DocumentManager::reloadCurrentFromDisk(bool interactive) {
     }
 
     if (view->document()->isApplyingReplacement()) return false;
-    if (interactive && view->document()->isModified()) {
+    if (confirmDiscard && view->document()->isModified()) {
         const auto id = view->document()->docId();
         const auto version = view->document()->contentVersion();
         const bool ok = interaction(true)->askConfirm(
@@ -381,6 +397,9 @@ bool DocumentManager::reloadCurrentFromDisk(bool interactive) {
     FileLimits limits;
     limits.requestedEncoding = view->document()->encoding().name;
     limits.forcePaged = view->document()->isPaged();
+    // 更换底层文档会关闭分屏，后续通知必须持有标签的主视图。
+    view = m_host->viewAt(m_host->indexOfView(view));
+    if (!view) return false;
     const PreflightResult res = view->loadFromFile(path, limits);
     if (res.error != OpenError::None) {
         interaction(interactive)->showWarning(QStringLiteral("重新加载失败"), res.errorMessage);

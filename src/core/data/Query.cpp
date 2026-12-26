@@ -243,10 +243,7 @@ Result analyze(const QString& text, const Query& query, const std::atomic<bool>&
             sub.pattern = rule.left(at);
             sub.replacement = rule.mid(at + 2);
             auto step = analyze(result.output, sub, stop, limit - result.hits.size());
-            if (!step.error.isEmpty()) {
-                error = step.error;
-                return result;
-            }
+            if (!step.error.isEmpty()) return step;
             result.hits += step.hits;
             result.count += step.count;
             result.output = std::move(step.output);
@@ -369,8 +366,9 @@ Result analyze(const QString& text, const Query& query, const std::atomic<bool>&
         }
     }
     if (!it.isValid()) {
-        error = "正则匹配中止，请简化表达式";
-        return result;
+        // Qt 6.8 匹配超限时 hasNext() 为假，迭代器失效，不能留下之前命中的编辑。
+        if (preview) preview->edits.clear();
+        return {QStringLiteral("正则匹配中止，请简化表达式"), {}, {}, 0, false};
     }
     if (query.mode == Mode::Frequency) {
         auto keys = counts.keys();

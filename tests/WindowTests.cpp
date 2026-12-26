@@ -279,6 +279,8 @@ void IntegrationTests::test_E06_preferences_default_save_dir_and_open_preserves_
 void IntegrationTests::test_theme_switching_and_command_registry_sync() {
     MainWindow win(false);
     auto* cmd = win.commandRegistry();
+    win.showAiSidebar();
+    QVERIFY(cmd->action(CommandId::ViewAiSidebar)->isChecked());
     QVERIFY(cmd->action(CommandId::EditUndo) != nullptr);
     QVERIFY(!cmd->action(CommandId::EditUndo)->isEnabled());
     QVERIFY(!cmd->action(CommandId::EditCopy)->isEnabled());

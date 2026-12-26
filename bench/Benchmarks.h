@@ -8,7 +8,7 @@ namespace litetext::bench {
 
 using RecordGate = std::function<void(const QString& name, bool ok, const QString& detail)>;
 
-void measureStartup(const QString& appExe, bool coldStartupCertified, const RecordGate& recordGate);
+void measureStartup(const QString& appExe, bool coldStartupAttested, const RecordGate& recordGate);
 void measureAiStreaming(const RecordGate& recordGate);
 void measureFileOpen(const QString& path10, const QString& path100, const RecordGate& recordGate);
 bool measureInteraction(const QString& path2, const QString& path10, const QString& path100, const RecordGate& recordGate);

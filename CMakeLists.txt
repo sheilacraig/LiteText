@@ -400,4 +400,10 @@ target_link_libraries(LiteText_bench PRIVATE
     litetext_ui
     Qt6::Test
 )
+if(BUILD_TESTING)
+    foreach(value IN ITEMS 0 -1 invalid)
+        add_test(NAME BenchRejectCycles_${value} COMMAND LiteText_bench --cycles ${value})
+        set_tests_properties(BenchRejectCycles_${value} PROPERTIES WILL_FAIL TRUE TIMEOUT 10)
+    endforeach()
+endif()
 endif()

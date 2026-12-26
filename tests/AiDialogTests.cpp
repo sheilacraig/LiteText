@@ -7,6 +7,7 @@
 #include "ui/dialogs/AiSettingsDialog.h"
 #include "ui/dialogs/RequestPreviewDialog.h"
 #include "ui/editor/ScintillaEditorView.h"
+#include "ui/widgets/QtUserInteraction.h"
 #include <QCheckBox>
 #include <QDoubleSpinBox>
 #include <QLineEdit>
@@ -23,6 +24,7 @@ class DialogInteraction final : public IUserInteraction, public IAiUserInteracti
 public:
     std::function<void()> duringPrompt;
     int prompts = 0;
+    int warnings = 0;
     AiRequestSnapshot preview;
     bool askConfirm(const QString&, const QString&, bool) override {
         ++prompts;
@@ -42,11 +44,11 @@ public:
         preview = dialog.confirmedSnapshot();
         return preview;
     }
-    void showWarning(const QString&, const QString&) override {}
+    void showWarning(const QString&, const QString&) override { ++warnings; }
     void showInfo(const QString&, const QString&) override {}
     bool askSaveAfterFailure(const QString&, const QString&) override { return false; }
     SavePromptChoice askSaveBeforeClose(const QString&, bool) override { return SavePromptChoice::Discard; }
-    ExternalConflictChoice askExternalConflict(const QString&) override { return ExternalConflictChoice::Cancel; }
+    ExternalConflictChoice askExternalConflict(const QString&, bool) override { return ExternalConflictChoice::Cancel; }
     QString askSaveFilePath(const QString&) override { return {}; }
     bool askEnableAiSettings(const QString&, const QString&) override { return false; }
     void openAiSettings() override {}
@@ -58,15 +60,33 @@ void IntegrationTests::test_ai_preview_survives_document_close() {
     QVERIFY(server.start());
     DialogInteraction ui;
     MainWindow win(false);
+    QtUserInteraction messages(&win);
+    bool plain = false;
+    QTimer::singleShot(0, &win, [&] {
+        if (auto* box = win.findChild<QMessageBox*>()) {
+            plain = box->textFormat() == Qt::PlainText && box->text().contains("<b>");
+            box->accept();
+        }
+    });
+    messages.showInfo("模板", "<b>模板名</b>");
+    QVERIFY(plain);
     win.setUserInteraction(&ui);
     auto* ai = win.aiController();
     auto settings = ai->settings();
+    auto invalid = settings;
+    invalid.enabled = true;
+    invalid.endpointUrl.clear();
+    ai->setSettings(invalid, true);
+    QCOMPARE(ui.warnings, 1);
     settings.enabled = true;
     settings.endpointUrl = server.endpointUrl();
     ai->setSettings(settings);
     auto* view = win.currentScintillaView();
     const QByteArray selection("A{{filename}}Z");
     view->setInitialContent(selection + QStringLiteral("中").toUtf8(), true);
+    const auto denied = AiRequestBuilder::buildInlineCompletionSnapshot(settings, *view->document());
+    QVERIFY(!denied.validationError.isEmpty());
+    QVERIFY(denied.messages.isEmpty() && denied.cursorContextPreview.isEmpty());
     view->setByteSelection(0, selection.size());
     AiTemplate tpl;
     tpl.id = "sample";

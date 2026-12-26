@@ -1,6 +1,7 @@
 #include "Table.h"
 #include <QTextBoundaryFinder>
 #include "core/io/Utf8Validator.h"
+#include "core/text/GraphemeUtils.h"
 #include <QDateTime>
 #include <QRandomGenerator>
 #include <algorithm>
@@ -356,9 +357,9 @@ QString Table::infer(const QString& source, const QString& sample) {
     if (p >= 0)
         return sample.left(p) + "{value}" + sample.mid(p + source.size());
     if (!sample.isEmpty() && source.startsWith(sample))
-        return "{left:" + QString::number(sample.size()) + "}";
+        return "{left:" + QString::number(GraphemeUtils::countGraphemes(sample)) + "}";
     if (!sample.isEmpty() && source.endsWith(sample))
-        return "{right:" + QString::number(sample.size()) + "}";
+        return "{right:" + QString::number(GraphemeUtils::countGraphemes(sample)) + "}";
     return {};
 }
 bool Table::fill(int col, int first, int count, const QString& pattern, qint64 start, qint64 step, const Stop& stop) {

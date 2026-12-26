@@ -19,7 +19,7 @@ public:
     bool askConfirm(const QString& title, const QString& message, bool defaultYes = false) override;
     bool askSaveAfterFailure(const QString& title, const QString& errorMessage) override;
     SavePromptChoice askSaveBeforeClose(const QString& displayName, bool isUntitledDraft) override;
-    ExternalConflictChoice askExternalConflict(const QString& displayName) override;
+    ExternalConflictChoice askExternalConflict(const QString& displayName, bool allowReload) override;
     QString askSaveFilePath(const QString& initialPath) override;
 
     bool askEnableAiSettings(const QString& title, const QString& message) override;

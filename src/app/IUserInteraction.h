@@ -31,7 +31,7 @@ class IUserInteraction : public virtual IMessageInteraction {
 public:
     virtual bool askSaveAfterFailure(const QString& title, const QString& errorMessage) = 0;
     virtual SavePromptChoice askSaveBeforeClose(const QString& displayName, bool isUntitledDraft) = 0;
-    virtual ExternalConflictChoice askExternalConflict(const QString& displayName) = 0;
+    virtual ExternalConflictChoice askExternalConflict(const QString& displayName, bool allowReload) = 0;
     virtual QString askSaveFilePath(const QString& initialPath) = 0;
 };
 
@@ -43,7 +43,7 @@ public:
     bool askConfirm(const QString&, const QString&, bool) override { return false; }
     bool askSaveAfterFailure(const QString&, const QString&) override { return false; }
     SavePromptChoice askSaveBeforeClose(const QString&, bool) override { return SavePromptChoice::Discard; }
-    ExternalConflictChoice askExternalConflict(const QString&) override { return ExternalConflictChoice::Cancel; }
+    ExternalConflictChoice askExternalConflict(const QString&, bool) override { return ExternalConflictChoice::Cancel; }
     QString askSaveFilePath(const QString&) override { return {}; }
 };
 

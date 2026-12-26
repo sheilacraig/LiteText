@@ -13,6 +13,9 @@
 #include <QFile>
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace litetext {
 
@@ -205,6 +208,7 @@ namespace {
     struct MockPrompt final : IUserInteraction {
         int warningCount = 0;
         int savePromptCount = 0;
+        ExternalConflictChoice conflict = ExternalConflictChoice::Cancel;
         std::function<void()> duringPrompt;
         SavePromptChoice nextChoice = SavePromptChoice::Cancel;
 
@@ -217,9 +221,60 @@ namespace {
             if (duringPrompt) duringPrompt();
             return nextChoice;
         }
-        ExternalConflictChoice askExternalConflict(const QString&) override { return ExternalConflictChoice::Cancel; }
+        ExternalConflictChoice askExternalConflict(const QString&, bool allowReload) override {
+            return allowReload ? conflict : ExternalConflictChoice::Cancel;
+        }
         QString askSaveFilePath(const QString&) override { return {}; }
     };
+}
+
+void IntegrationTests::test_close_after_conflict_or_failed_save() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    MockPrompt prompt;
+    MainWindow win(false);
+    win.setUserInteraction(&prompt);
+    auto* docs = win.documentManager();
+    auto* v = win.currentView();
+    const auto id = v->document()->docId();
+    const auto path = dir.filePath("reload.txt");
+    v->insertUtf8AtCaret("original");
+    QVERIFY(saveAndWait(win, [&] { return win.saveDocumentAs(v, path, false); }));
+    v->insertUtf8AtCaret("local");
+    QFile external(path);
+    QVERIFY(external.open(QIODevice::WriteOnly));
+    QCOMPARE(external.write("changed on disk"), 15);
+    external.close();
+    QSignalSpy status(docs, &DocumentManager::saveStatusChanged);
+    QSignalSpy finished(docs, &DocumentManager::saveFinished);
+    QVERIFY(docs->saveCurrentDocument(false));
+    QVERIFY(!win.closeTab(0));
+    QTRY_COMPARE(prompt.savePromptCount, 1);
+    QVERIFY(!finished.last()[1].toBool());
+    QVERIFY(v->document()->isModified());
+    prompt.conflict = ExternalConflictChoice::Reload;
+    prompt.nextChoice = SavePromptChoice::Save;
+    QVERIFY(!win.closeTab(0));
+    QTRY_VERIFY(!docs->findViewByDocId(id));
+    QVERIFY(finished.last()[1].toBool());
+    QVERIFY(status.last().first().toString().contains("已重新加载"));
+    QCOMPARE(prompt.savePromptCount, 2);
+#ifdef _WIN32
+    auto* opened = win.openFile(path, false);
+    QVERIFY(opened);
+    auto* other = win.createNewTab("other", "local edits", false);
+    HANDLE held = CreateFileW(path.toStdWString().c_str(), GENERIC_READ, FILE_SHARE_READ,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    QVERIFY(held != INVALID_HANDLE_VALUE);
+    const bool overwritten = saveAndWait(win, [&] { return win.saveDocumentAs(other, path, false); });
+    CloseHandle(held);
+    QVERIFY(!overwritten);
+    QSignalSpy changed(docs, &DocumentManager::externalFileModified);
+    QVERIFY(external.open(QIODevice::WriteOnly));
+    QVERIFY(external.write("edited again") > 0);
+    external.close();
+    QTRY_VERIFY(!changed.isEmpty());
+#endif
 }
 
 void IntegrationTests::test_close_prompt_tracks_document_during_save() {

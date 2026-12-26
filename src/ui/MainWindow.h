@@ -69,6 +69,7 @@ public:
     CommandRegistry* commandRegistry() const { return m_commands; }
     FindReplaceBar* findReplaceBar() const { return m_findBar; }
     AiSidebar* ensureAiSidebar();
+    void showAiSidebar();
     AiService* ensureAiService();
 
     // Convenience facade methods delegating to controllers
@@ -122,6 +123,8 @@ protected:
     void dropEvent(QDropEvent* event) override;
 
 private:
+    friend class EditorTools;
+    void bindEditorView(ScintillaEditorView* view);
     void buildWorkspace();
     void buildToolBars();
     void buildStatusBar();

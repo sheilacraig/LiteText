@@ -87,6 +87,7 @@ private:
     bool requestSave(IEditorView* view, const QString& path, bool interactive, bool saveAs,
                      std::optional<FileDiskMeta> expectedMeta);
     void completeSave(const SaveRequest& request, const SaveResult& result);
+    bool reloadFromDisk(bool interactive, bool confirmDiscard);
     void finishSave(uint64_t docId, bool ok);
 
     IEditorHost* m_host = nullptr;
@@ -99,7 +100,12 @@ private:
     SaveController m_saver;
     uint64_t m_savingDocId = 0;
     uint64_t m_deferredSaveDocId = 0;
-    struct PendingClose { uint64_t docId; bool interactive; bool draftAutoSaveActive; };
+    struct PendingClose {
+        uint64_t docId;
+        bool interactive;
+        bool draftAutoSaveActive;
+        bool waitingForExistingSave = false;
+    };
     std::optional<PendingClose> m_closeAfterSave;
     QHash<uint64_t, uint64_t> m_closeDiscardedDocs;
 };

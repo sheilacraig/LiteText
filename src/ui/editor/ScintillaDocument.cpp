@@ -56,6 +56,7 @@ ScintillaDocument::~ScintillaDocument() {
 }
 
 void ScintillaDocument::attachPrimaryView(ScintillaEditBase* view) {
+    m_primaryView = view;
     m_view = view;
     if (m_view) {
         resetBackingDocument(0);
@@ -75,10 +76,18 @@ void ScintillaDocument::attachPrimaryView(ScintillaEditBase* view) {
     }
 }
 
+void ScintillaDocument::setActiveView(ScintillaEditBase* view) {
+    // 两个视图共享正文和撤销记录，但各有自己的选区、光标和滚动位置。
+    if (view && view->send(SCI_GETDOCPOINTER) == nativeDocPointer()) m_view = view;
+}
+
 void ScintillaDocument::detachView(ScintillaEditBase* view) {
-    if (m_view == view) {
+    if (m_primaryView == view) {
         persistMarks(/*detaching=*/true);
+        m_primaryView.clear();
         m_view.clear();
+    } else if (m_view == view) {
+        m_view = m_primaryView;
     }
 }
 
@@ -121,6 +130,7 @@ std::shared_ptr<Scintilla::ILoader> ScintillaDocument::createLoader(int64_t rese
 }
 
 void ScintillaDocument::resetBackingDocument(int64_t preallocateBytes) {
+    m_view = m_primaryView;
     if (!m_view) return;
     const uptr_t allocBytes = static_cast<uptr_t>(std::max<int64_t>(0, preallocateBytes));
     const sptr_t docPtr = m_view->send(SCI_CREATEDOCUMENT, allocBytes, documentOptionsFor(preallocateBytes));

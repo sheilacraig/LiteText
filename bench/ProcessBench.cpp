@@ -13,7 +13,7 @@
 
 namespace litetext::bench {
 
-void measureStartup(const QString& appExe, bool coldStartupCertified, const RecordGate& recordGate) {
+void measureStartup(const QString& appExe, bool coldStartupAttested, const RecordGate& recordGate) {
     if (QFileInfo::exists(appExe)) {
         double firstLaunchMs = -1.0;
         std::vector<double> warmStartups;
@@ -47,7 +47,7 @@ void measureStartup(const QString& appExe, bool coldStartupCertified, const Reco
         const bool wsOk = (maxWs > 0 && maxWsMb <= 80.0);
 
         std::printf("[P01] %s startup: %.1f ms (<= 600 ms) | Warm (3-run median): %.1f ms (<= 250 ms) | Blank WS (max): %.1f MB (<= 80 MB)\n",
-                    coldStartupCertified ? "Cold" : "First-run",
+                    coldStartupAttested ? "First-run (cold: operator_attested)" : "First-run",
                     firstLaunchMs, warmMed, maxWsMb);
         recordGate(QStringLiteral("P01.FirstStartup"), firstOk, QString::asprintf("%.1f ms <= 600 ms", firstLaunchMs));
         recordGate(QStringLiteral("P01.WarmStartup"), warmOk, QString::asprintf("%.1f ms <= 250 ms", warmMed));
@@ -105,6 +105,10 @@ void measureIdle(const QString& appExe, int idleSeconds, const RecordGate& recor
 }
 
 bool measureResourceReuse(const QString& path100, int leakCycles, int cycleWaitMs, const RecordGate& recordGate) {
+    if (leakCycles < 1 || cycleWaitMs < 0) {
+        recordGate("P07.Cycles", false, "Invalid cycle count or delay");
+        return false;
+    }
     MainWindow win(false);
     win.createNewTab(QStringLiteral("保留空白"));
     QCoreApplication::processEvents();

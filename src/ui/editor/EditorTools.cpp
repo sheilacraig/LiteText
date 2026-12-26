@@ -50,10 +50,10 @@ void EditorTools::bind(ScintillaEditorView* v) {
             if (!action->shortcut().isEmpty()) v->addAction(action);
     }
     auto* d = v->scintillaDocument().get();
-    connect(d, &ScintillaDocument::pageStatus, this, [this, v](const QString& msg) {
+    connect(d, &ScintillaDocument::pageStatus, v, [this, v](const QString& msg) {
         if (v == current()) message(msg);
     });
-    connect(d, &ScintillaDocument::backingDocumentReset, this, [this, v] {
+    connect(d, &ScintillaDocument::backingDocumentReset, v, [this, v] {
         if (v == m_splitSource || v == m_splitLeft) unsplit();
     });
     v->send(SCI_SETMULTIPLESELECTION, 1);

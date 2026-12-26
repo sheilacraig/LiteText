@@ -86,6 +86,29 @@ void PhaseFourTests::migrateLongDraftPathsAndRemoveEmptyManifests() {
     QVERIFY(dir.isValid());
     bool committed = false;
     DraftStore empty(dir.path());
+    for (const auto& invalid : {QByteArray("{"), QByteArray(R"({"app":"LiteText","schemaVersion":99})")}) {
+        QTemporaryDir broken;
+        QVERIFY(broken.isValid());
+        DraftStore store(broken.path());
+        QVERIFY(writeBytes(store.draftFilePath("draft_old"), "orphan"));
+        QVERIFY(writeBytes(store.sessionFilePath(), invalid));
+        QString backup;
+        QVERIFY(store.claimRecoverableSession(&committed, nullptr, &backup).drafts.isEmpty());
+        QVERIFY(committed);
+        const auto files = QDir(broken.path()).entryList({"*.bak"});
+        QCOMPARE(files.size(), 1);
+        QCOMPARE(backup, broken.filePath(files.first()));
+        QCOMPARE(readAll(backup), invalid);
+        QVERIFY(writeBytes(store.sessionFilePath(), invalid));
+        QVERIFY(store.saveDraftContent("draft_new", "new"));
+        DraftSession session;
+        session.drafts.append(DraftEntry{});
+        session.drafts.first().draftId = "draft_new";
+        QVERIFY(store.saveSession(session));
+        QCOMPARE(store.loadSession().drafts.size(), 1);
+        QCOMPARE(QDir(broken.path()).entryList({"*.bak"}).size(), 2);
+        QCOMPARE(readAll(store.draftFilePath("draft_old")), "orphan");
+    }
     for (const auto& instances : {"{}", R"({"expired":{"drafts":[]}})"}) {
         const QByteArray manifest = QByteArray(R"({"app":"LiteText","schemaVersion":2,"instances":)") + instances + "}";
         QVERIFY(writeBytes(empty.sessionFilePath(), manifest));

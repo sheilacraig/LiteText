@@ -69,8 +69,8 @@ QPixmap renderPixmap(IconId id, int logicalSize, qreal dpr, const ThemePalette& 
 
 class ActionIconEngine final : public QIconEngine {
 public:
-    ActionIconEngine(IconId id, const ThemePalette& palette) : m_id(id), m_palette(palette) {}
-    QIconEngine* clone() const override { return new ActionIconEngine(m_id, m_palette); }
+    explicit ActionIconEngine(IconId id) : m_id(id) {}
+    QIconEngine* clone() const override { return new ActionIconEngine(m_id); }
 
     void paint(QPainter* painter, const QRect& rect, QIcon::Mode mode, QIcon::State state) override {
         const int side = qMin(rect.width(), rect.height());
@@ -84,7 +84,7 @@ public:
 
     QPixmap scaledPixmap(const QSize& size, QIcon::Mode mode, QIcon::State, qreal scale) override {
         if (size.isEmpty()) return {};
-        const auto pm = renderPixmap(m_id, qMin(size.width(), size.height()), scale, m_palette);
+        const auto pm = renderPixmap(m_id, qMin(size.width(), size.height()), scale, ThemeManager::instance().palette());
         if (mode == QIcon::Normal || mode == QIcon::Active) return pm;
         QStyleOption option;
         option.palette = QApplication::palette();
@@ -93,13 +93,12 @@ public:
 
 private:
     IconId m_id;
-    ThemePalette m_palette;
 };
 
 } // namespace
 
 QIcon AppIcons::get(IconId id) {
-    return QIcon(new ActionIconEngine(id, ThemeManager::instance().palette()));
+    return QIcon(new ActionIconEngine(id));
 }
 
 QIcon AppIcons::appIcon() {

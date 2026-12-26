@@ -235,6 +235,10 @@ AiRequestSnapshot AiRequestBuilder::buildInlineCompletionSnapshot(
     snap.authorizedExtras = settings.isInlineContextAuthorizationValid()
         ? ExtraFieldFlags(ExtraField::CursorContext)
         : ExtraFieldFlags(ExtraField::None);
+    if (!snap.authorizedExtras.testFlag(ExtraField::CursorContext)) {
+        snap.validationError = QStringLiteral("尚未授权向当前服务发送光标上下文。");
+        return snap;
+    }
 
     snap.cursorContextBeforeChars = settings.inlineContextBeforeChars;
     snap.cursorContextAfterChars = settings.inlineContextAfterChars;
@@ -266,6 +270,9 @@ bool AiRequestBuilder::isSnapshotValidForSend(const AiRequestSnapshot& snapshot,
     if (snapshot.model.trimmed() != currentSettings.model.trimmed()) {
         return false;
     }
+    if (snapshot.kind == AiRequestKind::InlineCompletion &&
+        (!currentSettings.isInlineContextAuthorizationValid() ||
+         !snapshot.authorizedExtras.testFlag(ExtraField::CursorContext))) return false;
     const bool referencesSelection = snapshot.kind == AiRequestKind::SelectionTemplate ||
         (snapshot.kind == AiRequestKind::Chat && !snapshot.originalSelectionText.isEmpty());
     if (referencesSelection || snapshot.kind == AiRequestKind::InlineCompletion) {

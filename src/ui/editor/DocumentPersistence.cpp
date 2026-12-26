@@ -56,6 +56,7 @@ PreflightResult ScintillaDocument::attachLoadedFile(const QString& path, const P
         emit beforeContentMutated();
         m_batchEditing = true;
         m_encoding = pre.encoding;
+        m_view = m_primaryView;
         m_view->send(SCI_SETDOCPOINTER, 0, docPointer);
         m_view->send(SCI_SETCODEPAGE, SC_CP_UTF8);
         emit backingDocumentReset();

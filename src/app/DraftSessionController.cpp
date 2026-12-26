@@ -4,6 +4,7 @@
 #include "core/storage/TextMarks.h"
 
 #include <QDir>
+#include <QDebug>
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QPointer>
@@ -36,6 +37,22 @@ DraftSessionController::DraftSessionController(IEditorHost* host, DocumentManage
     m_snapshotTimer.setSingleShot(true);
     connect(&m_snapshotTimer, &QTimer::timeout, this, &DraftSessionController::advanceSnapshot);
     connect(&m_tasks, &SerialTaskQueue::taskFinished, this, [this]() { continuePending(); });
+    connect(&m_draftWatcher, &QFileSystemWatcher::fileChanged, this, [this](const QString& path) {
+        if (!m_store || !m_host) return;
+        for (int i = 0; i < m_host->tabCount(); ++i) {
+            auto* view = m_host->viewAt(i);
+            if (!view || !view->isDraftSynced() || m_store->draftFilePath(view->draftId()) != path) continue;
+            if (QFileInfo(path).isFile()) {
+                // 原子替换后部分平台会移除监视。
+                if (!m_draftWatcher.files().contains(path)) m_draftWatcher.addPath(path);
+            } else {
+                view->markDraftPersisted(0);
+                scheduleFlush();
+                emit draftsFlushed();
+            }
+            break;
+        }
+    });
     if (m_docs) connect(m_docs, &DocumentManager::saveFinished, this, [this](uint64_t, bool) { continuePending(); });
 }
 
@@ -51,6 +68,7 @@ void DraftSessionController::enable(const QString& customDraftDir) {
     m_pausedStore.reset();
     if (previous && FileIO::canonicalPathKey(previous->baseDir()) == FileIO::canonicalPathKey(dir)) {
         m_store = previous;
+        watchSyncedDrafts();
         return;
     }
     abandonSnapshot(true);
@@ -65,12 +83,28 @@ void DraftSessionController::enable(const QString& customDraftDir) {
     requestFlush();
 }
 
+void DraftSessionController::watchSyncedDrafts() {
+    QSet<QString> paths;
+    if (m_host && m_store) {
+        for (int tab = 0; tab < m_host->tabCount(); ++tab) {
+            const auto* view = m_host->viewAt(tab);
+            if (view && view->isDraftSynced()) paths.insert(m_store->draftFilePath(view->draftId()));
+        }
+    }
+    const auto watched = m_draftWatcher.files();
+    for (const auto& path : watched) {
+        if (!paths.remove(path)) m_draftWatcher.removePath(path);
+    }
+    if (!paths.isEmpty()) m_draftWatcher.addPaths(paths.values());
+}
+
 void DraftSessionController::disable() {
     m_flushTimer.stop();
     abandonSnapshot(false);
     finishRequests(std::exchange(m_pendingRequests, {}), false);
     m_flushPending = false;
     if (m_store) m_pausedStore = std::move(m_store);
+    watchSyncedDrafts();
     emit draftsFlushed();
 }
 
@@ -218,7 +252,9 @@ int DraftSessionController::restoreSession() {
     // Atomically claim unlocked drafts (and migrate any legacy v1 .txt drafts) under our OS instance lock
     bool committed = false;
     bool legacyPending = false;
-    const DraftSession session = m_store->claimRecoverableSession(&committed, &legacyPending);
+    QString backupPath;
+    const DraftSession session = m_store->claimRecoverableSession(&committed, &legacyPending, &backupPath);
+    if (!backupPath.isEmpty()) emit manifestBackedUp(backupPath);
     if (!committed || session.drafts.isEmpty()) {
         emit recoveryPending(!committed || legacyPending);
         return 0;
@@ -262,6 +298,7 @@ int DraftSessionController::restoreSession() {
     emit recoveryPending(legacyPending || !unreadable.isEmpty());
     if (restoredCount > 0) {
         m_host->setCurrentTabIndex(targetIdx);
+        watchSyncedDrafts();
         emit draftsFlushed();
         if (auto* v = m_host->currentView()) {
             v->focusEditor();
@@ -304,6 +341,8 @@ void DraftSessionController::startFlush(bool allowQueued) {
         if (view->draftId().isEmpty()) view->setDraftId(DraftStore::generateDraftId());
         if (view->lastSavedDraftVersion() != doc->contentVersion()) {
             job.writes.push_back({view->draftId(), doc->docId(), doc->contentVersion(), doc->byteLength(), {}});
+        } else {
+            job.skipped.insert(view->draftId());
         }
         const auto selection = doc->selection();
         DraftEntry entry;
@@ -386,19 +425,24 @@ DraftSessionController::FlushResult DraftSessionController::writeSnapshot(const 
         result.ok = result.ok && ok;
     }
     DraftSession valid;
-    for (int i = 0; i < job.session.drafts.size(); ++i) {
+    for (qsizetype i = 0; i < job.session.drafts.size(); ++i) {
         const auto& entry = job.session.drafts[i];
-        if (!QFileInfo::exists(job.store->draftFilePath(entry.draftId))) {
+        if (!QFileInfo(job.store->draftFilePath(entry.draftId)).isFile()) {
+            result.missing.insert(entry.draftId);
             result.ok = false;
             continue;
         }
         if (i == job.session.activeDraftIndex) valid.activeDraftIndex = valid.drafts.size();
         valid.drafts.push_back(entry);
     }
-    result.sessionOk = job.store->saveSession(valid);
+    // 单个文件写入失败时，其他已落盘的草稿仍应进入恢复清单。
+    result.sessionOk = !result.missing.intersects(job.skipped) && job.store->saveSession(valid, &result.backupPath);
     result.ok = result.ok && result.sessionOk;
     if (result.ok) {
-        for (const auto& store : job.retiredStores) result.ok = store->saveSession({}) && result.ok;
+        for (const auto& store : job.retiredStores) {
+            if (store->saveSession({})) result.cleanedStores.push_back(store);
+            else qWarning() << "旧草稿目录清理失败，下次暂存时重试" << store->baseDir();
+        }
     }
     return result;
 }
@@ -425,9 +469,27 @@ void DraftSessionController::submitSnapshot() {
     m_tasks.submit([job, result, writer = m_writer]() { *result = writeSnapshot(*job, writer); },
                    [this, job, result, requests](bool executed) {
         const bool current = job->store == m_store;
+        if (executed && current && !result->backupPath.isEmpty()) emit manifestBackedUp(result->backupPath);
+        if (executed && current && m_host && result->missing.intersects(job->skipped)) {
+            bool retry = false;
+            for (int tab = 0; tab < m_host->tabCount(); ++tab) {
+                auto* view = m_host->viewAt(tab);
+                if (view && result->missing.contains(view->draftId()) && job->skipped.contains(view->draftId())) {
+                    if (view->isDraftSynced()) view->markDraftPersisted(0);
+                    retry = true;
+                }
+            }
+            // 仅重试被版本号跳过的正文。实际写入失败不能无限重试。
+            if (retry) {
+                m_pendingRequests += requests;
+                m_flushPending = true;
+                emit draftsFlushed();
+                return;
+            }
+        }
         if (executed && result->sessionOk && current && m_host) {
             for (qsizetype i = 0; i < job->writes.size(); ++i) {
-                if (!result->written.value(i)) continue;
+                if (!result->written.value(i) || result->missing.contains(job->writes[i].draftId)) continue;
                 const auto& write = job->writes[i];
                 for (int tab = 0; tab < m_host->tabCount(); ++tab) {
                     auto* view = m_host->viewAt(tab);
@@ -437,7 +499,8 @@ void DraftSessionController::submitSnapshot() {
             for (const auto& empty : job->emptyDrafts) {
                 if (auto* view = findSnapshotView(empty)) view->clearDraftIdentity();
             }
-            if (result->ok) m_retiredStores.clear();
+            for (const auto& store : result->cleanedStores) m_retiredStores.removeAll(store);
+            watchSyncedDrafts();
         }
         emit draftsFlushed();
         finishRequests(requests, executed && result->ok && current);

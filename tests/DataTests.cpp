@@ -70,6 +70,15 @@ void PhaseThreeTests::editSortFilterFill() {
     spec.columns = {1, 0};
     QCOMPARE(output(t, spec), QByteArray("b\ta\n9-2\t2\n8-5\t5"));
     QCOMPARE(Table::infer("one", "prefix-one"), "prefix-{value}");
+    for (const QString sample : {QStringLiteral("😀"), QStringLiteral("e\u0301"), QStringLiteral("👩‍💻")}) {
+        for (const auto& src : {sample + "abc", "abc" + sample}) {
+            Table unicode;
+            QVERIFY(unicode.parse("value\n" + src.toUtf8(), ',', stop));
+            const auto pattern = Table::infer(src, sample);
+            QVERIFY(unicode.fill(0, 0, 1, pattern, 0, 1, stop));
+            QCOMPARE(unicode.cell(1, 0), sample);
+        }
+    }
     t.resetRows();
     QCOMPARE(t.cell(1, 1), "one");
 }
@@ -118,6 +127,15 @@ void PhaseThreeTests::queries() {
     q.pattern = "(?=a)";
     q.replacement = "_";
     QCOMPARE(analyze("aa", q, stop).output, "_a_a");
+    q.pattern = "(*LIMIT_MATCH=100)^(a+)+$";
+    const auto hard = "aaa\n" + QString(100, 'a') + "!";
+    RegexPreview partial;
+    for (const auto& failed : {analyze(hard, q, stop), analyze(hard, q, stop, 100, {}, &partial)}) {
+        QVERIFY(!failed.error.isEmpty());
+        QVERIFY(!failed.changed && failed.output.isEmpty() && failed.hits.isEmpty());
+        QCOMPARE(failed.count, 0);
+    }
+    QVERIFY(partial.edits.isEmpty());
     q.pattern = "(";
     QVERIFY(!analyze("abc", q, stop).error.isEmpty());
     q.mode = Mode::Rules;

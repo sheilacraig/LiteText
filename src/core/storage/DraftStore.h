@@ -65,12 +65,13 @@ public:
     bool releaseDraftOwnership(const QString& draftId, bool removeMarksIfUnshared = false,
                                bool removeFileIfUnshared = false);
 
-    bool saveSession(const DraftSession& session);
+    bool saveSession(const DraftSession& session, QString* backupPath = nullptr);
     // Read-only inspection of recoverable drafts (v2 manifest + read-only legacy v1 fallback).
     DraftSession loadSession() const;
     // Atomically claims all unowned/unlocked sessions (including legacy v1 ".txt" migration)
     // under this instance's OS lock so concurrent windows never duplicate-restore or overwrite each other.
-    DraftSession claimRecoverableSession(bool* committed = nullptr, bool* legacyPending = nullptr);
+    DraftSession claimRecoverableSession(bool* committed = nullptr, bool* legacyPending = nullptr,
+                                         QString* backupPath = nullptr);
     // 失败项没有对应的标签，普通暂存和退出时仍需保留恢复记录。
     void setUnrestoredDrafts(const QVector<DraftEntry>& entries);
 
@@ -85,6 +86,7 @@ private:
     bool isInstanceActiveElsewhere(const QString& otherInstanceId) const;
 
     static bool isLiteTextV2Manifest(const QJsonObject& root);
+    bool readInstancesLocked(QJsonObject& instances, QString* backupPath) const;
     static bool isLiteTextLegacyV1Manifest(const QJsonObject& root);
     static DraftSession parseSessionObject(const QJsonObject& obj, const DraftStore* storeForExistenceCheck);
     static QJsonObject serializeSessionObject(const DraftSession& session);

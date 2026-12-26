@@ -40,7 +40,10 @@ public:
     quint16 port() const { return m_server.serverPort(); }
 
     void setMode(Mode mode) { m_mode = mode; }
-    void setRawResponse(const QByteArray& response) { m_rawResponse = response; }
+    void setRawResponse(const QByteArray& response, bool keepOpen = false) {
+        m_rawResponse = response;
+        m_keepOpen = keepOpen;
+    }
     void setReplyChunks(const QStringList& chunks) { m_chunks = chunks; }
     void setChunkDelayMs(int ms) { m_chunkDelayMs = ms; }
     void setInitialDelayMs(int ms) { m_initialDelayMs = ms; }
@@ -58,6 +61,7 @@ private:
 
     QTcpServer m_server;
     QByteArray m_rawResponse;
+    bool m_keepOpen = false;
     Mode m_mode = Mode::NormalStream;
     QStringList m_chunks = {QStringLiteral("今日天气晴朗。")};
     int m_initialDelayMs = 0;

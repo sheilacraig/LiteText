@@ -2,6 +2,7 @@
 #include "ui/MainWindow.h"
 #include "ui/editor/ScintillaEditorView.h"
 #include "ui/editor/EditorTools.h"
+#include "ui/commands/CommandRegistry.h"
 #include "core/io/TextCodec.h"
 #include "core/text/TextActions.h"
 #include <QAction>
@@ -32,6 +33,13 @@ void PhaseTwoTests::transformations() {
     QCOMPARE(fn(QStringLiteral("中\n　\n文").toUtf8(),A::Empty),QStringLiteral("中\n文").toUtf8());
     QCOMPARE(fn("b\na\nb",A::Duplicate),QByteArray("b\nb"));
     QCOMPARE(fn("b\na\nb",A::Asc),QByteArray("a\nb\nb"));
+    QCOMPARE(fn("c\r\nb\ra\n", A::Asc), QByteArray("a\r\nb\rc\n"));
+    const QByteArray emptyLines(1'000'000, '\n');
+    QCOMPARE(fn(emptyLines, A::Empty), QByteArray());
+    QCOMPARE(fn(emptyLines, A::Dedupe), QByteArray("\n"));
+    QCOMPARE(fn(emptyLines, A::CrLf), QByteArray("\r\n").repeated(emptyLines.size()));
+    const auto oversized = transformText(emptyLines.repeated(5), A::Asc, {}, stop);
+    QVERIFY(!oversized.error.isEmpty() && oversized.bytes.isEmpty());
     QCOMPARE(fn("  x \n\t y",A::Trim),QByteArray("x\ny"));
     QCOMPARE(fn(fn("abc 123!",A::Wide),A::Narrow),QByteArray("abc 123!"));
     QCOMPARE(fn("e\xcc\x81",A::NFC),QByteArray("\xc3\xa9"));
@@ -119,11 +127,58 @@ void PhaseTwoTests::editingCommands() {
     QTRY_VERIFY(second->verticalScrollBar()->maximum()>20);
     v->verticalScrollBar()->setValue(20);
     QTRY_COMPARE(second->verticalScrollBar()->value(),20);
+    w.activateWindow();
+    QTRY_VERIFY(w.isActiveWindow());
+    v->setByteSelection(0, 3);
+    second->setFocus();
+    QTRY_VERIFY(second->hasFocus());
+    second->send(SCI_SETSEL, 4, 7);
+    QCOMPARE(d->selection().startByte, 4);
+    v->setFocus();
+    QTRY_VERIFY(v->hasFocus());
+    QCOMPARE(d->selection().startByte, 0);
     w.createNewTab();
     QVERIFY(!w.findChild<ScintillaEditBase*>("comparisonView"));
     tools->split(Qt::Vertical,0);
-    QCOMPARE(w.findChild<ScintillaEditBase*>("comparisonView")->send(SCI_GETDOCPOINTER),v->send(SCI_GETDOCPOINTER));
+    auto* right = w.findChild<ScintillaEditorView*>("comparisonView");
+    QVERIFY(right);
+    QCOMPARE(right->send(SCI_GETDOCPOINTER),v->send(SCI_GETDOCPOINTER));
+    QCOMPARE(right->send(SCI_GETMULTIPLESELECTION), 1);
+    QCOMPARE(right->send(SCI_GETMARGINSENSITIVEN, 1), 1);
+    auto* left = w.currentScintillaView();
+    left->setInitialContent("left", true);
+    left->setByteSelection(0, 4);
+    w.activateWindow();
+    QTRY_VERIFY(right->isVisible() && w.isActiveWindow());
+    right->setFocus();
+    QTRY_VERIFY(right->hasFocus());
+    QTRY_COMPARE(w.currentScintillaView(), right);
+    QCOMPARE(w.currentTabIndex(), 0);
+    QCOMPARE(w.indexOfView(right), 0);
+    right->setByteSelection(4, 7);
+    QCOMPARE(right->send(SCI_GETSELECTIONSTART), 4);
+    QVERIFY(trigger("加粗"));
+    QVERIFY(d->hasMark(TextMarks::Bold));
+    QVERIFY(left->scintillaDocument()->marks().isEmpty());
+    tools->run(TextAction::Upper);
+    QTRY_VERIFY(!tools->busy());
+    QCOMPARE(d->readRange(0, 8), QByteArray("one\nTWO\n"));
+    w.commandRegistry()->action(CommandId::EditUndo)->trigger();
+    QCOMPARE(d->readRange(0, 8), QByteArray("one\ntwo\n"));
+    right->setByteSelection(4, 4);
+    QVERIFY(trigger("清除全部"));
+    QVERIFY(trigger("切换书签"));
+    QVERIFY(trigger("删除书签行"));
+    QCOMPARE(d->readRange(0, 8), QByteArray("one\none\n"));
+    QCOMPARE(left->document()->allBytes(), QByteArray("left"));
+    left->setFocus();
+    QTRY_COMPARE(w.currentScintillaView(), left);
+    right->setFocus();
+    QTRY_COMPARE(w.currentScintillaView(), right);
     tools->unsplit();
+    QCOMPARE(w.currentScintillaView(), left);
+    v->setByteSelection(0, 3);
+    QCOMPARE(v->send(SCI_GETSELECTIONEND), 3);
 }
 
 void PhaseTwoTests::applyChunksAndRollback() {

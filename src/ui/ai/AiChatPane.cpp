@@ -63,6 +63,7 @@ AiChatPane::AiChatPane(AiService* service, QWidget* parent)
     m_retryBtn = new QPushButton(AppIcons::get(IconId::Retry), QStringLiteral("重试"), this);
     m_retryBtn->setEnabled(false);
     m_sendBtn = new QPushButton(AppIcons::get(IconId::AiSparkle), QStringLiteral("发送"), this);
+    m_sendBtn->setToolTip(tr("直接发送问题、对话历史和勾选的选区。如需核对，请先点“预览发送内容”。"));
     chatSendRow->addWidget(m_previewBtn);
     chatSendRow->addWidget(m_retryBtn);
     chatSendRow->addStretch();
@@ -118,12 +119,12 @@ void AiChatPane::applyTheme() {
 
 void AiChatPane::setSettings(const AiSettings& settings) {
     const QString newEp = AiSettings::normalizeEndpointKey(settings.endpointUrl);
-    const bool endpointChanged = (!m_activeEndpointKey.isEmpty() && newEp != m_activeEndpointKey);
+    const bool endpointChanged = newEp != m_activeEndpointKey;
     if (endpointChanged) {
         // Isolate chat history & cancel any in-flight old-service request when switching endpoints
         stopRequest();
         m_attachSelectionCheck->setChecked(false);
-        m_historyByEndpoint.insert(m_activeEndpointKey, conversation());
+        if (!m_activeEndpointKey.isEmpty()) m_historyByEndpoint.insert(m_activeEndpointKey, conversation());
         restoreConversation(m_historyByEndpoint.take(newEp));
         m_streamingReply.clear();
         m_lastError.clear();

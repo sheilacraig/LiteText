@@ -1,6 +1,18 @@
 # Build Scintilla 5.7.0 + Qt 6 ScintillaEditBase as a static library
 
 set(SCINTILLA_DIR "${CMAKE_SOURCE_DIR}/third_party/scintilla")
+if(NOT EXISTS "${SCINTILLA_DIR}/version.txt")
+    include(FetchContent)
+    message(STATUS "获取 Scintilla 5.7.0，离线构建可将源码解压到 third_party/scintilla")
+    FetchContent_Declare(scintilla_source
+        URL "https://www.scintilla.org/scintilla570.zip"
+        URL_HASH SHA256=3c295e5d84694b35e5cb7094b78fad617fcc0287390935e381ec2b66d09bb32e
+        DOWNLOAD_EXTRACT_TIMESTAMP FALSE
+    )
+    FetchContent_MakeAvailable(scintilla_source)
+    set(SCINTILLA_DIR "${scintilla_source_SOURCE_DIR}")
+endif()
+configure_file("${SCINTILLA_DIR}/License.txt" "${CMAKE_BINARY_DIR}/Scintilla-LICENSE.txt" COPYONLY)
 set(SCINTILLA_QT_DIR "${SCINTILLA_DIR}/qt/ScintillaEditBase")
 
 # Qt 默认在 endLayout 后释放字形缓存；随后逐字符 cursorToX 会重复排版。

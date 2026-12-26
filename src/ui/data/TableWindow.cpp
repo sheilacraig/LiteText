@@ -259,10 +259,13 @@ class Sheet final : public QDialog {
                 return;
             if (!path.endsWith(".tsv", Qt::CaseInsensitive) && !path.endsWith(".csv", Qt::CaseInsensitive)) {
                 path += ".csv";
-                if (QFileInfo::exists(path) &&
-                    QMessageBox::question(this, "覆盖文件", path + " 已存在，确认覆盖？",
-                                          QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
-                    return;
+                if (QFileInfo::exists(path)) {
+                    QMessageBox box(QMessageBox::Question, "覆盖文件", path + " 已存在，确认覆盖？",
+                                    QMessageBox::Yes | QMessageBox::No, this);
+                    box.setTextFormat(Qt::PlainText);
+                    box.setDefaultButton(QMessageBox::No);
+                    if (box.exec() != QMessageBox::Yes) return;
+                }
             }
             for (int i = 0; i < host->tabCount(); ++i) {
                 const auto* view = host->viewAt(i);

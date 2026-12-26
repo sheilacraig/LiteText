@@ -180,6 +180,9 @@ void MainWindow::connectDocumentSignals() {
     });
     connect(m_docs, &DocumentManager::uiSyncRequested, this, &MainWindow::syncAllUiState);
     connect(m_drafts, &DraftSessionController::draftsFlushed, this, &MainWindow::syncAllUiState);
+    connect(m_drafts, &DraftSessionController::manifestBackedUp, this, [this](const QString& path) {
+        statusBar()->showMessage(tr("旧草稿清单损坏或版本不兼容，正文已保留。清单备份在 %1").arg(path), 15000);
+    });
     auto* retryDrafts = new QPushButton(QStringLiteral("部分草稿未能恢复，点击重试"), this);
     statusBar()->addPermanentWidget(retryDrafts);
     retryDrafts->hide();
@@ -205,6 +208,7 @@ void MainWindow::setAppSettings(const AppSettings& settings, bool persist) {
     ThemeManager::instance().setThemeById(m_appSettings.themeId);
     m_commands->syncThemeState(m_appSettings.themeId);
     m_docs->setAppSettings(m_appSettings);
+    if (auto* split = m_tools->secondView()) split->applyEditorPreferences(m_appSettings);
 
     if (m_mainToolBar) {
         m_mainToolBar->setToolButtonStyle(

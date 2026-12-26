@@ -67,7 +67,8 @@ AiSettingsDialog::AiSettingsDialog(const AiSettings& current, QWidget* parent)
     form->addRow(QStringLiteral("API Key："), m_apiKeyEdit);
     form->addRow(QString(), m_rememberKeyCheck);
     form->addRow(QStringLiteral("模型名称："), m_modelEdit);
-    form->addRow(QStringLiteral("超时时间："), m_timeoutSpin);
+    m_timeoutSpin->setToolTip(tr("从发送到完成的总时限，收到流式回复不会重置计时。"));
+    form->addRow(QStringLiteral("请求总时限："), m_timeoutSpin);
     form->addRow(QString(), m_alwaysPreviewCheck);
     root->addWidget(srvBox);
 

@@ -97,12 +97,11 @@ void AiController::setSettings(const AiSettings& settings, bool persist) {
     if (!m_settings.enabled || endpointChanged) {
         cancelAllRequests();
     }
-    if (persist) {
-        // Respects m_settings.persistApiKeyEncrypted so DPAPI keys are never silently wiped
-        AiSettingsStore::save(m_settings);
-    }
+    const bool saved = !persist || AiSettingsStore::save(m_settings);
     emit settingsChanged(m_settings);
     emit statusTextChanged(formattedStatusText());
+    if (!saved) interaction(true)->showWarning(tr("AI 设置未保存"),
+        tr("更改仅在本次运行中生效。请检查配置目录写入权限和密钥加密设置后重试。"));
 }
 
 void AiController::setEnabled(bool enabled, bool persist) {
@@ -115,10 +114,10 @@ void AiController::setEnabled(bool enabled, bool persist) {
 void AiController::setTemplates(const QVector<AiTemplate>& templates, bool persist) {
     m_templates = templates;
     ++m_templatesRevision;
-    if (persist) {
-        AiTemplateStore::save(m_templates);
-    }
+    const bool saved = !persist || AiTemplateStore::save(m_templates);
     emit templatesChanged(m_templates);
+    if (!saved) interaction(true)->showWarning(tr("AI 模板未保存"),
+        tr("更改仅在本次运行中生效。请检查配置目录写入权限后重试。"));
 }
 
 const AiTemplate* AiController::findTemplateById(const QString& tplId) const {
@@ -253,7 +252,9 @@ bool AiController::triggerManualInlineCompletion(bool interactive, bool retry) {
 
         m_settings.grantInlineContextAuthorization();
         revision = ++m_settingsRevision;
-        AiSettingsStore::save(m_settings);
+        if (!AiSettingsStore::save(m_settings))
+            interaction(true)->showWarning(tr("行内补全授权未保存"),
+                tr("授权仅在本次运行中生效。下次启动时需要重新确认。"));
     }
 
     cancelInlineCompletion();

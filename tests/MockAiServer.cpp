@@ -86,7 +86,7 @@ void MockAiServer::handleHttpRequest(QTcpSocket* socket, const QByteArray& rawRe
     m_captured.push_back(cap);
     if (!m_rawResponse.isEmpty()) {
         socket->write(m_rawResponse);
-        socket->disconnectFromHost();
+        if (!m_keepOpen) socket->disconnectFromHost();
         return;
     }
 

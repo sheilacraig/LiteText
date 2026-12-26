@@ -31,23 +31,40 @@ TextResult clean(const QByteArray& input, A action, const QString& parameter, co
     TextResult r;
     const QByteArrayView bytes(input);
     const auto query = parameter.toUtf8();
-    std::vector<QByteArrayView> lines, endings;
+    // 普通过滤直接输出。排序只存正文视图，行尾仍按原始位置读取。
+    constexpr size_t maxSortLines = 64 * 1024 * 1024 / sizeof(QByteArrayView);
+    constexpr qsizetype maxDistinctLines = 1024 * 1024;
+    std::vector<QByteArrayView> lines;
     QHash<QByteArrayView, int> counts;
+    const bool sort = action == A::Asc || action == A::Desc;
     const bool frequency = action == A::Unique || action == A::Duplicate || action == A::Dedupe;
-    for (qsizetype i = 0; i < bytes.size();) {
-        if (stop) return cancelledResult();
+    auto readLine = [&](qsizetype& i, QByteArrayView& ending) {
         const auto start = i;
         while (i < bytes.size() && bytes[i] != '\r' && bytes[i] != '\n') ++i;
         const auto text = bytes.sliced(start,i-start);
-        lines.push_back(text);
-        if (frequency) ++counts[text];
         const auto end = i;
         if (i < bytes.size() && bytes[i] == '\r') ++i;
         if (i < bytes.size() && bytes[i] == '\n') ++i;
-        endings.push_back(bytes.sliced(end,i-end));
+        ending = bytes.sliced(end,i-end);
+        return text;
+    };
+    QByteArrayView ending;
+    if (sort || frequency) {
+        for (qsizetype i = 0; i < bytes.size();) {
+            if (stop) return cancelledResult();
+            const auto text = readLine(i, ending);
+            if (sort) {
+                if (lines.size() >= maxSortLines)
+                    return {{}, QStringLiteral("排序行数过多，请缩小选区或使用大文件排序。"), {}, 0};
+                lines.push_back(text);
+            } else {
+                if (counts.size() >= maxDistinctLines && !counts.contains(text))
+                    return {{}, QStringLiteral("不同文本行过多，请缩小选区或使用大文件去重。"), {}, 0};
+                ++counts[text];
+            }
+        }
     }
-    if (lines.empty()) return r;
-    if (action == A::Asc || action == A::Desc) {
+    if (sort) {
         try {
             std::sort(lines.begin(), lines.end(), [&](auto a, auto b) {
                 if (stop.load(std::memory_order_relaxed)) throw Cancelled{};
@@ -61,9 +78,11 @@ TextResult clean(const QByteArray& input, A action, const QString& parameter, co
     QByteArrayView separator;
     r.bytes.reserve(input.size());
     bool kept = false;
-    for (size_t i=0; i<lines.size(); ++i) {
+    size_t sortedIndex = 0;
+    for (qsizetype i = 0; i < bytes.size();) {
         if (stop) return cancelledResult();
-        auto line = lines[i];
+        auto line = readLine(i, ending);
+        if (sort) line = lines[sortedIndex++];
         bool keep = true;
         switch (action) {
         case A::Unique: keep = counts.value(line) == 1; break;
@@ -85,10 +104,10 @@ TextResult clean(const QByteArray& input, A action, const QString& parameter, co
             r.bytes += value.mid(a,b-a).toUtf8();
             if (a || b != value.size()) ++r.affected;
         } else r.bytes.append(line);
-        separator = eol ? converted : endings[i];
-        if (eol && !endings[i].isEmpty() && endings[i] != converted) ++r.affected;
+        separator = eol ? converted : ending;
+        if (eol && !ending.isEmpty() && ending != converted) ++r.affected;
     }
-    if (kept && !endings.back().isEmpty()) r.bytes.append(separator);
+    if (kept && !ending.isEmpty()) r.bytes.append(separator);
     return r;
 }
 

@@ -152,6 +152,13 @@ void IntegrationTests::test_P0_01_cross_service_ai_isolation_full_matrix() {
     const auto reqA = serverA.capturedRequests().last();
     QCOMPARE(reqA.headers.value(QStringLiteral("authorization")), QStringLiteral("Bearer sk-SECRET-KEY-FOR-A"));
     QVERIFY(QString::fromUtf8(reqA.body).contains(QStringLiteral("SECRET_SELECTION_FOR_A_ONLY")));
+    auto cleared = sA;
+    cleared.enabled = false;
+    cleared.endpointUrl.clear();
+    win.setAiSettings(cleared);
+    QVERIFY(sb->chatHistory().isEmpty());
+    win.setAiSettings(sA);
+    QCOMPARE(sb->chatHistory().size(), 2);
 
     // 2. Open AiSettingsDialog, change ONLY endpoint URL to B -> key MUST clear & inline auth MUST uncheck!
     AiSettingsDialog dlg(win.aiSettings());
@@ -371,6 +378,19 @@ void AiUnitTests::test_session_lifetime_and_stream_limits() {
     QVERIFY(oversized->start());
     QTRY_COMPARE(failed.size(), 1);
     QVERIFY(failed.first()[2].toString().contains("过大"));
+
+    server.setRawResponse(head + frame + "data: [DONE]\n\n", true);
+    settings.timeoutMs = 180;
+    auto* held = service.createSession(snap, settings, true);
+    QSignalSpy completed(held, &AiRequestSession::completed);
+    QSignalSpy received(held, &AiRequestSession::finished);
+    QSignalSpy errors(held, &AiRequestSession::failed);
+    QVERIFY(held->start());
+    QTRY_COMPARE_WITH_TIMEOUT(received.size(), 1, 180);
+    QCOMPARE(received.first()[1].toString(), "ok");
+    QTest::qWait(200);
+    QCOMPARE(completed.size(), 1);
+    QVERIFY(errors.isEmpty());
 
     server.setRawResponse({});
     server.setReplyChunks({"a", "b", "c", "d", "e", "f", "g"});

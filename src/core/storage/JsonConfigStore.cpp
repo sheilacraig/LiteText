@@ -7,16 +7,19 @@
 namespace litetext {
 
 static constexpr qint64 kMaxConfigBytes = 16 * 1024 * 1024;
-static QJsonDocument readConfig(const QString& path) {
+static QJsonDocument readConfig(const QString& path, bool* fullyRead = nullptr) {
+    if (fullyRead) *fullyRead = false;
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly) || file.size() > kMaxConfigBytes) return {};
     const auto bytes = file.read(kMaxConfigBytes + 1);
-    if (bytes.size() > kMaxConfigBytes || file.error() != QFileDevice::NoError || !file.atEnd()) return {};
+    if (bytes.size() > kMaxConfigBytes || file.error() != QFileDevice::NoError ||
+        !file.atEnd() || bytes.size() != file.size()) return {};
+    if (fullyRead) *fullyRead = true;
     return QJsonDocument::fromJson(bytes);
 }
 
-std::optional<QJsonObject> JsonConfigStore::readObject(const QString& path) {
-    const auto doc = readConfig(path);
+std::optional<QJsonObject> JsonConfigStore::readObject(const QString& path, bool* fullyRead) {
+    const auto doc = readConfig(path, fullyRead);
     if (!doc.isObject()) return std::nullopt;
     return doc.object();
 }

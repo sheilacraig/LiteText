@@ -2,7 +2,7 @@
 #include "ScintillaEditorView.h"
 #include "ui/MainWindow.h"
 #include "ui/data/TaskProgress.h"
-#include "ui/theme/ThemeManager.h"
+#include "app/AiController.h"
 #include <QElapsedTimer>
 #include <ranges>
 #include <QApplication>
@@ -111,40 +111,21 @@ void EditorTools::split(Qt::Orientation orientation,int tab) {
     m_splitSource=v;
     m_splitLeft=current();
     m_split->setOrientation(orientation);
-    m_second=new ScintillaEditBase(m_split);
+    m_second = new ScintillaEditorView(v->scintillaDocument(), m_split);
     m_second->setObjectName("comparisonView");
-    m_second->send(SCI_SETDOCPOINTER,0,v->scintillaDocument()->nativeDocPointer());
-    m_second->send(SCI_SETCODEPAGE,SC_CP_UTF8);
-    m_second->send(SCI_SETWRAPMODE,v->send(SCI_GETWRAPMODE));
-    QPointer<ScintillaEditorView> src(v);
-    auto syncStyles = [this, src] {
-        if (!m_second || !src) return;
-        for (int style=0;style<=255;++style) {
-            m_second->send(SCI_STYLESETFORE,style,src->send(SCI_STYLEGETFORE,style));
-            m_second->send(SCI_STYLESETBACK,style,src->send(SCI_STYLEGETBACK,style));
-            m_second->send(SCI_STYLESETSIZEFRACTIONAL,style,src->send(SCI_STYLEGETSIZEFRACTIONAL,style));
-            char font[256]{};
-            src->send(SCI_STYLEGETFONT,style,reinterpret_cast<sptr_t>(font));
-            m_second->send(SCI_STYLESETFONT,style,reinterpret_cast<sptr_t>(font));
-        }
-        for (int id = 0; id <= INDIC_MAX; ++id) {
-            m_second->send(SCI_INDICSETSTYLE, id, src->send(SCI_INDICGETSTYLE, id));
-            m_second->send(SCI_INDICSETFORE, id, src->send(SCI_INDICGETFORE, id));
-            m_second->send(SCI_INDICSETALPHA, id, src->send(SCI_INDICGETALPHA, id));
-            m_second->send(SCI_INDICSETOUTLINEALPHA, id, src->send(SCI_INDICGETOUTLINEALPHA, id));
-            m_second->send(SCI_INDICSETUNDER, id, src->send(SCI_INDICGETUNDER, id));
-        }
-        src->configureMarks(*m_second);
-        m_second->send(SCI_SETCARETFORE,src->send(SCI_GETCARETFORE));
-        m_second->send(SCI_SETMARGINWIDTHN,0,src->send(SCI_GETMARGINWIDTHN,0));
-    };
-    syncStyles();
-    connect(v, &ScintillaEditorView::languageChanged, m_second, syncStyles);
-    connect(v->scintillaDocument().get(), &ScintillaDocument::markLayoutChanged, m_second, [this, src] {
-        if (m_second && src) src->configureMarks(*m_second);
+    m_second->applyEditorPreferences(m_window->appSettings());
+    m_second->setWordWrap(v->wordWrap());
+    m_window->bindEditorView(m_second);
+    connect(v->scintillaDocument().get(), &ScintillaDocument::markLayoutChanged, m_second, [this] {
+        m_splitSource->configureMarks(*m_splitSource);
+        m_second->configureMarks(*m_second);
     });
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, m_second, [this, syncStyles](const ThemePalette&) {
-        if (m_second) QTimer::singleShot(0, m_second, syncStyles);
+    // 弹出菜单或点击工具栏时保留最近获得焦点的编辑窗格。
+    connect(m_second, &ScintillaEditBase::focusChanged, m_second, [this](bool focused) {
+        if (focused) activateSplit(true);
+    });
+    connect(m_splitLeft, &ScintillaEditBase::focusChanged, m_second, [this](bool focused) {
+        if (focused) activateSplit(false);
     });
     m_split->setSizes({500,500});
     auto link=[this](QScrollBar* from,QScrollBar* to) {
@@ -160,9 +141,22 @@ void EditorTools::split(Qt::Orientation orientation,int tab) {
     m_second->send(SCI_SETFIRSTVISIBLELINE,m_splitLeft->send(SCI_GETFIRSTVISIBLELINE));
 }
 
+ScintillaEditorView* EditorTools::splitSource() const { return m_splitSource.data(); }
+
+void EditorTools::activateSplit(bool second) {
+    if (m_secondActive == second || !m_second || !m_splitSource) return;
+    m_window->aiController()->onActiveTabChanged();
+    m_secondActive = second;
+    m_splitSource->scintillaDocument()->setActiveView(second ? m_second : m_splitSource.data());
+    m_window->syncAllUiState();
+    syncMarks();
+}
+
 void EditorTools::unsplit() {
-    delete m_second;
-    m_second=nullptr;
+    activateSplit(false);
+    auto* old = m_second;
+    m_second = nullptr;
+    delete old;
     m_splitSource.clear();
     m_splitLeft.clear();
 }

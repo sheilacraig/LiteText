@@ -20,11 +20,16 @@ CliOptions CliOptions::parse(const QStringList& args) {
                 return opts;
             }
             opts.benchIdleSeconds = seconds;
-        } else if (arg == QStringLiteral("--screenshot") && i + 1 < args.size()) {
-            opts.screenshotPath = args[++i];
-        } else if (arg == QStringLiteral("--portable-dir") && i + 1 < args.size()) {
-            opts.portableDir = args[++i];
-        } else if (!arg.startsWith(QStringLiteral("--"))) {
+        } else if (arg == "--screenshot" || arg == "--portable-dir") {
+            if (i + 1 >= args.size() || args[i + 1].trimmed().isEmpty() || args[i + 1].startsWith("--")) {
+                opts.error = QStringLiteral("%1 需要路径参数").arg(arg);
+                return opts;
+            }
+            (arg == "--screenshot" ? opts.screenshotPath : opts.portableDir) = args[++i];
+        } else if (arg.startsWith("--")) {
+            opts.error = QStringLiteral("未知选项 %1").arg(arg);
+            return opts;
+        } else {
             opts.filesToOpen << arg;
         }
     }

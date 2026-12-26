@@ -6,6 +6,7 @@
 #include "core/storage/DraftStore.h"
 
 #include <QSet>
+#include <QFileSystemWatcher>
 #include <QTimer>
 #include <functional>
 #include <memory>
@@ -52,6 +53,7 @@ signals:
     void draftsFlushed();
     void flushFinished(quint64 requestId, bool ok);
     void recoveryPending(bool pending);
+    void manifestBackedUp(const QString& path);
 
 private:
     struct PendingWrite {
@@ -64,6 +66,7 @@ private:
     struct FlushJob {
         std::shared_ptr<DraftStore> store;
         QVector<PendingWrite> writes;
+        QSet<QString> skipped;
         QVector<PendingWrite> emptyDrafts;
         DraftSession session;
         QVector<std::shared_ptr<DraftStore>> retiredStores;
@@ -71,7 +74,10 @@ private:
     struct FlushResult {
         bool ok = false;
         bool sessionOk = false;
+        QString backupPath;
         QVector<bool> written;
+        QSet<QString> missing;
+        QVector<std::shared_ptr<DraftStore>> cleanedStores;
     };
 
     void startFlush(bool allowQueued = false);
@@ -80,6 +86,7 @@ private:
     void submitSnapshot();
     void finishRequests(const QVector<quint64>& requests, bool ok);
     void continuePending();
+    void watchSyncedDrafts();
     quint64 newRequest(int timeoutMs);
     IEditorView* findSnapshotView(const PendingWrite& write) const;
     static FlushResult writeSnapshot(const FlushJob& job, const DraftWriter& writer);
@@ -91,6 +98,7 @@ private:
     QVector<std::shared_ptr<DraftStore>> m_retiredStores;
     SerialTaskQueue m_tasks;
     DraftWriter m_writer;
+    QFileSystemWatcher m_draftWatcher;
     QTimer m_flushTimer;
     QTimer m_snapshotTimer;
     bool m_restoring = false;

@@ -30,31 +30,6 @@ jobs:
           modules: 'qt5compat'
           cache: true
 
-      - name: Restore Scintilla 5.7.0 cache
-        id: cache-scintilla
-        uses: actions/cache@v4
-        with:
-          path: third_party/scintilla
-          key: scintilla-5.7.0-3c295e5d8469
-
-      - name: Download Scintilla 5.7.0
-        if: steps.cache-scintilla.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $zip = Join-Path $env:RUNNER_TEMP "scintilla570.zip"
-          Invoke-WebRequest -Uri "https://www.scintilla.org/scintilla570.zip" -OutFile $zip
-          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          $expected = "3c295e5d84694b35e5cb7094b78fad617fcc0287390935e381ec2b66d09bb32e"
-          if ($hash -ne $expected) {
-            throw "Scintilla SHA-256 mismatch: got $hash, expected $expected"
-          }
-          New-Item -ItemType Directory -Force -Path "third_party" | Out-Null
-          Expand-Archive -Path $zip -DestinationPath "third_party" -Force
-          if (-not (Test-Path "third_party/scintilla/version.txt")) {
-            throw "third_party/scintilla/version.txt not found after extraction"
-          }
-
       - name: Build and run tests
         shell: pwsh
         run: |
@@ -88,7 +63,7 @@ jobs:
 
           Copy-Item "build/Release/LiteText.exe" $stageDir
           Copy-Item "build/Release/Lexilla-LICENSE.txt" $stageDir
-          Copy-Item "third_party/scintilla/License.txt" (Join-Path $stageDir "Scintilla-LICENSE.txt")
+          Copy-Item "build/Release/Scintilla-LICENSE.txt" $stageDir
           Copy-Item "LICENSE" $stageDir
 
           $qtDir = if ($env:QT_ROOT_DIR) { $env:QT_ROOT_DIR } else { $env:Qt6_DIR }
@@ -104,9 +79,9 @@ jobs:
             ForEach-Object { Join-Path $_.FullName "x64/Microsoft.VC143.CRT" } |
             Where-Object { Test-Path $_ } |
             Select-Object -First 1
-          if ($crtDir) {
-            Copy-Item (Join-Path $crtDir "*.dll") $stageDir -Force
-          }
+          if (-not $crtDir) { throw "找不到 x64 MSVC 运行库" }
+          Copy-Item (Join-Path $crtDir "*.dll") $stageDir -Force
+          ./installer/StageQtLicenses.ps1 -QtDir $qtDir -StageDir $stageDir
 
           # Portable ZIP
           $portableZip = Join-Path $distDir "LiteText-$version-win64-portable.zip"
@@ -126,6 +101,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
           $installerExe = Join-Path $distDir "LiteText-Setup-$version-x64.exe"
+          $smoke = Join-Path $env:RUNNER_TEMP ([Guid]::NewGuid().ToString("N"))
+          $portable = Join-Path $smoke "portable"
+          $installed = Join-Path $smoke "installed"
+          Expand-Archive -LiteralPath $portableZip -DestinationPath $portable
+          ./installer/TestPackage.ps1 -Directory $portable -Toolchain MSVC
+          $setup = Start-Process -FilePath $installerExe -ArgumentList @(
+            "/CURRENTUSER", "/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOICONS", "/DIR=`"$installed`""
+          ) -PassThru -WindowStyle Hidden
+          if (-not $setup.WaitForExit(90000) -or $setup.ExitCode -ne 0) { throw "静默安装失败或超时" }
+          ./installer/TestPackage.ps1 -Directory $installed -Toolchain MSVC
           Get-FileHash $installerExe, $portableZip -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)" } |
             Set-Content (Join-Path $distDir "SHA256SUMS.txt") -Encoding utf8

@@ -15,7 +15,7 @@
 - **内置 CSV / TSV 表格视图**：直接按列编辑、填充、排序、筛选、统计与导出，修改后一键应用回原文。
 - **百兆级大文件分段编辑**：超过 100 MB 的 UTF-8 文件自动进入分段加载模式，支持字节偏移 / 百分比 / 行号跳转、按字节切片、外部排序去重、拆分合并与流式正则筛选。
 - **安全保存与草稿恢复**：原子写盘并在提交前检测外部冲突，不静默覆盖；未命名文档自动暂存、多实例互斥，下次启动自动恢复。
-- **可选 AI 助手（默认关闭）**：兼容 OpenAI `/v1/chat/completions` 接口（默认指向本地模型），发送前弹窗预览并逐项授权，回复需确认后才写入正文。
+- **可选 AI 助手（默认关闭）**：兼容 OpenAI `/v1/chat/completions` 接口（默认指向本地模型）。选区模板请求附加字段时逐项授权，侧栏对话支持手动预览。
 
 ---
 
@@ -61,9 +61,11 @@
 
 - **选区命令**：校对、改写、翻译、摘要、解释代码、生成正则，支持自定义模板（可用 `{{selection}}`、`{{current_line}}`、`{{filename}}`、`{{cursor_context}}` 变量）。
 - **行内灰字补全**：按 `Ctrl+Space` 触发，`Tab` 接受，`Esc` 取消。
-- **侧栏对话**：在编辑器旁进行多轮追问。
+- **侧栏对话**：点击「发送」直接提交问题、当前对话历史和手动勾选的选区。需要核对时，先点「预览发送内容」。
 
-每次发送前都会展示完整请求快照并要求逐项授权附加字段，API Key 使用 Windows DPAPI 加密保存。
+选区命令默认直接发送选中文字。模板请求当前行、文件名或光标上下文时，会弹出预览并逐项征求授权。可在 AI 设置中开启「选区命令发送前总是弹出请求预览与确认窗口」。行内补全的上下文需要单独授权。
+
+请求总时限默认 30 秒，可在 AI 设置中调整为 1 至 300 秒，流式输出不会重置计时。启用密钥保存后，API Key 使用 Windows DPAPI 加密保存。
 
 ![AI 请求预览与逐项授权](docs/images/ai-preview.png)
 
@@ -116,8 +118,8 @@ LiteText.exe -- --notes.txt
 
 - CMake ≥ 3.24、Ninja、MSVC 2022 或 MinGW 13.1（需支持 C++20 且与 Qt 匹配）
 - Qt 6.8.3（`Core` / `Gui` / `Widgets` / `Network` / `Core5Compat` / `Test`）
-- Scintilla 5.7.0（放置于 `third_party/scintilla`）
-- Lexilla 5.5.2（可选预置于 `third_party/lexilla`，缺失时由 CMake 自动下载并校验）
+
+首次配置时 CMake 自动下载 [Scintilla 5.7.0](https://www.scintilla.org/scintilla570.zip) 和 [Lexilla 5.5.2](https://www.scintilla.org/lexilla552.zip)，按 [Scintilla 配置](cmake/scintilla.cmake) 和 [Lexilla 配置](cmake/lexilla.cmake) 中锁定的 SHA-256 校验。离线构建可提前解压，确保 `third_party/scintilla/version.txt` 和 `third_party/lexilla/version.txt` 分别包含 `570` 和 `552`。
 
 ```powershell
 # Release 构建并部署运行时依赖（产物位于 build\Release\LiteText.exe）
@@ -133,4 +135,4 @@ LiteText.exe -- --notes.txt
 
 ## 许可证
 
-本项目基于 [MIT License](LICENSE) 开源。第三方依赖分别遵循 Qt、Scintilla 与 Lexilla 的许可证（分发包内已保留对应许可声明）。
+本项目基于 [MIT License](LICENSE) 开源。发布流程在包根目录放置 Scintilla 和 Lexilla 的许可文件，在 `LICENSES` 目录放置 Qt 的 LGPLv3、GPLv3、使用声明和随 Qt 提供的第三方组件清单。

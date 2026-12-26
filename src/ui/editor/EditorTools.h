@@ -13,7 +13,6 @@ class QToolBar;
 class QVBoxLayout;
 class QTimer;
 class QProgressDialog;
-class ScintillaEditBase;
 
 namespace litetext {
 class MainWindow;
@@ -28,6 +27,10 @@ public:
     void setMarkers(const QStringList& terms);
     void split(Qt::Orientation orientation, int tab);
     void unsplit();
+    ScintillaEditorView* activeSplit() const { return m_secondActive ? m_second : nullptr; }
+    ScintillaEditorView* splitSource() const;
+    ScintillaEditorView* secondView() const { return m_second; }
+    void activateSplit(bool second);
     void cancelTextJob();
     bool busy() const { return bool(m_stop); }
 
@@ -55,7 +58,8 @@ private:
     MainWindow* m_window;
     QToolBar* m_styleToolBar;
     QSplitter* m_split = nullptr;
-    ScintillaEditBase* m_second = nullptr;
+    ScintillaEditorView* m_second = nullptr;
+    bool m_secondActive = false;
     QPointer<ScintillaEditorView> m_splitSource;
     QPointer<ScintillaEditorView> m_splitLeft;
     bool m_syncScroll = true;

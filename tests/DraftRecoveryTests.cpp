@@ -13,6 +13,30 @@
 
 namespace litetext {
 
+void IntegrationTests::test_draft_directory_cleanup_retries_independently() {
+#ifdef _WIN32
+    QTemporaryDir oldDir, newDir;
+    QVERIFY(oldDir.isValid() && newDir.isValid());
+    MainWindow window(false);
+    window.enableDraftAutoSave(oldDir.path());
+    auto* view = window.currentView();
+    view->insertUtf8AtCaret("saved in new directory");
+    QVERIFY(flushDrafts(window));
+    DraftStore oldStore(oldDir.path()), newStore(newDir.path());
+    HANDLE lock = CreateFileW(oldStore.sessionFilePath().toStdWString().c_str(), GENERIC_READ,
+                              FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    QVERIFY(lock != INVALID_HANDLE_VALUE);
+    window.enableDraftAutoSave(newDir.path());
+    const bool saved = flushDrafts(window);
+    CloseHandle(lock);
+    QVERIFY(saved && view->isDraftSynced());
+    QCOMPARE(newStore.loadSession().drafts.size(), 1);
+    QVERIFY(QFile::exists(oldStore.sessionFilePath()));
+    QVERIFY(flushDrafts(window));
+    QVERIFY(!QFile::exists(oldStore.sessionFilePath()));
+#endif
+}
+
 // D01: Untitled drafts auto-save immediately to temp dir, close without prompt, auto-restore, clean up on Save As
 void IntegrationTests::test_D01_untitled_draft_autosave_no_close_prompt_and_restore() {
     QTemporaryDir draftTempDir;
@@ -34,6 +58,15 @@ void IntegrationTests::test_D01_untitled_draft_autosave_no_close_prompt_and_rest
         QTRY_VERIFY_WITH_TIMEOUT(!ed1->draftId().isEmpty() && ed1->isDraftSynced(), 1000);
         draft1Id = ed1->draftId();
         QVERIFY(QFileInfo::exists(DraftStore(draftTempDir.path()).draftFilePath(draft1Id)));
+        DraftStore reader(draftTempDir.path());
+        QVERIFY(QFile::remove(reader.draftFilePath(draft1Id)));
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(reader.draftFilePath(draft1Id)) && ed1->isDraftSynced(), 3000);
+        QVERIFY(QFile::remove(reader.draftFilePath(draft1Id)));
+        QVERIFY(flushDrafts(win1));
+        QByteArray recovered;
+        QVERIFY(reader.loadDraftContent(draft1Id, recovered));
+        QCOMPARE(recovered, ed1->document()->allBytes());
+        QVERIFY(ed1->isDraftSynced());
 
         IEditorView* ed2 = win1.createNewTab();
         ed2->insertUtf8AtCaret(QStringLiteral("第二份草稿\r\n保留换行与光标").toUtf8());

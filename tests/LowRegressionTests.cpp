@@ -24,6 +24,11 @@
 namespace litetext {
 
 void PhaseFourTests::validateIdleAndLiteralFilenames() {
+    for (const auto& option : QStringList{"--screenshot", "--portable-dir"}) {
+        QVERIFY(!CliOptions::parse({"LiteText", option}).error.isEmpty());
+        QVERIFY(!CliOptions::parse({"LiteText", option, "--bench-startup"}).error.isEmpty());
+    }
+    QVERIFY(!CliOptions::parse({"LiteText", "--unknown"}).error.isEmpty());
     const QStringList base{"LiteText", "--bench-idle"};
     QVERIFY(!CliOptions::parse(base).error.isEmpty());
     for (const auto& value : QStringList{"-1", "0", "1.5", "2147484", "9999999999", "--"})

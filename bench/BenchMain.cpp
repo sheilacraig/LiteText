@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QSysInfo>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 using namespace litetext::bench;
@@ -32,7 +33,7 @@ int main(int argc, char* argv[]) {
     int leakCycles = 20;
     int cycleWaitMs = 10000;
     bool quickMode = false;
-    bool coldStartupCertified = false;
+    bool coldStartupAttested = false;
 
     for (int i = 1; i < argc; ++i) {
         const QString arg = QString::fromLocal8Bit(argv[i]);
@@ -46,14 +47,24 @@ int main(int argc, char* argv[]) {
             idleSeconds = 60;
             leakCycles = 20;
             cycleWaitMs = 10000;
-        } else if (arg == QStringLiteral("--cold-startup")) {
-            coldStartupCertified = true;
-        } else if (arg == QStringLiteral("--idle-seconds") && i + 1 < argc) {
-            idleSeconds = QString::fromLocal8Bit(argv[++i]).toInt();
-        } else if (arg == QStringLiteral("--cycles") && i + 1 < argc) {
-            leakCycles = QString::fromLocal8Bit(argv[++i]).toInt();
-        } else if (arg == QStringLiteral("--cycle-wait-ms") && i + 1 < argc) {
-            cycleWaitMs = QString::fromLocal8Bit(argv[++i]).toInt();
+        } else if (arg == "--cold-startup" || arg == "--cold-startup-attested") {
+            coldStartupAttested = true;
+        } else if (arg == "--idle-seconds" || arg == "--cycles" || arg == "--cycle-wait-ms") {
+            bool ok = false;
+            const int value = i + 1 < argc ? QString::fromLocal8Bit(argv[++i]).toInt(&ok) : 0;
+            const int min = arg == "--cycle-wait-ms" ? 0 : 1;
+            const int max = arg == "--idle-seconds" ? std::numeric_limits<int>::max() / 1000 - 30
+                                                   : std::numeric_limits<int>::max() - 1;
+            if (!ok || value < min || value > max) {
+                std::fprintf(stderr, "%s requires an integer in [%d, %d]\n", qPrintable(arg), min, max);
+                return 2;
+            }
+            if (arg == "--idle-seconds") idleSeconds = value;
+            else if (arg == "--cycles") leakCycles = value;
+            else cycleWaitMs = value;
+        } else {
+            std::fprintf(stderr, "Unknown benchmark option: %s\n", qPrintable(arg));
+            return 2;
         }
     }
 
@@ -63,12 +74,12 @@ int main(int argc, char* argv[]) {
     };
 
     std::printf("=== LiteText Phase 1 Performance Benchmark & Release Gate (P01-P09) ===\n");
-    std::printf("Mode: %s | Idle=%ds | LeakCycles=%d x %dms | ColdCertified=%s\n",
+    std::printf("Mode: %s | Idle=%ds | LeakCycles=%d x %dms | ColdStartup=%s\n",
                 quickMode ? "QUICK" : "FULL ACCEPTANCE",
                 idleSeconds,
                 leakCycles,
                 cycleWaitMs,
-                coldStartupCertified ? "YES" : "FIRST-RUN");
+                coldStartupAttested ? "operator_attested" : "unverified");
     std::printf("OS: %s | Arch: %s | Logical Cores: %d\n\n",
                 qPrintable(QSysInfo::prettyProductName()),
                 qPrintable(QSysInfo::currentCpuArchitecture()),
@@ -77,7 +88,7 @@ int main(int argc, char* argv[]) {
     const QString exeDir = QCoreApplication::applicationDirPath();
     const QString appExe = QDir(exeDir).filePath(QStringLiteral("LiteText.exe"));
 
-    measureStartup(appExe, coldStartupCertified, recordGate);
+    measureStartup(appExe, coldStartupAttested, recordGate);
     measureAiStreaming(recordGate);
 
     QTemporaryDir tempDir;

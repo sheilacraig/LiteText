@@ -34,6 +34,7 @@ public:
     ~ScintillaDocument() override;
 
     void attachPrimaryView(ScintillaEditBase* view);
+    void setActiveView(ScintillaEditBase* view);
     void detachView(ScintillaEditBase* view);
     intptr_t nativeDocPointer() const;
     bool ensureStyleStorage();
@@ -241,6 +242,7 @@ private:
     void setLongLineMode(bool enabled);
     void refreshLongLineMode();
 
+    QPointer<ScintillaEditBase> m_primaryView;
     QPointer<ScintillaEditBase> m_view;
     QTimer m_metricsTimer;
     SerialTaskQueue m_metricsTasks;

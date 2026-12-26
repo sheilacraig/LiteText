@@ -6,9 +6,32 @@
 #include <QFile>
 #include <QScopeGuard>
 #include <QFileInfo>
+#include <QUuid>
+#include <QDebug>
 #include <algorithm>
 
 namespace litetext {
+
+static bool definitelyMissing(const QString& path);
+
+bool DraftStore::readInstancesLocked(QJsonObject& instances, QString* backupPath) const {
+    const auto path = sessionFilePath();
+    if (definitelyMissing(path)) return true;
+    bool fullyRead = false;
+    const auto root = JsonConfigStore::readObject(path, &fullyRead);
+    if (!fullyRead) return false;
+    if (root && isLiteTextV2Manifest(*root)) {
+        instances = root->value(QStringLiteral("instances")).toObject();
+        return true;
+    }
+    // 只隔离完整读出的新版清单。旧版 session.json 可能属于其他程序。
+    if (root && root->contains("app") && root->value("app").toString() != "LiteText") return false;
+    const auto backup = path + ".corrupt-" + QUuid::createUuid().toString(QUuid::Id128) + ".bak";
+    if (!QFile::rename(path, backup)) return false;
+    if (backupPath) *backupPath = backup;
+    qWarning() << "草稿清单格式损坏或版本不兼容，已保留原件和草稿正文" << backup;
+    return true;
+}
 
 static bool writeInstances(const QString& path, const QJsonObject& instances) {
     if (instances.isEmpty()) return !QFileInfo::exists(path) || QFile::remove(path);
@@ -24,7 +47,8 @@ void DraftStore::setUnrestoredDrafts(const QVector<DraftEntry>& entries) {
     m_unrestored = entries;
 }
 
-bool DraftStore::saveSession(const DraftSession& current) {
+bool DraftStore::saveSession(const DraftSession& current, QString* backupPath) {
+    if (backupPath) backupPath->clear();
     std::lock_guard<std::mutex> lock(m_mutex);
     DraftSession session = current;
     QSet<QString> seen;
@@ -60,13 +84,7 @@ bool DraftStore::saveSession(const DraftSession& current) {
     }
 
     QJsonObject instances;
-    const auto maybeRoot = JsonConfigStore::readObject(sessionFilePath());
-    if (maybeRoot && isLiteTextV2Manifest(*maybeRoot)) {
-        instances = maybeRoot->value(QStringLiteral("instances")).toObject();
-    } else if (QFileInfo::exists(sessionFilePath())) {
-        // 清单被占用、损坏或属于其他程序时不能按空会话覆盖。
-        return false;
-    }
+    if (!readInstancesLocked(instances, backupPath)) return false;
 
     QSet<QString> nextOwnedByMe;
     if (session.drafts.isEmpty()) {
@@ -176,14 +194,15 @@ static bool definitelyMissing(const QString& path) {
 #endif
 }
 
-DraftSession DraftStore::claimRecoverableSession(bool* committed, bool* legacyPending) {
+DraftSession DraftStore::claimRecoverableSession(bool* committed, bool* legacyPending, QString* backupPath) {
+    if (backupPath) backupPath->clear();
     if (legacyPending) *legacyPending = false;
     if (committed) *committed = false;
     std::lock_guard<std::mutex> lock(m_mutex);
     DraftSession claimed;
 
     // If neither modern nor legacy manifest exists, don't create directories or locks unnecessarily
-    const bool hasModern = QFileInfo::exists(sessionFilePath());
+    const bool hasModern = !definitelyMissing(sessionFilePath());
     const bool hasLegacy = QFileInfo::exists(legacySessionFilePath());
     if (!hasModern && !hasLegacy) {
         if (committed) *committed = true;
@@ -198,12 +217,8 @@ DraftSession DraftStore::claimRecoverableSession(bool* committed, bool* legacyPe
 #endif
 
     QJsonObject instances;
+    if (!readInstancesLocked(instances, backupPath)) return {};
     const bool hasManifest = QFileInfo::exists(sessionFilePath());
-    if (hasManifest) {
-        const auto maybeRoot = JsonConfigStore::readObject(sessionFilePath());
-        if (!maybeRoot || !isLiteTextV2Manifest(*maybeRoot)) return {};
-        instances = maybeRoot->value(QStringLiteral("instances")).toObject();
-    }
 
     // 旧版可能在开关暂存后为同一 ID 留下两条记录，存活的实例始终优先。
     QSet<QString> liveInstances;

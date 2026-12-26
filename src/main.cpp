@@ -24,6 +24,8 @@ int main(int argc, char* argv[]) {
     const litetext::CliOptions opts = litetext::CliOptions::parse(app.arguments());
     if (!opts.error.isEmpty()) {
         std::fprintf(stderr, "%s\n", opts.error.toUtf8().constData());
+        std::fputs("LiteText [--portable-dir DIR] [--screenshot FILE] [--bench-startup] "
+                   "[--bench-idle SECONDS] [--] [FILES...]\n", stderr);
         return 2;
     }
     if (!opts.portableDir.isEmpty()) {

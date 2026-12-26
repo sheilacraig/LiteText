@@ -186,7 +186,6 @@ void AiRequestSession::onReadyRead() {
     while (m_reply && m_reply->bytesAvailable() > 0) {
         const auto chunk = m_reply->read(64 * 1024);
         if (chunk.isEmpty()) break;
-        if (m_sawDoneMarker) continue;
         if (m_rawBuffer.size() + chunk.size() > kMaxResponseBytes) return responseTooLarge();
         m_rawBuffer += chunk;
         if (!m_checkedBom) {
@@ -198,9 +197,10 @@ void AiRequestSession::onReadyRead() {
         const int status = m_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         if (m_expectStream && status >= 200 && status < 300) processSseBuffer(false);
         if (!self || !m_active) return;
+        if (m_sawDoneMarker) break;
     }
     m_processing = false;
-    if (m_finishPending) {
+    if (m_sawDoneMarker || m_finishPending) {
         m_finishPending = false;
         onReplyFinished();
     }
@@ -274,7 +274,8 @@ void AiRequestSession::onReplyFinished() {
         m_finishPending = true;
         return;
     }
-    onReadyRead();
+    // 协议终止标记已完整到达时不再等待 HTTP 关闭，仍执行截断和空正文校验。
+    if (!m_sawDoneMarker) onReadyRead();
     if (!self || !m_active || !m_reply) return;
     m_timeoutTimer.stop();
     const int httpStatus = m_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -282,7 +283,7 @@ void AiRequestSession::onReplyFinished() {
     const QString netErrStr = m_reply->errorString();
     const QByteArray remainingRaw = m_rawBuffer;
 
-    if (netErr == QNetworkReply::NoError && m_expectStream && httpStatus >= 200 && httpStatus < 300) {
+    if (!m_sawDoneMarker && netErr == QNetworkReply::NoError && m_expectStream && httpStatus >= 200 && httpStatus < 300) {
         m_processing = true;
         processSseBuffer(true);
         if (!self || !m_active) {

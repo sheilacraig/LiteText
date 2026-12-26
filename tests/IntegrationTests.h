@@ -23,6 +23,7 @@ private slots:
     void test_large_draft_snapshot_writes_off_ui_thread_and_preserves_bytes();
     void test_close_timeout_keeps_window_open_and_ignores_late_completion();
     void test_close_prompt_tracks_document_during_save();
+    void test_close_after_conflict_or_failed_save();
     void test_close_waits_for_draft_marks_and_retries();
     void test_detach_preserves_latest_draft_marks();
     void test_save_as_draft_path_waits_asynchronously_for_old_snapshot();
@@ -51,6 +52,7 @@ private slots:
     void test_http200_sse_error_disables_replace_and_protects_text();
     void test_draft_save_as_own_draft_path_preserves_target_file();
     void test_draft_two_windows_isolation_and_manifest_failure_sync_state();
+    void test_draft_directory_cleanup_retries_independently();
     void test_find_replace_bar_reopen_replace_captures_new_selection();
     void test_redirect_never_forwards_selection_or_credentials();
     void test_ai_response_integrity_and_json_fallback();

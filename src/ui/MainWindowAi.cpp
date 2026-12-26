@@ -22,9 +22,8 @@ void MainWindow::connectAiSignals() {
     });
     connect(m_ai, &AiController::selectionProposalReady, this,
             [this](const AiRequestSnapshot& snap, const AiSettings& settings) {
-                auto* sb = ensureAiSidebar();
-                sb->show();
-                m_commands->syncAiSidebarChecked(true);
+                showAiSidebar();
+                auto* sb = m_aiSidebar;
                 auto* v = currentView();
                 sb->setActiveDocument(v ? v->document() : nullptr);
                 sb->startSelectionProposal(snap, settings);
@@ -89,11 +88,14 @@ void MainWindow::toggleAiSidebar() {
     m_commands->syncAiSidebarChecked(showNow);
 }
 
-void MainWindow::openAiChat(bool attachSelection) {
-    auto* sb = ensureAiSidebar();
-    sb->show();
+void MainWindow::showAiSidebar() {
+    ensureAiSidebar()->show();
     m_commands->syncAiSidebarChecked(true);
-    sb->focusChat(attachSelection);
+}
+
+void MainWindow::openAiChat(bool attachSelection) {
+    showAiSidebar();
+    m_aiSidebar->focusChat(attachSelection);
 }
 
 const AiSettings& MainWindow::aiSettings() const { return m_ai->settings(); }

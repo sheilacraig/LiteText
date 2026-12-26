@@ -2,7 +2,6 @@
 #include "core/document/IEditorView.h"
 #include "core/platform/ProcessMetrics.h"
 #include "ui/MainWindow.h"
-#include "ui/ai/AiSidebar.h"
 #include "ui/widgets/FindReplaceBar.h"
 
 #include <QApplication>
@@ -35,8 +34,7 @@ void BenchHooks::installIfRequested(QApplication& app, MainWindow& window, const
                 true);
         }
         window.findReplaceBar()->openReplace(QStringLiteral("晴郎"));
-        auto* sb = window.ensureAiSidebar();
-        sb->show();
+        window.showAiSidebar();
 
         const QString outPath = opts.screenshotPath;
         QObject::connect(&window, &MainWindow::firstPaintReady, &app, [&app, &window, outPath]() {
