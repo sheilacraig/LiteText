@@ -39,6 +39,7 @@ public:
     void replaceOneAction();
     void replaceAllAction();
     bool isReplacing() const { return replacingTabs() || m_orchestrator.isReplacing() || bool(m_stopPagedReplace); }
+    bool isReplacingAllTabs() const { return replacingTabs(); }
     void cancelReplacement();
     int64_t lastReplacementCount() const { return m_lastReplacementCount; }
 

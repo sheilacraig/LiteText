@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/text/ReplaceOrchestrator.h"
 #include "ui/MainWindow.h"
 #include "ui/editor/EditorTools.h"
 #include "ui/editor/ScintillaEditorView.h"
@@ -8,10 +9,13 @@
 
 #include <QCheckBox>
 #include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFile>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QScopeGuard>
+#include <QTabBar>
+#include <QTabWidget>
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
 
@@ -113,7 +117,9 @@ private slots:
         bar->replaceOneAction();
         QCOMPARE(window.currentView(), first);
         QCOMPARE(first->document()->selection().selectedBytes(), 1);
+        QCOMPARE(bar->cachedMatchCount(), 4LL);
         bar->replaceOneAction();
+        QCOMPARE(bar->cachedMatchCount(), -1LL);
         QCOMPARE(first->document()->allBytes(), QByteArray("X"));
         QCOMPARE(window.currentView(), last);
         QCOMPARE(last->document()->selection().selectedBytes(), 3);
@@ -261,8 +267,177 @@ private slots:
         QCOMPARE(second->document()->selection().startByte, 3);
         QTest::keyClick(bar, Qt::Key_Escape);
         QVERIFY(bar->isHidden());
+        QVERIFY(!bar->allTabs());
         bar->openReplace();
         QVERIFY(!bar->allTabs());
+    }
+
+    void test_all_tabs_close_resets_hidden_f3_and_tab_move_cancels_pending_work() {
+        MainWindow window(false);
+        window.show();
+        auto* first = window.currentScintillaView();
+        first->setInitialContent("foo bar foo", true);
+        auto* second = window.createNewTab({}, "foo", true);
+        window.setCurrentTabIndex(0);
+        auto* bar = window.findReplaceBar();
+        bar->openFind("foo");
+        bar->setAllTabs(true);
+        QVERIFY(bar->allTabs());
+        QTest::keyClick(bar, Qt::Key_Escape);
+        QVERIFY(bar->isHidden());
+        QVERIFY(!bar->allTabs());
+        first->setByteSelection(8, 11);
+        bar->findNextAction();
+        QCOMPARE(window.currentView(), first);
+        QCOMPARE(first->document()->selection().startByte, 0);
+
+        const auto big = QByteArray("foo\n").repeated(50000);
+        first->setInitialContent(big, true);
+        auto* tabWidget = window.findChild<QTabWidget*>();
+        QVERIFY(tabWidget && tabWidget->tabBar());
+        bar->openReplace("foo");
+        bar->setAllTabs(true);
+        bar->setReplaceText("bar");
+        bar->countMatchesAction();
+        QVERIFY(bar->isCountingInBackground());
+        tabWidget->tabBar()->moveTab(0, 1);
+        QVERIFY(!bar->isCountingInBackground());
+        QCOMPARE(bar->cachedMatchCount(), -1LL);
+        bar->countMatchesAction();
+        QTRY_COMPARE(bar->cachedMatchCount(), 50001LL);
+
+        QTemporaryDir dir;
+        QFile pagedFile(dir.filePath("paged-move.txt"));
+        QVERIFY(pagedFile.open(QIODevice::WriteOnly));
+        const auto pagedBytes = QByteArray("line\n").repeated(80000) + "NEEDLE\n";
+        QCOMPARE(pagedFile.write(pagedBytes), pagedBytes.size());
+        pagedFile.close();
+        FileLimits limits;
+        limits.forcePaged = true;
+        QVERIFY(window.openFile(pagedFile.fileName(), false, limits));
+        auto* tail = window.createNewTab({}, "NEEDLE", true);
+        window.setCurrentTabIndex(0);
+        bar->setQueryText("NEEDLE");
+        bar->findNextAction();
+        tabWidget->tabBar()->moveTab(0, 1);
+        QTest::qWait(50);
+        QCOMPARE(window.currentTabIndex(), 1);
+        bar->findNextAction();
+        QTRY_COMPARE(window.currentTabIndex(), 2);
+        QTRY_COMPARE(window.currentView()->document()->selection().selectedBytes(), 6);
+        bar->findNextAction();
+        QTRY_COMPARE(window.currentView(), tail);
+
+        window.setCurrentTabIndex(0);
+        bar->setQueryText("foo");
+        bar->replaceAllAction();
+        QVERIFY(bar->isReplacingAllTabs());
+        QVERIFY(!window.saveDocumentAs(second, dir.filePath("blocked.txt"), false));
+        QVERIFY(!window.saveDocumentAs(tail, dir.filePath("blocked2.txt"), false));
+        tabWidget->tabBar()->moveTab(0, 1);
+        QTRY_VERIFY(!bar->isReplacing());
+        QCOMPARE(first->document()->allBytes(), big);
+        QCOMPARE(second->document()->allBytes(), QByteArray("foo"));
+    }
+
+    void test_all_tabs_paged_saving_guards_destructor_safety_and_count_abort() {
+        QTemporaryDir dir;
+        QFile file(dir.filePath("saving-paged.txt"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        const auto original = QByteArray("line\n").repeated(80000) + "NEEDLE\n";
+        QCOMPARE(file.write(original), original.size());
+        file.close();
+        MainWindow window(false);
+        auto* first = window.currentView();
+        first->setInitialContent("needle", true);
+        FileLimits limits;
+        limits.forcePaged = true;
+        QVERIFY(window.openFile(file.fileName(), false, limits));
+        auto paged = window.currentScintillaView()->scintillaDocument();
+        QVERIFY(paged->isPaged() && !paged->allBytes().contains("NEEDLE"));
+        window.setCurrentTabIndex(0);
+        first->setByteSelection(0, 6);
+        paged->lockPagedSave(true);
+        const auto unlock = qScopeGuard([&]() { paged->lockPagedSave(false); });
+        auto* bar = window.findReplaceBar();
+        bar->openReplace("needle");
+        bar->setMatchCase(false);
+        bar->setAllTabs(true);
+        bar->setReplaceText("hit");
+        bar->findNextAction();
+        QTRY_COMPARE(window.currentTabIndex(), 1);
+        QVERIFY(bar->matchStatusText().contains(QStringLiteral("正在保存")));
+        window.setCurrentTabIndex(0);
+        bar->replaceAllAction();
+        QTRY_VERIFY(!bar->isReplacing());
+        QCOMPARE(bar->lastReplacementCount(), 1LL);
+        QVERIFY(bar->matchStatusText().contains(QStringLiteral("正在保存")));
+        QVERIFY(!bar->matchStatusText().contains(QStringLiteral("只读")));
+        QCOMPARE(first->document()->allBytes(), QByteArray("hit"));
+        first->document()->undo();
+        paged->lockPagedSave(false);
+
+        const auto large = QByteArray("foo\n").repeated(50000);
+        first->setInitialContent("foo", true);
+        auto* extra = window.createNewTab({}, large, true);
+        window.setCurrentTabIndex(0);
+        {
+            auto detached = std::make_unique<FindReplaceBar>(nullptr, &window);
+            QSignalSpy interrupted(detached.get(), &FindReplaceBar::tabReplacementInterrupted);
+            QEventLoop loop;
+            QObject::connect(window.scintillaViewAt(0), &ScintillaEditorView::documentStateChanged, &loop, [&]() {
+                if (first->document()->allBytes() == QByteArray("bar")) loop.quit();
+            });
+            detached->setTargetView(first);
+            detached->openReplace("foo");
+            detached->setAllTabs(true);
+            detached->setReplaceText("bar");
+            detached->replaceAllAction();
+            if (first->document()->allBytes() != QByteArray("bar")) loop.exec();
+            QCOMPARE(first->document()->allBytes(), QByteArray("bar"));
+            QVERIFY(detached->isReplacingAllTabs());
+            detached.reset();
+            QCOMPARE(interrupted.count(), 0);
+        }
+        QVERIFY(!extra->document()->isApplyingReplacement());
+        QCOMPARE(extra->document()->allBytes(), large);
+
+        struct ShortReadDoc final : IDocument {
+            uint64_t docId() const override { return 999999; }
+            uint64_t contentVersion() const override { return 1; }
+            TextLanguage languageSelection() const override { return TextLanguage::PlainText; }
+            TextLanguage effectiveLanguage() const override { return TextLanguage::PlainText; }
+            void setLanguage(TextLanguage) override {}
+            QString filePath() const override { return {}; }
+            QString displayName() const override { return QStringLiteral("short"); }
+            EncodingInfo encoding() const override { return {}; }
+            bool isModified() const override { return false; }
+            bool isReadOnly() const override { return false; }
+            int64_t byteLength() const override { return 64; }
+            int64_t lineCount() const override { return 1; }
+            QByteArray readRange(int64_t, int64_t) const override { return {}; }
+            QByteArray lineBytes(int64_t) const override { return {}; }
+            SelectionRange selection() const override { return {}; }
+            bool replaceRange(int64_t, int64_t, const QByteArray&, uint64_t) override { return false; }
+            void beginUndoAction() override {}
+            void endUndoAction() override {}
+            bool canUndo() const override { return false; }
+            bool canRedo() const override { return false; }
+            void undo() override {}
+            void redo() override {}
+        } shortDoc;
+        ReplaceOrchestrator orchestrator;
+        QSignalSpy countDone(&orchestrator, &ReplaceOrchestrator::countFinished);
+        MatchCountRequest req;
+        req.docId = shortDoc.docId();
+        req.docVersion = shortDoc.contentVersion();
+        req.query = QStringLiteral("foo");
+        orchestrator.start(&shortDoc, nullptr, std::move(req), shortDoc.byteLength());
+        QTRY_COMPARE(countDone.count(), 1);
+        const auto res = countDone.first().first().value<MatchCountResult>();
+        QVERIFY(res.cancelled);
+        QVERIFY(!res.error.isEmpty());
+        QCOMPARE(orchestrator.phase(), ReplaceOrchestrator::Phase::Idle);
     }
 
     void test_highlights_remain_visible_with_find_focus_and_both_themes() {

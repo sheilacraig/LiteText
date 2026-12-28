@@ -17,6 +17,7 @@
 #include <QPushButton>
 #include <QSplitter>
 #include <QStatusBar>
+#include <QTabBar>
 #include <QTabWidget>
 #include <QTimer>
 #include <QToolBar>
@@ -144,6 +145,9 @@ void MainWindow::connectDocumentSignals() {
     });
     connect(m_tabs, &QTabWidget::tabCloseRequested, this, [this](int idx) {
         closeTab(idx, true);
+    });
+    connect(m_tabs->tabBar(), &QTabBar::tabMoved, this, [this](int, int) {
+        m_findBar->onTabsChanged();
     });
     connect(m_tabs, &QTabWidget::currentChanged, this, [this](int) {
         m_findBar->cancelReplacement();

@@ -84,10 +84,12 @@ void FindReplaceBar::onReplaceOneClicked() {
     const ReplaceOneResult rep = searchable->replaceCurrentSelection(
         m_findEdit->text(), m_replaceEdit->text(), opts);
 
-    if (rep.replaced && selectionOnly() && m_scopeEnd>=m_scopeStart)
-        m_scopeEnd+=rep.insertedBytes-rep.matchedBytes;
-    invalidateCache();
-    refreshMatchStatus();
+    if (rep.replaced) {
+        if (selectionOnly() && m_scopeEnd >= m_scopeStart)
+            m_scopeEnd += rep.insertedBytes - rep.matchedBytes;
+        invalidateCache();
+        refreshMatchStatus();
+    }
     navigate(true, true);
 }
 

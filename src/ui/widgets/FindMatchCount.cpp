@@ -21,7 +21,7 @@ FindReplaceBar::MatchCacheKey FindReplaceBar::buildCacheKey() const {
             auto* doc = view ? dynamic_cast<ScintillaDocument*>(view->document()) : nullptr;
             if (!doc || seen.contains(doc->docId())) continue;
             seen.insert(doc->docId());
-            key.tabs.append({doc, doc->contentVersion(), doc->isReadOnly()});
+            key.tabs.append({doc, doc->contentVersion(), doc->isUserReadOnly()});
         }
     } else if (m_view && m_view->document()) {
         key.docId = m_view->document()->docId();
@@ -39,10 +39,10 @@ void FindReplaceBar::invalidateCache() {
     if (m_tabBatch && !m_tabBatch->replacing) m_tabBatch.reset();
     if (m_stopCount) *m_stopCount=true;
     m_stopCount.reset();
-    m_orchestrator.cancel();
     m_cacheValid = false;
     m_countingInBackground = false;
     m_cachedTotalMatches = -1;
+    m_orchestrator.cancel();
     updateMatchLabels();
 }
 
@@ -134,7 +134,7 @@ void FindReplaceBar::dispatchMatchCount(bool replacing) {
             if (file) *count=file->search(query.toUtf8(),0,true,cs,true,*stop).count;
         },[this,stop,count,key](bool ok) {
             if (*stop) return;
-            if (m_tabBatch) {
+            if (m_tabBatch && !m_tabBatch->replacing) {
                 completeTab(*count, ok && *count >= 0 ? QString() : tr("文件读取失败，无法完成统计"));
                 return;
             }
@@ -152,16 +152,29 @@ void FindReplaceBar::dispatchMatchCount(bool replacing) {
 }
 
 void FindReplaceBar::onAsyncCountFinished(const MatchCountResult& result) {
-    if (m_tabBatch) {
-        completeTab(result.totalMatches, result.error);
+    if (m_tabBatch && !m_tabBatch->replacing) {
+        if (result.cancelled && result.error.isEmpty()) {
+            invalidateCache();
+            updatePreviewLabel();
+        } else {
+            completeTab(result.totalMatches, result.error);
+        }
         return;
     }
     auto* doc = m_view ? m_view->document() : nullptr;
-    if (!m_countingInBackground || !(m_cacheKey == buildCacheKey()) || !doc ||
+    if (!m_countingInBackground) return;
+    if (result.cancelled) {
+        invalidateCache();
+        updatePreviewLabel();
+        if (!result.error.isEmpty()) setStatusMessage(result.error);
+        return;
+    }
+    if (!(m_cacheKey == buildCacheKey()) || !doc ||
         doc->docId() != result.docId || doc->contentVersion() != result.docVersion) return;
     m_countingInBackground = false;
     if (!result.error.isEmpty()) {
         invalidateCache();
+        updatePreviewLabel();
         setStatusMessage(result.error);
         return;
     }

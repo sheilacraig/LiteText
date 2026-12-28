@@ -7,7 +7,7 @@
 namespace litetext {
 
 void FindReplaceBar::onTabsChanged() {
-    if (!allTabs()) return;
+    if (!allTabs() && !m_tabBatch) return;
     cancelTabSearch();
     if (replacingTabs()) {
         cancelReplacement();
@@ -90,6 +90,10 @@ void FindReplaceBar::showTabMatch(int index, int64_t start, int64_t end) {
     setStatusMessage({});
     const auto offset = m_editor->pageStart();
     if (m_editor->isPaged() && (start < offset || end > offset + m_editor->byteLength())) {
+        if (m_editor->isPagedSaving()) {
+            setStatusMessage(tr("%1 正在保存，无法切换分段").arg(m_editor->displayName()));
+            return;
+        }
         m_editor->navigate(ScintillaDocument::PageAction::NextMatch, start, {}, true, 0, {start, end});
         return;
     }
@@ -122,6 +126,8 @@ void FindReplaceBar::advanceTabBatch() {
         auto* doc = target.doc.data();
         if (!doc || target.version != doc->contentVersion())
             return finishTabBatch(tr("文档已变化，操作已停止"));
+        if (batch.replacing && doc->isPagedSaving())
+            return finishTabBatch(tr("%1：正在保存，操作已停止").arg(doc->displayName()));
         if (batch.replacing && (target.readOnly || doc->isReadOnly())) {
             ++batch.skipped;
             ++batch.index;

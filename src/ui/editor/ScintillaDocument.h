@@ -64,6 +64,7 @@ public:
     bool restorePage(qint64 offset);
     bool isModified() const override;
     bool isReadOnly() const override;
+    bool isPagedSaving() const { return m_pages && m_pages->saving; }
     bool isUserReadOnly() const { return m_pages && m_pages->saving ? m_pages->readOnly : isReadOnly(); }
     bool isApplyingReplacement() const override { return m_replacing; }
     bool usesLongLineMode() const override { return m_longLineMode; }

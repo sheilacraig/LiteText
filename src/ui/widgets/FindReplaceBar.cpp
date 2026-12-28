@@ -157,6 +157,8 @@ FindReplaceBar::~FindReplaceBar() {
     m_pagedProgressTimer.stop();
     if (m_stopCount) *m_stopCount=true;
     if (m_stopPagedReplace) *m_stopPagedReplace=true;
+    m_tabBatch.reset();
+    m_orchestrator.disconnect(this);
     m_orchestrator.cancel();
 }
 
@@ -393,6 +395,11 @@ void FindReplaceBar::hideEvent(QHideEvent* event) {
     if (m_view) m_view->setSearchHighlights({}, {});
     if (isReplacing()) requestCancellation();
     else invalidateCache();
+    if (!event->spontaneous() && isHidden()) {
+        const QSignalBlocker blocker(m_allTabsCheck);
+        m_allTabsCheck->setChecked(false);
+        if (!isReplacing()) m_replaceAllBtn->setText(tr("全部替换"));
+    }
     QWidget::hideEvent(event);
 }
 

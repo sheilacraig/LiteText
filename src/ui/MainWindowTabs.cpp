@@ -210,7 +210,8 @@ bool MainWindow::closeTab(int index, bool interactive) {
         statusBar()->showMessage(tr("请先取消固定，再关闭标签。"), 3000);
         return false;
     }
-    if (index == currentTabIndex() || m_findBar->allTabs()) m_findBar->cancelReplacement();
+    if (index == currentTabIndex() || m_findBar->allTabs() || m_findBar->isReplacingAllTabs())
+        m_findBar->cancelReplacement();
     if (index == currentTabIndex()) m_tools->cancelTextJob();
     auto* view = viewAt(index);
     if (view && view->document() && view->document()->isApplyingReplacement()) {
@@ -229,7 +230,8 @@ bool MainWindow::saveCurrentDocument(bool interactive) {
 }
 
 bool MainWindow::saveDocumentAs(IEditorView* view, const QString& explicitPath, bool interactive) {
-    if (view == currentView() && m_findBar->isReplacing()) {
+    if (m_findBar->isReplacing() &&
+        (view == currentView() || m_findBar->allTabs() || m_findBar->isReplacingAllTabs())) {
         statusBar()->showMessage(QStringLiteral("正在替换，请等替换完成或取消后再保存"), 3000);
         return false;
     }

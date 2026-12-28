@@ -39,7 +39,8 @@ void ReplaceOrchestrator::start(IDocument* document, ISearchableDocument* search
     auto destroyed = [this] {
         m_document = nullptr;
         m_searchable = nullptr;
-        cancel();
+        if (m_phase != Phase::Idle)
+            finish(false, isReplacing() ? tr("已取消替换，正文未改动") : tr("文档已变化，操作已停止"));
     };
     auto* owner = dynamic_cast<QObject*>(document);
     auto* searchOwner = dynamic_cast<QObject*>(searchable);
@@ -81,11 +82,15 @@ void ReplaceOrchestrator::requestCancellation() {
 }
 
 void ReplaceOrchestrator::cancel() {
-    if (m_phase != Phase::Idle) finish(false, tr("已取消替换，正文未改动"));
+    if (m_phase != Phase::Idle)
+        finish(false, isReplacing() ? tr("已取消替换，正文未改动") : QString());
 }
 
 void ReplaceOrchestrator::finish(bool commit, const QString& message, bool noMatches) {
     const bool replacing = isReplacing();
+    const bool counting = m_phase != Phase::Idle && !replacing;
+    const auto docId = m_docId;
+    const auto version = m_version;
     QPointer<ReplaceOrchestrator> self(this);
     auto* target = isApplying() ? m_searchable : nullptr;
     const SearchScope scope{m_selectionOnly, m_snapshot.scopeStartOffset, m_scopeEnd + (commit ? m_shift : 0)};
@@ -107,13 +112,22 @@ void ReplaceOrchestrator::finish(bool commit, const QString& message, bool noMat
     m_replacement = false;
     if (target) target->finishReplacement(commit, scope);
     if (self && generation == m_generation) emit phaseChanged(Phase::Idle);
-    if (self && replacing) emit replacementFinished(commit, count, growth, message, noMatches);
+    if (self && replacing) {
+        emit replacementFinished(commit, count, growth, message, noMatches);
+    } else if (self && counting && !message.isEmpty()) {
+        MatchCountResult aborted;
+        aborted.docId = docId;
+        aborted.docVersion = version;
+        aborted.error = message;
+        aborted.cancelled = true;
+        emit countFinished(aborted);
+    }
 }
 
 void ReplaceOrchestrator::advanceTask() {
     if (m_phase == Phase::Idle) return;
     if (!targetIsCurrent()) {
-        cancel();
+        finish(false, isReplacing() ? tr("已取消替换，正文未改动") : tr("文档已变化，操作已停止"));
         return;
     }
     QPointer<ReplaceOrchestrator> self(this);
@@ -184,7 +198,7 @@ void ReplaceOrchestrator::advanceTask() {
 void ReplaceOrchestrator::acceptPlan(const MatchCountResult& result) {
     if (m_phase != Phase::Planning || result.cancelled || result.jobId != m_jobId) return;
     if (!targetIsCurrent()) {
-        cancel();
+        finish(false, isReplacing() ? tr("已取消替换，正文未改动") : tr("文档已变化，操作已停止"));
         return;
     }
     QPointer<ReplaceOrchestrator> self(this);
