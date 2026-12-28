@@ -62,7 +62,7 @@ public:
         qint64 start = -1, end = -1, count = 0;
     };
     Match search(const QByteArray& needle, qint64 origin, bool forward, bool matchCase,
-                 bool countOnly, const std::atomic<bool>& stop) const;
+                 bool countOnly, const std::atomic<bool>& stop, bool wrap = true) const;
     QPair<qint64,qint64> lineBounds(qint64 position, const std::atomic<bool>& stop) const;
     qint64 find(const QByteArray& needle, qint64 start, bool forward, const std::atomic<bool>& stop) const;
     bool writeDiff(const QString& target) const;

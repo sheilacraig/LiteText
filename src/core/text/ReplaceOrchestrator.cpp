@@ -84,7 +84,7 @@ void ReplaceOrchestrator::cancel() {
     if (m_phase != Phase::Idle) finish(false, tr("已取消替换，正文未改动"));
 }
 
-void ReplaceOrchestrator::finish(bool commit, const QString& message) {
+void ReplaceOrchestrator::finish(bool commit, const QString& message, bool noMatches) {
     const bool replacing = isReplacing();
     QPointer<ReplaceOrchestrator> self(this);
     auto* target = isApplying() ? m_searchable : nullptr;
@@ -107,7 +107,7 @@ void ReplaceOrchestrator::finish(bool commit, const QString& message) {
     m_replacement = false;
     if (target) target->finishReplacement(commit, scope);
     if (self && generation == m_generation) emit phaseChanged(Phase::Idle);
-    if (self && replacing) emit replacementFinished(commit, count, growth, message);
+    if (self && replacing) emit replacementFinished(commit, count, growth, message, noMatches);
 }
 
 void ReplaceOrchestrator::advanceTask() {
@@ -199,7 +199,7 @@ void ReplaceOrchestrator::acceptPlan(const MatchCountResult& result) {
     } else if (result.growth > FileLimits::regularBytes - m_document->byteLength()) {
         finish(false, tr("替换后文档超过 100 MB，请缩小范围"));
     } else if (result.blocks.isEmpty()) {
-        finish(false, tr("无匹配项"));
+        finish(false, tr("无匹配项"), true);
     } else {
         auto* target = m_searchable;
         QPointer<QObject> owner(dynamic_cast<QObject*>(target));

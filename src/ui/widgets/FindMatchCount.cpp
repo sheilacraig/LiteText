@@ -1,4 +1,5 @@
 #include "FindReplaceBar.h"
+#include "app/IEditorHost.h"
 #include "core/document/IPagedDocument.h"
 #include "ui/editor/ScintillaDocument.h"
 #include "core/document/IEditorView.h"
@@ -6,13 +7,23 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QSet>
 #include <algorithm>
 
 namespace litetext {
 
 FindReplaceBar::MatchCacheKey FindReplaceBar::buildCacheKey() const {
     MatchCacheKey key;
-    if (m_view && m_view->document()) {
+    if (allTabs()) {
+        QSet<uint64_t> seen;
+        for (int i = 0; i < m_host->tabCount(); ++i) {
+            auto* view = m_host->viewAt(i);
+            auto* doc = view ? dynamic_cast<ScintillaDocument*>(view->document()) : nullptr;
+            if (!doc || seen.contains(doc->docId())) continue;
+            seen.insert(doc->docId());
+            key.tabs.append({doc, doc->contentVersion(), doc->isReadOnly()});
+        }
+    } else if (m_view && m_view->document()) {
         key.docId = m_view->document()->docId();
         key.docVersion = m_view->document()->contentVersion();
     }
@@ -25,6 +36,7 @@ FindReplaceBar::MatchCacheKey FindReplaceBar::buildCacheKey() const {
 }
 
 void FindReplaceBar::invalidateCache() {
+    if (m_tabBatch && !m_tabBatch->replacing) m_tabBatch.reset();
     if (m_stopCount) *m_stopCount=true;
     m_stopCount.reset();
     m_orchestrator.cancel();
@@ -69,19 +81,26 @@ void FindReplaceBar::countMatchesAction() {
     }
     invalidateCache();
     setStatusMessage({});
-    dispatchMatchCount();
+    if (allTabs()) startTabBatch(false);
+    else dispatchMatchCount();
     updateMatchLabels();
     updatePreviewLabel();
 }
 
 void FindReplaceBar::dispatchMatchCount(bool replacing) {
     auto* doc = m_view ? m_view->document() : nullptr;
+    auto* searchable = m_view ? m_view->searchableDocument() : nullptr;
+    if (m_tabBatch) {
+        auto* target = m_cacheKey.tabs.at(m_tabBatch->index).doc.data();
+        doc = target;
+        searchable = target;
+    }
     if (!doc || m_findEdit->text().isEmpty() || (isHidden() && !replacing)) {
         m_countingInBackground = false;
         return;
     }
 
-    const MatchCacheKey key = buildCacheKey();
+    const MatchCacheKey key = m_tabBatch ? m_cacheKey : buildCacheKey();
     const int64_t totalLen = doc->byteLength();
     int64_t rangeStart = 0;
     int64_t rangeEnd = totalLen;
@@ -90,19 +109,20 @@ void FindReplaceBar::dispatchMatchCount(bool replacing) {
         rangeEnd = std::clamp<int64_t>(m_scopeEnd >= 0 ? m_scopeEnd : 0, rangeStart, totalLen);
     }
 
-    const SelectionRange sel = doc->selection();
     MatchCountRequest req;
-    req.docId = key.docId;
-    req.docVersion = key.docVersion;
+    req.docId = doc->docId();
+    req.docVersion = doc->contentVersion();
     req.scopeStartOffset = rangeStart;
     if (replacing) req.replacement = replaceText().toUtf8();
     req.query = key.query;
     req.matchCase = key.matchCase;
-    req.currentSelStart = sel.startByte;
-    req.currentSelEnd = sel.endByte;
-
-    m_cacheKey = key;
-    ++m_scanDispatchCount;
+    if (!m_tabBatch) {
+        const SelectionRange sel = doc->selection();
+        req.currentSelStart = sel.startByte;
+        req.currentSelEnd = sel.endByte;
+        m_cacheKey = key;
+        ++m_scanDispatchCount;
+    }
     m_countingInBackground = !replacing;
     m_cacheValid = false;
     if (!replacing && doc->isPaged() && !key.selectionOnly) {
@@ -110,10 +130,15 @@ void FindReplaceBar::dispatchMatchCount(bool replacing) {
         const auto file = paged ? paged->pagedSnapshot() : nullptr;
         auto stop=m_stopCount=std::make_shared<std::atomic<bool>>(false);
         auto count=std::make_shared<qint64>(-1);
-        m_fileCounts.submit([file,stop,count,key] {
-            if (file) *count=file->search(key.query.toUtf8(),0,true,key.matchCase,true,*stop).count;
+        m_fileCounts.submit([file,stop,count,query=key.query,cs=key.matchCase] {
+            if (file) *count=file->search(query.toUtf8(),0,true,cs,true,*stop).count;
         },[this,stop,count,key](bool ok) {
-            if (*stop || !(key==buildCacheKey())) return;
+            if (*stop) return;
+            if (m_tabBatch) {
+                completeTab(*count, ok && *count >= 0 ? QString() : tr("文件读取失败，无法完成统计"));
+                return;
+            }
+            if (!(key==buildCacheKey())) return;
             m_countingInBackground=false;
             m_cacheValid=ok && *count>=0;
             m_cachedTotalMatches=*count;
@@ -123,10 +148,14 @@ void FindReplaceBar::dispatchMatchCount(bool replacing) {
         });
         return;
     }
-    m_orchestrator.start(doc, m_view->searchableDocument(), std::move(req), rangeEnd, key.selectionOnly);
+    m_orchestrator.start(doc, searchable, std::move(req), rangeEnd, key.selectionOnly);
 }
 
 void FindReplaceBar::onAsyncCountFinished(const MatchCountResult& result) {
+    if (m_tabBatch) {
+        completeTab(result.totalMatches, result.error);
+        return;
+    }
     auto* doc = m_view ? m_view->document() : nullptr;
     if (!m_countingInBackground || !(m_cacheKey == buildCacheKey()) || !doc ||
         doc->docId() != result.docId || doc->contentVersion() != result.docVersion) return;
@@ -148,18 +177,22 @@ void FindReplaceBar::updateMatchLabels() {
 }
 
 void FindReplaceBar::updatePreviewLabel() {
-    const bool paged=m_editor && m_editor->isPaged() && !selectionOnly();
-    if (!isReplacing()) m_replaceAllBtn->setText(tr("全部替换"));
+    const bool paged=m_editor && m_editor->isPaged() && !selectionOnly() && !allTabs();
+    if (!isReplacing()) m_replaceAllBtn->setText(allTabs() ? tr("替换全部标签页") : tr("全部替换"));
     if (m_replaceRow->isHidden() || m_findEdit->text().isEmpty()) {
         m_previewLabel->clear();
         return;
     }
-    const QString scopeText = m_selectionOnlyCheck->isChecked() ? tr("选区内") : tr("全文");
+    const QString scopeText = allTabs() ? tr("全部标签页") : selectionOnly() ? tr("选区内") : tr("全文");
     if (m_countingInBackground) {
         m_previewLabel->setText(tr("预览：正在后台统计%1匹配数...").arg(scopeText));
         return;
     }
-    if (!m_cacheValid) {
+    if (allTabs()) {
+        m_previewLabel->setText(m_cacheValid
+            ? tr("全部标签页共匹配 %1 处，替换时跳过只读页").arg(m_cachedTotalMatches)
+            : tr("全部标签页 · 跳过只读页 · 各页可单独撤销"));
+    } else if (!m_cacheValid) {
         m_previewLabel->setText(paged
             ? tr("预览：全文「%1」→「%2」（大文件全文替换，点击计数查看匹配数）")
                 .arg(queryText().left(16), replaceText().left(16))

@@ -10,13 +10,14 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QVBoxLayout>
 #include <algorithm>
 
 namespace litetext {
 
-FindReplaceBar::FindReplaceBar(QWidget* parent)
-    : QWidget(parent), m_orchestrator(this) {
+FindReplaceBar::FindReplaceBar(QWidget* parent, IEditorHost* host)
+    : QWidget(parent), m_host(host), m_orchestrator(this) {
     setAttribute(Qt::WA_StyledBackground);
     setObjectName(QStringLiteral("FindReplaceBar"));
 
@@ -42,6 +43,10 @@ FindReplaceBar::FindReplaceBar(QWidget* parent)
     m_caseCheck = new QCheckBox(tr("区分大小写"), this);
     m_caseCheck->setChecked(true);
     m_selectionOnlyCheck = new QCheckBox(tr("仅选区"), this);
+    m_allTabsCheck = new QCheckBox(tr("全部标签页"), this);
+    m_allTabsCheck->setObjectName(QStringLiteral("findAllTabs"));
+    m_allTabsCheck->setVisible(m_host != nullptr);
+    m_allTabsCheck->setToolTip(tr("按标签顺序循环查找。替换时跳过只读页，可在各页分别撤销。"));
 
     m_matchCountLabel = new QLabel(this);
     m_matchCountLabel->hide();
@@ -56,6 +61,7 @@ FindReplaceBar::FindReplaceBar(QWidget* parent)
     findRow->addWidget(m_countBtn);
     findRow->addWidget(m_caseCheck);
     findRow->addWidget(m_selectionOnlyCheck);
+    findRow->addWidget(m_allTabsCheck);
     findRow->addWidget(m_closeBtn);
     mainLayout->addLayout(findRow);
 
@@ -84,6 +90,7 @@ FindReplaceBar::FindReplaceBar(QWidget* parent)
     mainLayout->addWidget(m_matchCountLabel);
 
     m_matchCountLabel->setTextFormat(Qt::PlainText);
+    m_matchCountLabel->setWordWrap(true);
     m_previewLabel->setTextFormat(Qt::PlainText);
     applyTheme();
     connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, &FindReplaceBar::applyTheme);
@@ -98,7 +105,11 @@ FindReplaceBar::FindReplaceBar(QWidget* parent)
         setStatusMessage(tr("正在替换 %1%").arg(percent));
     });
     connect(&m_orchestrator, &ReplaceOrchestrator::replacementFinished, this,
-            [this](bool committed, int64_t count, int64_t growth, const QString& message) {
+            [this](bool committed, int64_t count, int64_t growth, const QString& message, bool noMatches) {
+        if (replacingTabs()) {
+            completeTab(count, committed || noMatches ? QString() : message);
+            return;
+        }
         if (committed && selectionOnly()) m_scopeEnd += growth;
         m_lastReplacementCount = count;
         invalidateCache();
@@ -114,6 +125,14 @@ FindReplaceBar::FindReplaceBar(QWidget* parent)
     connect(m_replaceEdit, &QLineEdit::returnPressed, this, &FindReplaceBar::onReplaceOneClicked);
     connect(m_caseCheck, &QCheckBox::toggled, this, &FindReplaceBar::onFindCriteriaChanged);
     connect(m_selectionOnlyCheck, &QCheckBox::toggled, this, &FindReplaceBar::onSelectionOnlyToggled);
+    connect(m_allTabsCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        if (checked) {
+            const QSignalBlocker blocker(m_selectionOnlyCheck);
+            setSelectionOnly(false);
+            m_scopeStart = m_scopeEnd = -1;
+        }
+        onFindCriteriaChanged();
+    });
     connect(m_prevBtn, &QPushButton::clicked, this, &FindReplaceBar::findPreviousAction);
     connect(m_nextBtn, &QPushButton::clicked, this, &FindReplaceBar::findNextAction);
     connect(m_countBtn, &QPushButton::clicked, this, &FindReplaceBar::countMatchesAction);
@@ -134,6 +153,7 @@ FindReplaceBar::FindReplaceBar(QWidget* parent)
 }
 
 FindReplaceBar::~FindReplaceBar() {
+    cancelTabSearch();
     m_pagedProgressTimer.stop();
     if (m_stopCount) *m_stopCount=true;
     if (m_stopPagedReplace) *m_stopPagedReplace=true;
@@ -159,16 +179,21 @@ bool FindReplaceBar::matchCase() const { return m_caseCheck->isChecked(); }
 void FindReplaceBar::setMatchCase(bool enabled) { m_caseCheck->setChecked(enabled); }
 bool FindReplaceBar::selectionOnly() const { return m_selectionOnlyCheck->isChecked(); }
 void FindReplaceBar::setSelectionOnly(bool enabled) { m_selectionOnlyCheck->setChecked(enabled); }
+bool FindReplaceBar::allTabs() const { return m_host && m_allTabsCheck->isChecked(); }
+void FindReplaceBar::setAllTabs(bool enabled) { m_allTabsCheck->setChecked(enabled && m_host); }
 QString FindReplaceBar::matchStatusText() const { return m_matchCountLabel->text(); }
 QString FindReplaceBar::previewStatusText() const { return m_previewLabel->text(); }
 
 void FindReplaceBar::setStatusMessage(const QString& message) {
-    m_matchCountLabel->setText(message);
+    m_matchCountLabel->setText(replacingTabs() && !message.isEmpty()
+        ? tr("标签页 %1/%2 · %3").arg(m_tabBatch->index + 1).arg(m_cacheKey.tabs.size()).arg(message)
+        : message);
     m_matchCountLabel->setVisible(!message.isEmpty());
 }
 
 void FindReplaceBar::setTargetView(IEditorView* view) {
     if (m_view == view) return;
+    cancelTabSearch();
     cancelReplacement();
     if (m_view) m_view->setSearchHighlights({}, {});
     if (m_editor) m_editor->cancelFileSearch();
@@ -185,7 +210,7 @@ void FindReplaceBar::setTargetView(IEditorView* view) {
     m_hasSplice = false;
     m_scopeStart = -1;
     m_scopeEnd = -1;
-    invalidateCache();
+    if (!allTabs()) invalidateCache();
     if (!isHidden()) {
         if (m_selectionOnlyCheck->isChecked()) {
             captureSelectionScope();
@@ -212,12 +237,20 @@ void FindReplaceBar::onTextSpliced(IEditorView* view, int64_t pos, int64_t remov
 }
 
 void FindReplaceBar::onDocumentChanged(IEditorView* view) {
-    if (!view || view != m_view || !view->document()) return;
+    if (!view || !view->document()) return;
+    if (allTabs() && !replacingTabs() && (m_cacheValid || m_countingInBackground) &&
+        !(m_cacheKey == buildCacheKey())) {
+        invalidateCache();
+        updatePreviewLabel();
+    }
+    if (view != m_view) return;
     const auto version = view->document()->viewVersion();
     if (version == m_viewVersion) return;
     m_viewVersion = version;
     const bool navigated = m_contentVersion == view->document()->contentVersion();
     m_contentVersion = view->document()->contentVersion();
+    if (replacingTabs()) return;
+    cancelTabSearch();
     if (navigated && !selectionOnly()) {
         if (!isHidden()) refreshMatchStatus();
         return;
@@ -232,6 +265,7 @@ void FindReplaceBar::onDocumentChanged(IEditorView* view) {
 
 void FindReplaceBar::openFind(const QString& initialQuery) {
     cancelReplacement();
+    if (isHidden()) setAllTabs(false);
     m_replaceRow->setVisible(false);
     if (!initialQuery.isEmpty() && !initialQuery.contains(QLatin1Char('\n'))) {
         m_findEdit->setText(initialQuery);
@@ -248,6 +282,7 @@ void FindReplaceBar::openFind(const QString& initialQuery) {
 
 void FindReplaceBar::openReplace(const QString& initialQuery) {
     cancelReplacement();
+    if (isHidden()) setAllTabs(false);
     m_replaceRow->setVisible(true);
     if (!initialQuery.isEmpty() && !initialQuery.contains(QLatin1Char('\n'))) {
         m_findEdit->setText(initialQuery);
@@ -286,6 +321,8 @@ void FindReplaceBar::captureSelectionScope() {
 
 void FindReplaceBar::onSelectionOnlyToggled(bool checked) {
     if (checked) {
+        const QSignalBlocker blocker(m_allTabsCheck);
+        setAllTabs(false);
         captureSelectionScope();
     } else {
         m_scopeStart = -1;
@@ -295,6 +332,7 @@ void FindReplaceBar::onSelectionOnlyToggled(bool checked) {
 }
 
 void FindReplaceBar::onFindCriteriaChanged() {
+    cancelTabSearch();
     if (m_editor) m_editor->cancelFileSearch();
     cancelReplacement();
     invalidateCache();
@@ -314,8 +352,14 @@ void FindReplaceBar::findNextAction() { navigate(true); }
 
 void FindReplaceBar::findPreviousAction() { navigate(false); }
 
-void FindReplaceBar::navigate(bool forward) {
+void FindReplaceBar::navigate(bool forward, bool writableOnly) {
     if (isReplacing() || !m_view || queryText().isEmpty()) return;
+    if (allTabs()) {
+        cancelTabSearch();
+        if (m_editor) m_editor->cancelFileSearch();
+        setStatusMessage({});
+        return navigateTabs(forward, writableOnly);
+    }
     auto* searchable = m_view->searchableDocument();
     if (!searchable) return;
     SearchOptions options;
@@ -344,6 +388,7 @@ void FindReplaceBar::keyPressEvent(QKeyEvent* event) {
 }
 
 void FindReplaceBar::hideEvent(QHideEvent* event) {
+    cancelTabSearch();
     if (m_editor) m_editor->cancelFileSearch();
     if (m_view) m_view->setSearchHighlights({}, {});
     if (isReplacing()) requestCancellation();

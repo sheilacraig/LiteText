@@ -1,14 +1,18 @@
 #pragma once
 
 #include "ui/MainWindow.h"
+#include "ui/editor/EditorTools.h"
 #include "ui/editor/ScintillaEditorView.h"
 #include "ui/theme/ThemeManager.h"
 #include "ui/widgets/FindReplaceBar.h"
 
+#include <QCheckBox>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QScopeGuard>
+#include <QTemporaryDir>
 #include <QtTest/QtTest>
 
 namespace litetext {
@@ -26,6 +30,241 @@ private:
     }
 
 private slots:
+    void test_all_tabs_scope_navigation_and_count() {
+        MainWindow window(false);
+        window.show();
+        auto* first = window.currentScintillaView();
+        first->setInitialContent("foo foo", true);
+        auto* miss = window.createNewTab({}, "other", true);
+        miss->setByteSelection(1, 4);
+        auto* last = window.createNewTab({}, "a FOO foo", true);
+        last->setByteSelection(9, 9);
+        window.setCurrentTabIndex(0);
+        first->setByteSelection(4, 7);
+        auto* bar = window.findReplaceBar();
+        bar->openFind("foo");
+        auto* box = bar->findChild<QCheckBox*>("findAllTabs");
+        QVERIFY(box && box->isVisible() && !box->isChecked());
+        bar->findNextAction();
+        QCOMPARE(window.currentTabIndex(), 0);
+        QCOMPARE(first->document()->selection().startByte, 0);
+        bar->setSelectionOnly(true);
+        box->click();
+        QVERIFY(bar->allTabs() && !bar->selectionOnly());
+        bar->setSelectionOnly(true);
+        QVERIFY(!bar->allTabs() && bar->selectionOnly());
+        bar->setAllTabs(true);
+        bar->setMatchCase(false);
+        bar->countMatchesAction();
+        QTRY_COMPARE(bar->cachedMatchCount(), 4LL);
+        bar->findNextAction();
+        QCOMPARE(first->document()->selection().startByte, 4);
+        bar->findNextAction();
+        QCOMPARE(window.currentView(), last);
+        QCOMPARE(last->document()->selection().startByte, 2);
+        QCOMPARE(miss->document()->selection().selectedBytes(), 3);
+        QVERIFY(highlighted(window.currentScintillaView(), 2, true));
+        QVERIFY(!highlighted(first, 4, true));
+        bar->findPreviousAction();
+        QCOMPARE(window.currentTabIndex(), 0);
+        QCOMPARE(first->document()->selection().startByte, 4);
+        bar->findPreviousAction();
+        bar->findPreviousAction();
+        QCOMPARE(window.currentView(), last);
+        QCOMPARE(last->document()->selection().startByte, 6);
+        bar->findNextAction();
+        QCOMPARE(window.currentTabIndex(), 0);
+        QCOMPARE(first->document()->selection().startByte, 0);
+        QCOMPARE(bar->cachedMatchCount(), 4LL);
+        const auto scans = bar->matchScanDispatchCount();
+        bar->openReplace();
+        bar->setReplaceText("bar");
+        QCOMPARE(bar->matchScanDispatchCount(), scans);
+        QVERIFY(bar->previewStatusText().contains("4"));
+        last->setInitialContent("foo", true);
+        QCOMPARE(bar->cachedMatchCount(), -1LL);
+        bar->countMatchesAction();
+        QTRY_COMPARE(bar->cachedMatchCount(), 3LL);
+        QVERIFY(window.closeTab(2, false));
+        QCOMPARE(bar->cachedMatchCount(), -1LL);
+        bar->setQueryText("absent");
+        bar->findNextAction();
+        QCOMPARE(window.currentTabIndex(), 0);
+        QCOMPARE(first->document()->selection().selectedBytes(), 3);
+        QVERIFY(bar->matchStatusText().contains(QStringLiteral("未找到")));
+    }
+
+    void test_all_tabs_replace_one_and_all_skip_read_only_and_undo_per_tab() {
+        MainWindow window(false);
+        auto* first = window.currentView();
+        first->setInitialContent("k", true);
+        auto* middle = window.createNewTab({}, "none", true);
+        const auto original = QStringLiteral("K K").toUtf8();
+        auto* last = window.createNewTab({}, original, true);
+        auto* locked = window.createNewTab({}, "k", true);
+        locked->setReadOnlyMode(true);
+        auto* bar = window.findReplaceBar();
+        bar->openReplace("k");
+        bar->setMatchCase(false);
+        bar->setReplaceText("X");
+        bar->setAllTabs(true);
+        bar->countMatchesAction();
+        QTRY_COMPARE(bar->cachedMatchCount(), 4LL);
+        bar->replaceOneAction();
+        QCOMPARE(window.currentView(), first);
+        QCOMPARE(first->document()->selection().selectedBytes(), 1);
+        bar->replaceOneAction();
+        QCOMPARE(first->document()->allBytes(), QByteArray("X"));
+        QCOMPARE(window.currentView(), last);
+        QCOMPARE(last->document()->selection().selectedBytes(), 3);
+        QCOMPARE(last->document()->allBytes(), original);
+        first->document()->undo();
+        window.setCurrentTabIndex(3);
+        bar->setReplaceText("");
+        bar->replaceAllAction();
+        QTRY_VERIFY(!bar->isReplacing());
+        QCOMPARE(bar->lastReplacementCount(), 3LL);
+        QCOMPARE(window.currentView(), locked);
+        QCOMPARE(locked->document()->allBytes(), QByteArray("k"));
+        QCOMPARE(first->document()->allBytes(), QByteArray());
+        QCOMPARE(last->document()->allBytes(), QByteArray(" "));
+        QVERIFY(!middle->document()->isModified());
+        QVERIFY(bar->matchStatusText().contains(QStringLiteral("跳过 1 个只读")));
+        first->document()->undo();
+        QCOMPARE(first->document()->allBytes(), QByteArray("k"));
+        QCOMPARE(last->document()->allBytes(), QByteArray(" "));
+        last->document()->undo();
+        QCOMPARE(last->document()->allBytes(), original);
+        bar->setAllTabs(false);
+        window.setCurrentTabIndex(0);
+        bar->replaceAllAction();
+        QCOMPARE(first->document()->allBytes(), QByteArray());
+        QCOMPARE(last->document()->allBytes(), original);
+    }
+
+    void test_all_tabs_paged_full_file_navigation_replace_and_undo() {
+        QTemporaryDir dir;
+        QFile file(dir.filePath("paged.txt"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        const auto original = QByteArray("line\n").repeated(80000) + "NEEDLE\n";
+        QCOMPARE(file.write(original), original.size());
+        file.close();
+        MainWindow window(false);
+        auto* first = window.currentView();
+        first->setInitialContent("needle", true);
+        FileLimits limits;
+        limits.forcePaged = true;
+        QVERIFY(window.openFile(file.fileName(), false, limits));
+        auto paged = window.currentScintillaView()->scintillaDocument();
+        QVERIFY(paged->isPaged() && !paged->allBytes().contains("NEEDLE"));
+        window.setCurrentTabIndex(0);
+        first->setByteSelection(0, 6);
+        auto* bar = window.findReplaceBar();
+        bar->openReplace("needle");
+        bar->setMatchCase(false);
+        bar->setAllTabs(true);
+        bar->setReplaceText("hit");
+        bar->countMatchesAction();
+        QTRY_COMPARE(bar->cachedMatchCount(), 2LL);
+        bar->findNextAction();
+        QTRY_COMPARE(paged->selection().selectedBytes(), 6);
+        QCOMPARE(window.currentTabIndex(), 1);
+        QCOMPARE(paged->pageStart() + paged->selection().startByte, original.size() - 7);
+        bar->findNextAction();
+        QTRY_COMPARE(window.currentTabIndex(), 0);
+        bar->findPreviousAction();
+        QTRY_COMPARE(window.currentTabIndex(), 1);
+        bar->findPreviousAction();
+        QTRY_COMPARE(window.currentTabIndex(), 0);
+        bar->replaceAllAction();
+        QTRY_VERIFY(!bar->isReplacing());
+        QCOMPARE(bar->lastReplacementCount(), 2LL);
+        QCOMPARE(first->document()->allBytes(), QByteArray("hit"));
+        QCOMPARE(paged->pagedSnapshot()->read(original.size() - 7, 4), QByteArray("hit\n"));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), original);
+        file.close();
+        paged->undo();
+        QCOMPARE(paged->pagedSnapshot()->read(0, original.size()), original);
+    }
+
+    void test_all_tabs_cancel_and_invalidate_pending_work() {
+        MainWindow window(false);
+        auto* first = window.currentView();
+        const auto original = QByteArray("foo\n").repeated(50000);
+        first->setInitialContent(original, true);
+        auto* last = window.createNewTab({}, "foo", true);
+        auto* bar = window.findReplaceBar();
+        bar->openReplace("foo");
+        bar->setAllTabs(true);
+        bar->setReplaceText("updated");
+        bar->countMatchesAction();
+        QVERIFY(bar->isCountingInBackground());
+        bar->countMatchesAction();
+        QVERIFY(!bar->isCountingInBackground());
+        bar->replaceAllAction();
+        QVERIFY(bar->isReplacing());
+        bar->replaceAllAction();
+        QTRY_VERIFY(!bar->isReplacing());
+        QCOMPARE(first->document()->allBytes(), original);
+        QCOMPARE(last->document()->allBytes(), QByteArray("foo"));
+        QSignalSpy interrupted(bar, &FindReplaceBar::tabReplacementInterrupted);
+        bar->replaceAllAction();
+        last->setInitialContent("edited foo", true);
+        QTRY_VERIFY(!bar->isReplacing());
+        QCOMPARE(last->document()->allBytes(), QByteArray("edited foo"));
+        QCOMPARE(bar->lastReplacementCount(), 50000LL);
+        QCOMPARE(interrupted.count(), 1);
+        QVERIFY(bar->matchStatusText().contains(QStringLiteral("已停止")));
+        first->document()->undo();
+        QCOMPARE(first->document()->allBytes(), original);
+        bar->countMatchesAction();
+        QVERIFY(window.closeTab(0, false));
+        QVERIFY(!bar->isCountingInBackground());
+        bar->countMatchesAction();
+        QTRY_COMPARE(bar->cachedMatchCount(), 1LL);
+    }
+
+    void test_all_tabs_split_shortcuts_and_reopen() {
+        MainWindow window(false);
+        window.show();
+        window.activateWindow();
+        QTRY_VERIFY(window.isActiveWindow());
+        auto* first = window.currentScintillaView();
+        first->setInitialContent("a", true);
+        auto* second = window.createNewTab({}, "aa", true);
+        window.editorTools()->split(Qt::Horizontal, 1);
+        auto* right = window.editorTools()->secondView();
+        QVERIFY(right);
+        right->focusEditor();
+        QTRY_COMPARE(window.currentScintillaView(), right);
+        QTest::keyClick(right, Qt::Key_F, Qt::ControlModifier);
+        auto* bar = window.findReplaceBar();
+        QTRY_VERIFY(bar->isVisible());
+        bar->setQueryText("a");
+        bar->setAllTabs(true);
+        bar->countMatchesAction();
+        QTRY_COMPARE(bar->cachedMatchCount(), 3LL);
+        QTest::keyClick(bar, Qt::Key_H, Qt::ControlModifier);
+        QVERIFY(bar->allTabs());
+        bar->setReplaceText("aa");
+        bar->replaceAllAction();
+        QTRY_VERIFY(!bar->isReplacing());
+        QCOMPARE(bar->lastReplacementCount(), 3LL);
+        QCOMPARE(first->document()->allBytes(), QByteArray("aa"));
+        QCOMPARE(second->document()->allBytes(), QByteArray("aaaa"));
+        right->setByteSelection(3, 4);
+        QTest::keyClick(bar, Qt::Key_F3);
+        QTRY_COMPARE(window.currentScintillaView(), first);
+        QTest::keyClick(bar, Qt::Key_F3, Qt::ShiftModifier);
+        QTRY_COMPARE(window.currentView(), second);
+        QCOMPARE(second->document()->selection().startByte, 3);
+        QTest::keyClick(bar, Qt::Key_Escape);
+        QVERIFY(bar->isHidden());
+        bar->openReplace();
+        QVERIFY(!bar->allTabs());
+    }
+
     void test_highlights_remain_visible_with_find_focus_and_both_themes() {
         auto& theme = ThemeManager::instance();
         const auto originalTheme = theme.selectedThemeId();

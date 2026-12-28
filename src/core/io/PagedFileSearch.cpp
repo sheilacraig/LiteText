@@ -12,12 +12,12 @@
 namespace litetext {
 
 PagedFile::Match PagedFile::search(const QByteArray& needle, qint64 origin, bool forward,
-                                   bool matchCase, bool countOnly, const std::atomic<bool>& stop) const {
+                                   bool matchCase, bool countOnly, const std::atomic<bool>& stop, bool wrap) const {
     Match result;
     if (needle.isEmpty() || origin<0 || origin>size) return result;
     if (!countOnly && matchCase) {
         result.start=find(needle,origin,forward,stop);
-        if (!stop && result.start<0 && origin!=(forward?0:size))
+        if (wrap && !stop && result.start<0 && origin!=(forward?0:size))
             result.start=find(needle,forward?0:size,forward,stop);
         if (stop || !unchanged()) {
             result.count=-1;
@@ -147,7 +147,7 @@ PagedFile::Match PagedFile::search(const QByteArray& needle, qint64 origin, bool
     else {
         scan(forward?origin:0,forward?size:origin);
         // 回绕时覆盖光标两侧，避免遗漏光标停在匹配文本中间的情况。
-        if (!stop && result.start<0 && result.count>=0 && origin!=(forward?0:size))
+        if (wrap && !stop && result.start<0 && result.count>=0 && origin!=(forward?0:size))
             scan(forward?0:std::max<qint64>(0,origin-overlap),forward?std::min(size,origin+overlap):size);
     }
     if (stop || !unchanged()) {

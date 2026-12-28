@@ -54,6 +54,22 @@ FindResult ScintillaDocument::countMatches(const QString& query, const SearchOpt
     return res;
 }
 
+FindResult ScintillaDocument::findInRange(const QByteArray& needle, bool matchCase, int64_t from, int64_t to) const {
+    FindResult res;
+    if (!m_view || needle.isEmpty() || from == to) return res;
+    m_view->send(SCI_SETSEARCHFLAGS, matchCase ? SCFIND_MATCHCASE : 0);
+    m_view->send(SCI_SETTARGETSTART, static_cast<uptr_t>(from));
+    m_view->send(SCI_SETTARGETEND, static_cast<uptr_t>(to));
+    const auto hit = m_view->send(SCI_SEARCHINTARGET, static_cast<uptr_t>(needle.size()),
+                                  reinterpret_cast<sptr_t>(needle.constData()));
+    if (hit >= 0) {
+        res.found = true;
+        res.matchStart = hit;
+        res.matchEnd = m_view->send(SCI_GETTARGETEND);
+    }
+    return res;
+}
+
 FindResult ScintillaDocument::findNext(const QString& query, bool forward, const SearchOptions& options) {
     FindResult res;
     if (!m_view || query.isEmpty()) return res;
@@ -66,39 +82,14 @@ FindResult ScintillaDocument::findNext(const QString& query, bool forward, const
     const int64_t selStart = static_cast<int64_t>(m_view->send(SCI_GETSELECTIONSTART));
     const int64_t selEnd = static_cast<int64_t>(m_view->send(SCI_GETSELECTIONEND));
 
-    m_view->send(SCI_SETSEARCHFLAGS, options.matchCase ? SCFIND_MATCHCASE : 0);
-
-    auto searchIn = [&](int64_t s, int64_t e) -> int64_t {
-        m_view->send(SCI_SETTARGETSTART, static_cast<uptr_t>(s));
-        m_view->send(SCI_SETTARGETEND, static_cast<uptr_t>(e));
-        return static_cast<int64_t>(
-            m_view->send(SCI_SEARCHINTARGET, static_cast<uptr_t>(needle.size()),
-                         reinterpret_cast<sptr_t>(needle.constData())));
-    };
-
-    int64_t hit = -1;
-    if (forward) {
-        const int64_t startFrom = (selEnd >= rangeStart && selEnd <= rangeEnd) ? selEnd : rangeStart;
-        hit = searchIn(startFrom, rangeEnd);
-        if (hit < 0 && startFrom > rangeStart) {
-            hit = searchIn(rangeStart, rangeEnd);
-        }
-    } else {
-        const int64_t startFrom = (selStart >= rangeStart && selStart <= rangeEnd) ? selStart : rangeEnd;
-        hit = searchIn(startFrom, rangeStart);
-        if (hit < 0 && startFrom < rangeEnd) {
-            hit = searchIn(rangeEnd, rangeStart);
-        }
-    }
-
-    if (hit >= 0) {
-        const int64_t hitEnd = static_cast<int64_t>(m_view->send(SCI_GETTARGETEND));
-        res.found = true;
-        res.matchStart = hit;
-        res.matchEnd = hitEnd;
-        m_view->send(SCI_SETSEL, static_cast<uptr_t>(hit), static_cast<sptr_t>(hitEnd));
-        m_view->send(SCI_SCROLLCARET);
-    }
+    const auto boundary = forward ? rangeStart : rangeEnd;
+    const auto limit = forward ? rangeEnd : rangeStart;
+    auto origin = forward ? selEnd : selStart;
+    if (origin < rangeStart || origin > rangeEnd) origin = boundary;
+    res = findInRange(needle, options.matchCase, origin, limit);
+    if (!res.found && origin != boundary)
+        res = findInRange(needle, options.matchCase, boundary, limit);
+    if (res.found) setByteSelection(res.matchStart, res.matchEnd);
     return res;
 }
 

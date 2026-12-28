@@ -29,7 +29,7 @@ public:
 signals:
     void phaseChanged(litetext::ReplaceOrchestrator::Phase phase);
     void countFinished(const litetext::MatchCountResult& result);
-    void replacementFinished(bool committed, int64_t count, int64_t growth, const QString& message);
+    void replacementFinished(bool committed, int64_t count, int64_t growth, const QString& message, bool noMatches);
     void statusChanged(const QString& message);
     void progressChanged(int percent);
 
@@ -37,7 +37,7 @@ private:
     void advanceTask();
     void acceptPlan(const MatchCountResult& result);
     void setPhase(Phase phase);
-    void finish(bool commit, const QString& message);
+    void finish(bool commit, const QString& message, bool noMatches = false);
     bool targetIsCurrent() const;
 
     Phase m_phase = Phase::Idle;

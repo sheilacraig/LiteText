@@ -88,7 +88,7 @@ void MainWindow::buildWorkspace() {
     leftLayout->setSpacing(0);
 
     m_extChangeBanner = new ExternalChangeBanner(leftContainer);
-    m_findBar = new FindReplaceBar(leftContainer);
+    m_findBar = new FindReplaceBar(leftContainer, this);
     m_tabs = new QTabWidget(leftContainer);
     m_tabs->setDocumentMode(true);
     m_tabs->setTabsClosable(true);
@@ -135,6 +135,9 @@ void MainWindow::buildStatusBar() {
 }
 
 void MainWindow::connectDocumentSignals() {
+    connect(m_findBar, &FindReplaceBar::tabReplacementInterrupted, this, [this](const QString& summary) {
+        statusBar()->showMessage(summary, 8000);
+    });
     connect(m_extChangeBanner, &ExternalChangeBanner::reloadRequested, this, [this]() {
         m_findBar->cancelReplacement();
         m_docs->reloadCurrentFromDisk(true);

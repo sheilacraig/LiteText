@@ -79,7 +79,7 @@ public:
     qint64 indexedLines() const override;
     enum class PageAction { Jump, Previous, Line, Scroll, Horizontal, NextMatch, PreviousMatch };
     void navigate(PageAction action, qint64 target, const QByteArray& needle = {},
-                  bool matchCase = true, qint64 lineStart = 0);
+                  bool matchCase = true, qint64 lineStart = 0, PagedFile::Match knownMatch = {});
     void cancelFileSearch();
     bool saveDiff(const QString& path);
     bool loadDiff(const QString& path);
@@ -112,6 +112,8 @@ public:
     // ISearchableDocument
     FindResult countMatches(const QString& query, const SearchOptions& options) const override;
     FindResult findNext(const QString& query, bool forward, const SearchOptions& options) override;
+    // 只探测给定方向的字节区间，不回绕，也不改变未激活标签的选区。
+    FindResult findInRange(const QByteArray& needle, bool matchCase, int64_t from, int64_t to) const;
     ReplaceOneResult replaceCurrentSelection(const QString& query,
                                              const QString& replacement,
                                              const SearchOptions& options) override;

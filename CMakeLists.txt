@@ -244,6 +244,7 @@ add_library(litetext_ui STATIC
     src/ui/widgets/FindReplaceBar.h
     src/ui/widgets/FindReplaceBar.cpp
     src/ui/widgets/FindMatchCount.cpp
+    src/ui/widgets/FindTabs.cpp
     src/ui/widgets/ReplaceActions.cpp
     src/ui/widgets/ExternalChangeBanner.h
     src/ui/widgets/ExternalChangeBanner.cpp

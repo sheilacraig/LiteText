@@ -144,7 +144,7 @@ void ScintillaDocument::showPage(const PagedFile::Page& page, bool navigation) {
 }
 
 void ScintillaDocument::navigate(PageAction action, qint64 target, const QByteArray& needle,
-                                  bool matchCase, qint64 lineStart) {
+                                  bool matchCase, qint64 lineStart, PagedFile::Match knownMatch) {
     if (!m_pages || m_pages->saving || m_batchEditing || !m_view) return;
     cancelPageTask();
     const auto snapshot = pagedSnapshot();
@@ -156,7 +156,7 @@ void ScintillaDocument::navigate(PageAction action, qint64 target, const QByteAr
     m_pages->moving=true;
     const bool searching=action==PageAction::NextMatch || action==PageAction::PreviousMatch;
     m_pages->searching=searching;
-    auto match=std::make_shared<PagedFile::Match>();
+    auto match=std::make_shared<PagedFile::Match>(knownMatch);
     // 横向滚动始终在同一物理行，直接沿用行号，避免每次拖动都从索引点扫描到目标位置。
     const qint64 horizontalLine=action==PageAction::Horizontal && lineOffset()>=0
         ?lineOffset()+m_view->send(SCI_LINEFROMPOSITION,std::max<qint64>(0,lineStart-pageStart())):-1;
@@ -167,7 +167,8 @@ void ScintillaDocument::navigate(PageAction action, qint64 target, const QByteAr
         const bool byLine=action==PageAction::Line || action==PageAction::Scroll;
         if (byLine) at=snapshot->positionOfLine(idx,target,*stop);
         if (searching) {
-            *match=snapshot->search(needle,target,action==PageAction::NextMatch,matchCase,false,*stop);
+            if (match->start < 0)
+                *match=snapshot->search(needle,target,action==PageAction::NextMatch,matchCase,false,*stop);
             at=match->start;
         }
         if (*stop) return;

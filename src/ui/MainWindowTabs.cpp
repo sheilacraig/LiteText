@@ -89,7 +89,10 @@ void MainWindow::bindEditorView(ScintillaEditorView* view) {
 
 int MainWindow::addViewTab(IEditorView* view, const QString& label) {
     auto* widget = dynamic_cast<QWidget*>(view);
-    return widget ? m_tabs->addTab(widget, label) : -1;
+    if (!widget) return -1;
+    const int index = m_tabs->addTab(widget, label);
+    m_findBar->onTabsChanged();
+    return index;
 }
 
 void MainWindow::removeAndDestroyTab(int index) {
@@ -97,6 +100,7 @@ void MainWindow::removeAndDestroyTab(int index) {
     m_tools->unsplit();
     QWidget* w = m_tabs->widget(index);
     m_tabs->removeTab(index);
+    m_findBar->onTabsChanged();
     delete w;
 }
 
@@ -206,10 +210,8 @@ bool MainWindow::closeTab(int index, bool interactive) {
         statusBar()->showMessage(tr("请先取消固定，再关闭标签。"), 3000);
         return false;
     }
-    if (index == currentTabIndex()) {
-        m_findBar->cancelReplacement();
-        m_tools->cancelTextJob();
-    }
+    if (index == currentTabIndex() || m_findBar->allTabs()) m_findBar->cancelReplacement();
+    if (index == currentTabIndex()) m_tools->cancelTextJob();
     auto* view = viewAt(index);
     if (view && view->document() && view->document()->isApplyingReplacement()) {
         statusBar()->showMessage(tr("替换或回滚尚未结束，请稍后关闭标签"), 3000);
