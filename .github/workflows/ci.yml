@@ -66,7 +66,7 @@ jobs:
           } elseif ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -match '^v(.+)$') {
             $Matches[1]
           } else {
-            "0.2.0-ci-$($env:GITHUB_RUN_NUMBER)"
+            "0.3.0-ci-$($env:GITHUB_RUN_NUMBER)"
           }
 
           $stageDir = Join-Path $PWD "dist/LiteText"
