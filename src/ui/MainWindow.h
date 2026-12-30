@@ -81,7 +81,7 @@ public:
     bool isOpeningFile() const;
     void cancelFileOpen();
     void requestModeChange(uint64_t id, uint64_t version, bool paged);
-    bool closeTab(int index, bool interactive = true);
+    bool closeTab(int index, bool interactive = true) override;
     // 异步保存入口，返回是否接受请求；完成状态见 DocumentManager::saveFinished。
     bool saveCurrentDocument(bool interactive = true);
     bool saveDocumentAs(IEditorView* view, const QString& explicitPath = {}, bool interactive = true);

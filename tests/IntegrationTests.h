@@ -16,6 +16,7 @@ private:
 
 private slots:
     void test_workspace_tabs_and_history();
+    void test_workspace_skips_multiple_missing_files();
     void test_workspace_crash_recovery();
     void test_workspace_paged_and_isolation();
     void test_workspace_encoding_and_disable();
@@ -32,6 +33,10 @@ private slots:
     void test_close_timeout_keeps_window_open_and_ignores_late_completion();
     void test_close_prompt_tracks_document_during_save();
     void test_close_after_conflict_or_failed_save();
+    void test_close_after_save_rechecks_guards_data();
+    void test_close_after_save_rechecks_guards();
+    void test_edit_immediately_after_draft_restore_data();
+    void test_edit_immediately_after_draft_restore();
     void test_close_waits_for_draft_marks_and_retries();
     void test_detach_preserves_latest_draft_marks();
     void test_save_as_draft_path_waits_asynchronously_for_old_snapshot();

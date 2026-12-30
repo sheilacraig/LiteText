@@ -13,6 +13,7 @@ public:
 
     virtual IEditorView* createEditorView() = 0;
     virtual int addViewTab(IEditorView* view, const QString& label) = 0;
+    virtual bool closeTab(int index, bool interactive) = 0;
     virtual void removeAndDestroyTab(int index) = 0;
     virtual int tabCount() const = 0;
     virtual int currentTabIndex() const = 0;

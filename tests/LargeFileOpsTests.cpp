@@ -88,16 +88,17 @@ void PhaseFourTests::pagedRegexPreservesEmbeddedBomAndRejectsErrors() {
     const auto src = dir.filePath("regex.txt");
     const auto out = dir.filePath("out.txt");
     const auto bom = QByteArray::fromHex("efbbbf");
-    QVERIFY(writeBytes(src, bom + "abc\n" + bom + "cat\n"));
+    QVERIFY(writeBytes(src, bom + "one\n" + bom + "abc\n"));
     auto file = PagedFile::open(src);
     std::atomic<bool> stop{false};
     data::Query q;
-    q.pattern = "cat";
-    q.replacement = "dog";
+    q.pattern = "abc";
+    q.replacement = "X";
     const auto found = LargeFileOps::queryPaged(file, q, stop);
     QCOMPARE(found.hits.size(), 1);
     QCOMPARE(found.hits.first().byteStart, 7);
-    const auto expected = "abc\n" + bom + "dog\n";
+    QCOMPARE(found.hits.first().byteEnd, 10);
+    const auto expected = "one\n" + bom + "X\n";
     auto replace = [&](const QString& path) {
         return LargeFileOps::replaceAll(file, q.pattern, q.replacement, true, true, path, stop);
     };
@@ -120,6 +121,28 @@ void PhaseFourTests::pagedRegexPreservesEmbeddedBomAndRejectsErrors() {
     QVERIFY(!LargeFileOps::filterToFile(file, q, out, stop).ok);
     QVERIFY(!data::analyze(QString::fromUtf8(readAll(src)), q, stop).error.isEmpty());
     QCOMPARE(readAll(out), bom + expected);
+}
+
+void PhaseFourTests::foldedKeysPreserveLeadingFeff() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto src = dir.filePath("keys.txt");
+    const auto sorted = dir.filePath("sorted.txt");
+    const auto deduped = dir.filePath("deduped.txt");
+    const auto feff = QByteArray::fromHex("efbbbf");
+    const auto body = "Z\n" + feff + "abc\nABC\n" + feff + "ABC\nabc\n";
+    QVERIFY(writeBytes(src, body));
+    const auto file = PagedFile::open(src);
+    std::atomic<bool> stop{false};
+    ExternalSortOptions sort;
+    sort.caseSensitive = false;
+    sort.unique = true;
+    QVERIFY(LargeFileOps::sortExternal(file, sorted, sort, stop).ok);
+    QCOMPARE(readAll(sorted), "ABC\nZ\n" + feff + "abc\n");
+    ExternalDedupeOptions dedupe;
+    dedupe.caseSensitive = false;
+    QVERIFY(LargeFileOps::dedupeExternal(file, deduped, dedupe, stop).ok);
+    QCOMPARE(readAll(deduped), "Z\n" + feff + "abc\nABC\n");
 }
 
 void PhaseFourTests::exportConflictsAndLateCancellation() {

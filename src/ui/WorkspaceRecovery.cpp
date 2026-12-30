@@ -146,8 +146,11 @@ ScintillaEditorView* WorkspaceController::restoreFile(ScintillaEditorView* view,
                                                       bool existing, Recovery& copy) {
     const auto original = state.value("path").toString();
     if (!state.contains("copy")) {
-        if (!view && m_notice.isEmpty()) m_notice = tr("无法打开工作区文件 %1，已跳过。").arg(original);
-        else if (!existing) applyView(view, state);
+        if (!view) {
+            if (m_notice.isEmpty()) m_notice = tr("无法打开工作区文件 %1，已跳过。").arg(original);
+            return nullptr;
+        }
+        if (!existing) applyView(view, state);
         return view;
     }
     const bool matching = view && !existing && !view->document()->isModified() &&

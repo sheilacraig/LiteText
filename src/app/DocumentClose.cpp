@@ -8,7 +8,7 @@ bool DocumentManager::closeTab(int index, bool interactive, bool draftAutoSaveAc
 
     const auto* doc = view->document();
     const auto closedDocId = doc->docId();
-    PendingClose pending{closedDocId, interactive, draftAutoSaveActive};
+    PendingClose pending{closedDocId, interactive};
     if (savingDocument(closedDocId)) {
         pending.waitingForExistingSave = true;
         m_closeAfterSave = pending;

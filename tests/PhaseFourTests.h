@@ -52,6 +52,7 @@ private slots:
     void splitNeverOverwritesAndValidatesBoundaries();
     void splitLongLineWithoutBufferingIt();
     void pagedRegexPreservesEmbeddedBomAndRejectsErrors();
+    void foldedKeysPreserveLeadingFeff();
     void exportConflictsAndLateCancellation();
     void frequencySpillCombinesCountsBeforeRanking();
     void firstPageMatchesPagedNavigation();

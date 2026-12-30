@@ -99,7 +99,7 @@ QString ScintillaDocument::draftRevision() {
 
 void ScintillaDocument::loadMarks() {
     m_markTimer.stop();
-    const uint64_t myGen = m_markWriteGen->fetch_add(1, std::memory_order_acq_rel) + 1;
+    m_markWriteGen->fetch_add(1, std::memory_order_acq_rel);
     m_markWritePending = false;
     m_markDirty=false;
     m_savingMarks.clear();
@@ -109,46 +109,8 @@ void ScintillaDocument::loadMarks() {
     TextMarks::Spans spans;
     const auto key=keyFor(*this);
     if (!key.isEmpty() && QFile::exists(TextMarks::storagePath(key))) {
-        // 大型未命名草稿若尚未缓存 SHA-256，放到后台线程校验并加载侧车，避免卡住主线程。
-        if (m_filePath.isEmpty() &&
-            (m_draftHashVersion != m_contentVersion || m_draftHash.isEmpty()) &&
-            byteLength() > kSyncDraftHashLimit) {
-            m_marks.reset();
-            ++m_markVersion;
-            renderMarks();
-            auto bytes = allBytes();
-            const auto version = m_contentVersion;
-            const auto expectedDraft = m_draftId;
-            const auto total = totalBytes();
-            auto genRef = m_markWriteGen;
-            auto hashOut = std::make_shared<QString>();
-            auto loadedSpans = std::make_shared<TextMarks::Spans>();
-            auto readOk = std::make_shared<bool>(false);
-            m_markTasks.submit(
-                [key, bytes = std::move(bytes), total, myGen, genRef, hashOut, loadedSpans, readOk] {
-                    if (genRef->load(std::memory_order_acquire) != myGen) return;
-                    *hashOut = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
-                    if (genRef->load(std::memory_order_acquire) != myGen) return;
-                    *readOk = TextMarks::read(key, *hashOut, total, *loadedSpans);
-                },
-                [this, version, expectedDraft, myGen, hashOut, loadedSpans, readOk](bool ok) {
-                    if (!m_filePath.isEmpty() || m_draftId != expectedDraft || m_contentVersion != version ||
-                        m_markWriteGen->load(std::memory_order_acquire) != myGen)
-                        return;
-                    m_draftHash = *hashOut;
-                    m_draftHashVersion = version;
-                    if (!ok || !*readOk) {
-                        emit pageStatus(tr("文件已变化或标注数据无效，未应用旧标注。"));
-                        return;
-                    }
-                    m_marks.reset(std::move(*loadedSpans));
-                    ++m_markVersion;
-                    renderMarks();
-                    emit stateChanged();
-                });
-            return;
-        }
-        if (!TextMarks::read(key,m_filePath.isEmpty()?draftRevision():fileRevision(*this),totalBytes(),spans))
+        const auto revision = m_filePath.isEmpty() ? draftRevision() : fileRevision(*this);
+        if (!TextMarks::read(key, revision, totalBytes(), spans))
             emit pageStatus(tr("文件已变化或标注数据无效，未应用旧标注。"));
     }
     m_marks.reset(std::move(spans));

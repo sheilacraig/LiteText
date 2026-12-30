@@ -337,7 +337,8 @@ void DocumentManager::finishSave(uint64_t docId, bool ok) {
             if (auto* view = findViewByDocId(pendingClose->docId)) {
                 // 只有在已进行的保存期间才可能尚未问过用户；失败后不自动丢弃内容。
                 if (!ok && (!view->document()->isModified() || savingDocument(pendingClose->docId))) return;
-                closeTab(m_host->indexOfView(view), pendingClose->interactive, pendingClose->draftAutoSaveActive);
+                // 等待期间标签可能已固定或开始替换，重新走窗口的关闭检查。
+                m_host->closeTab(m_host->indexOfView(view), pendingClose->interactive);
             }
         });
     }

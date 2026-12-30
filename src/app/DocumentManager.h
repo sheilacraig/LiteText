@@ -103,7 +103,6 @@ private:
     struct PendingClose {
         uint64_t docId;
         bool interactive;
-        bool draftAutoSaveActive;
         bool waitingForExistingSave = false;
     };
     std::optional<PendingClose> m_closeAfterSave;

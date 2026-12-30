@@ -120,6 +120,31 @@ void IntegrationTests::test_workspace_tabs_and_history() {
     QVERIFY(WorkspaceStore().recentFiles().isEmpty());
 }
 
+void IntegrationTests::test_workspace_skips_multiple_missing_files() {
+    Profile p;
+    const auto first = p.path("first.txt"), second = p.path("second.txt"), kept = p.path("kept.txt");
+    QVERIFY(putText(first, "one") && putText(second, "two") && putText(kept, "survivor"));
+    {
+        MainWindow w(true);
+        QVERIFY(w.openFile(first, false));
+        QVERIFY(w.openFile(second, false));
+        auto* view = w.openFile(kept, false);
+        QVERIFY(view);
+        view->setByteSelection(1, 5);
+        QVERIFY(closeWindow(w));
+    }
+    QVERIFY(QFile::rename(first, first + ".moved"));
+    QVERIFY(QFile::rename(second, second + ".moved"));
+    MainWindow w(true);
+    QTRY_VERIFY(!w.isOpeningFile());
+    QCOMPARE(w.tabCount(), 1);
+    auto* doc = w.currentView()->document();
+    QCOMPARE(doc->filePath(), kept);
+    QCOMPARE(doc->selection().startByte, 1);
+    QCOMPARE(doc->selection().endByte, 5);
+    QVERIFY(closeWindow(w));
+}
+
 void IntegrationTests::test_workspace_crash_recovery() {
     // 子进程跳过退出事件和析构，验证真实的进程锁释放、恢复副本以及磁盘原文。
     const auto childDir = qEnvironmentVariable("LITETEXT_TEST_CRASH_PROFILE");

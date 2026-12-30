@@ -6,6 +6,7 @@
 #include "app/DocumentManager.h"
 #include "app/IUserInteraction.h"
 #include "core/storage/DraftStore.h"
+#include <QAction>
 #include <QCloseEvent>
 #include <QCryptographicHash>
 #include <QScopeGuard>
@@ -314,6 +315,96 @@ void IntegrationTests::test_close_prompt_tracks_document_during_save() {
         QVERIFY(!win.closeTab(win.indexOfView(c)));
         QCOMPARE(docs->findViewByDocId(cId), c);
     }
+}
+
+void IntegrationTests::test_close_after_save_rechecks_guards_data() {
+    QTest::addColumn<bool>("pinned");
+    QTest::newRow("pin") << true;
+    QTest::newRow("replacement") << false;
+}
+
+void IntegrationTests::test_close_after_save_rechecks_guards() {
+    QFETCH(bool, pinned);
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    MainWindow win(false);
+    auto* docs = win.documentManager();
+    auto* view = win.currentScintillaView();
+    auto doc = view->scintillaDocument();
+    view->insertUtf8AtCaret("saved");
+    QSignalSpy finished(docs, &DocumentManager::saveFinished);
+    QVERIFY(win.saveDocumentAs(view, dir.filePath("test.txt"), false));
+    QVERIFY(!win.closeTab(0, false));
+    // 在保存回调前改变关闭条件，不依赖磁盘写入耗时。
+    if (pinned) {
+        auto* pin = win.findChild<QAction*>("file.pin_tab");
+        QVERIFY(pin);
+        pin->trigger();
+        QVERIFY(win.isTabPinned(0));
+    } else {
+        // 取快照前发起替换会使保存本身失败，等写盘成功后再进入替换阶段。
+        connect(docs, &DocumentManager::documentSaved, &win, [doc] {
+            QVERIFY(doc->beginReplacement(doc->contentVersion()));
+        });
+    }
+    QVERIFY(finished.wait(5000));
+    QVERIFY(finished.last()[1].toBool());
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+    QVERIFY(docs->findViewByDocId(doc->docId()) == view);
+    if (!pinned) {
+        QVERIFY(doc->isApplyingReplacement());
+        doc->finishReplacement(false, {});
+    }
+    QCOMPARE(doc->allBytes(), QByteArray("saved"));
+}
+
+void IntegrationTests::test_edit_immediately_after_draft_restore_data() {
+    QTest::addColumn<bool>("editText");
+    QTest::newRow("insert") << true;
+    QTest::newRow("style") << false;
+}
+
+void IntegrationTests::test_edit_immediately_after_draft_restore() {
+    QFETCH(bool, editText);
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QByteArray bytes = QByteArray("abcdefg\n").repeated(64 * 1024);
+    QString key;
+    {
+        MainWindow win(false);
+        win.enableDraftAutoSave(dir.path());
+        auto doc = win.currentScintillaView()->scintillaDocument();
+        doc->insertUtf8AtCaret(bytes);
+        doc->setByteSelection(1, 4);
+        doc->applyMark(TextMarks::Bold);
+        QVERIFY(closeWindow(win));
+        key = TextMarks::draftKey(doc->draftId());
+        QVERIFY(QFile::exists(TextMarks::storagePath(key)));
+    }
+    TextMarks::Spans expected;
+    {
+        MainWindow win(false);
+        win.enableDraftAutoSave(dir.path());
+        QCOMPARE(win.restoreDraftSession(), 1);
+        auto doc = win.currentScintillaView()->scintillaDocument();
+        // 恢复后不处理事件，直接输入或在旧标注上叠加新样式。
+        if (editText) {
+            doc->setByteSelection(0, 0);
+            doc->insertUtf8AtCaret("字");
+            bytes.prepend("字");
+            expected = {{4, 7, {-1, -1, TextMarks::Bold}}};
+        } else {
+            doc->setByteSelection(1, 4);
+            doc->applyMark(TextMarks::Italic);
+            expected = {{1, 4, {-1, -1, TextMarks::Bold | TextMarks::Italic}}};
+        }
+        QCOMPARE(doc->allBytes(), bytes);
+        QVERIFY(closeWindow(win));
+    }
+    const auto revision = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+    TextMarks::Spans persisted;
+    QVERIFY(TextMarks::read(key, revision, bytes.size(), persisted));
+    QVERIFY(persisted == expected);
 }
 
 void IntegrationTests::test_close_waits_for_draft_marks_and_retries() {

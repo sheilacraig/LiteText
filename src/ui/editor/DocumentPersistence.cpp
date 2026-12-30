@@ -226,9 +226,10 @@ void ScintillaDocument::loadDraftContent(const QByteArray& utf8, const DraftEntr
     }
     m_view->send(SCI_SCROLLCARET);
 
+    // 先恢复标注，再允许编辑，确保第一次输入就能同步调整旧标注的字节范围。
+    loadMarks();
     m_batchEditing = false;
     emit languageChanged();
-    loadMarks();
     emit stateChanged();
     emit selectionChanged();
 }
