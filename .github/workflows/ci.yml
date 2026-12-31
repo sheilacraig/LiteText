@@ -23,13 +23,13 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
           persist-credentials: false
 
       - name: Install Qt 6.8.3
-        uses: jurplel/install-qt-action@v4
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
         with:
           version: '6.8.3'
           host: 'windows'
@@ -60,14 +60,23 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           $ErrorActionPreference = "Stop"
-          $version = if ($env:RELEASE_TAG) {
-            if ($env:RELEASE_TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw "发布标签格式应为 v主版本.次版本.修订号" }
-            $env:RELEASE_TAG.Substring(1)
-          } elseif ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -match '^v(.+)$') {
-            $Matches[1]
-          } else {
-            "0.3.0-ci-$($env:GITHUB_RUN_NUMBER)"
+          $tag = if ($env:RELEASE_TAG) { $env:RELEASE_TAG } elseif ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME }
+          if ($tag -and $tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw "发布标签格式应为 v主版本.次版本.修订号" }
+          $cmake = Get-Content -Raw -Encoding UTF8 CMakeLists.txt
+          if ($cmake -cnotmatch 'project\(LiteText VERSION ([0-9]+\.[0-9]+\.[0-9]+) ') { throw '无法读取项目版本' }
+          $base = $Matches[1]
+          if ($tag -and $tag -cne "v$base") { throw "标签 $tag 与项目版本 $base 不一致" }
+          $main = Get-Content -Raw -Encoding UTF8 src/main.cpp
+          $rc = Get-Content -Raw -Encoding UTF8 src/LiteText.rc
+          $iss = Get-Content -Raw -Encoding UTF8 installer/LiteText.iss
+          if (!$main.Contains('setApplicationVersion(QStringLiteral("' + $base + '"))') -or
+              !$iss.Contains('#define MyAppVersion "' + $base + '"')) { throw '主程序或安装脚本版本不一致' }
+          $packed = $base.Replace('.', ',') + ',0'
+          foreach ($key in 'FileVersion', 'ProductVersion') {
+            if (!$rc.Contains($key.ToUpperInvariant() + ' ' + $packed) -or
+                !$rc.Contains('VALUE "' + $key + '", "' + $base + '.0"')) { throw "资源版本不一致 $key" }
           }
+          $version = if ($tag) { $base } else { "$base-ci-$($env:GITHUB_RUN_NUMBER)" }
 
           $stageDir = Join-Path $PWD "dist/LiteText"
           $distDir = Join-Path $PWD "dist"
@@ -101,10 +110,15 @@ jobs:
           Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $portableZip -Force
 
           # 中文语言文件需要 6.5.0+。ISCC.exe 的文件版本可能为零，改用预处理器的 Ver。
-          choco upgrade innosetup --no-progress -y
-          if ($LASTEXITCODE -ne 0) { throw "升级 Inno Setup 失败，Chocolatey 退出码 $LASTEXITCODE" }
-          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue)?.Source
-          if (-not $iscc) { $iscc = "C:/Program Files (x86)/Inno Setup 6/ISCC.exe" }
+          $setup = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.1.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_1/innosetup-6.7.1.exe' -OutFile $setup
+          if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne '4d11e8050b6185e0d49bd9e8cc661a7a59f44959a621d31d11033124c4e8a7b0') {
+            throw 'Inno Setup 安装文件校验失败'
+          }
+          $compiler = Join-Path $env:RUNNER_TEMP 'InnoSetup6'
+          $install = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=`"$compiler`"" -Wait -PassThru -WindowStyle Hidden
+          if ($install.ExitCode -ne 0) { throw "安装 Inno Setup 失败 $($install.ExitCode)" }
+          $iscc = Join-Path $compiler 'ISCC.exe'
           if (-not (Test-Path $iscc)) { throw "找不到 ISCC.exe：$iscc" }
           $versionCheck = Join-Path $env:RUNNER_TEMP "CheckInnoVersion.iss"
           @('#if Ver < 0x06050000', '#error Inno Setup 6.5.0+ required', '#endif') | Set-Content -LiteralPath $versionCheck -Encoding utf8
@@ -123,7 +137,7 @@ jobs:
             Set-Content (Join-Path $distDir "SHA256SUMS.txt") -Encoding utf8
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: LiteText-Windows-x64
           path: |
@@ -142,13 +156,13 @@ jobs:
 
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: LiteText-Windows-x64
           path: dist
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
           fail_on_unmatched_files: true
