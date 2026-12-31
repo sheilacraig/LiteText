@@ -21,6 +21,7 @@ StatusBarController::StatusBarController(QStatusBar* statusBar, QObject* parent)
     m_eolStatus = new QLabel(QStringLiteral("CRLF"), statusBar);
     m_roStatus = new QLabel(QStringLiteral("可写"), statusBar);
     m_aiStatus = new QLabel(QStringLiteral("AI 已关闭"), statusBar);
+    m_aiStatus->setTextFormat(Qt::PlainText);
     m_modeButton = new QToolButton(statusBar);
     m_modeButton->setObjectName(QStringLiteral("documentModeButton"));
     m_modeButton->setAutoRaise(true);

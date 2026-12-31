@@ -74,7 +74,7 @@
             <a class="btn btn-secondary btn-lg" href="https://github.com/sheilacraig/LiteText" target="_blank" rel="noopener noreferrer">GitHub 源码</a>
           </div>
           <ul class="hero-meta" data-hero-reveal style="--i: 4">
-            <li><span class="meta-mark" aria-hidden="true"></span>不联网、无统计</li>
+            <li><span class="meta-mark" aria-hidden="true"></span>默认离线、无统计</li>
             <li><span class="meta-mark" aria-hidden="true"></span>安装版 &amp; 免安装便携版</li>
             <li><span class="meta-mark" aria-hidden="true"></span>AI 功能默认关闭</li>
           </ul>
@@ -111,7 +111,7 @@
           </div>
           <div class="float-chip float-chip--lang" aria-hidden="true">
             <span class="chip-dot"></span>
-            <span>13 种语法高亮</span>
+            <span>12 种语法高亮</span>
           </div>
         </div>
       </div>
@@ -119,10 +119,10 @@
       <div class="hero-ticker" aria-hidden="true">
         <div class="ticker-track">
           <div class="ticker-group">
-            <span>KEEP YOUR BYTES</span><i>✦</i><span>原样读写</span><i>✦</i><span>13 种语法高亮</span><i>✦</i><span>100 MB+ 大文件</span><i>✦</i><span>CSV / TSV</span><i>✦</i><span>AI 默认关闭</span><i>✦</i>
+            <span>KEEP YOUR BYTES</span><i>✦</i><span>原样读写</span><i>✦</i><span>12 种语法高亮</span><i>✦</i><span>100 MB+ 大文件</span><i>✦</i><span>CSV / TSV</span><i>✦</i><span>AI 默认关闭</span><i>✦</i>
           </div>
           <div class="ticker-group">
-            <span>KEEP YOUR BYTES</span><i>✦</i><span>原样读写</span><i>✦</i><span>13 种语法高亮</span><i>✦</i><span>100 MB+ 大文件</span><i>✦</i><span>CSV / TSV</span><i>✦</i><span>AI 默认关闭</span><i>✦</i>
+            <span>KEEP YOUR BYTES</span><i>✦</i><span>原样读写</span><i>✦</i><span>12 种语法高亮</span><i>✦</i><span>100 MB+ 大文件</span><i>✦</i><span>CSV / TSV</span><i>✦</i><span>AI 默认关闭</span><i>✦</i>
           </div>
         </div>
       </div>
@@ -163,7 +163,7 @@
               <span class="feature-index" aria-hidden="true">02</span>
             </div>
             <div class="feature-body">
-              <h3>13 种常见格式语法高亮</h3>
+              <h3>12 种常见格式语法高亮</h3>
               <p>支持 JSON、YAML、XML、Markdown、C/C++、Java、JS/TS、Python、SQL、HTML、CSS 等，先按扩展名再按内容判断，也可以在右下角手动改。</p>
             </div>
             <ul class="feature-tags" aria-label="格式关键词">
@@ -180,7 +180,7 @@
             </div>
             <div class="feature-body">
               <h3>查找、正则与批量替换</h3>
-              <p>普通查找栏会直接在后台统计命中数并预览替换结果；需要正则、多规则或查整个目录时，打开「检索与批量处理」就能先看再改。</p>
+              <p>在查找栏点击「计数」即可后台统计命中数。需要正则、多规则或查整个目录时，打开「检索与批量处理」先预览再应用。</p>
             </div>
             <ul class="feature-tags" aria-label="使用场景">
               <li>当前文档</li><li>整个目录</li><li>多规则</li>
@@ -270,14 +270,14 @@
                 <p id="sc-desc">左边记中文清单、给重点标个颜色，右边对照 JSON 或代码，两边互不影响。</p>
                 <ul id="sc-points" class="showcase-points">
                   <li>粗体、颜色等样式单独存，纯文本文件里不会混进多余标记</li>
-                  <li>13 种常见格式自动高亮，也可以在右下角状态栏手动切</li>
+                  <li>12 种常见格式自动高亮，也可以在右下角状态栏手动切</li>
                   <li>BOM 和 LF / CRLF / CR 换行原样保留，不擅自改动原文</li>
                 </ul>
               </div>
               <div class="showcase-nav">
                 <button id="showcase-prev" class="round-btn" type="button" aria-label="上一个预览">←</button>
                 <button id="showcase-next" class="round-btn" type="button" aria-label="下一个预览">→</button>
-                <span class="nav-hint" aria-hidden="true">← → 切换</span>
+                <span class="nav-hint" aria-hidden="true">聚焦上方标签后按 ← → 切换</span>
               </div>
             </div>
           </div>
@@ -317,7 +317,7 @@
               <h3 id="terminal-title">命令行与便携模式</h3>
               <button id="copy-cli" class="copy-btn" type="button">复制</button>
             </div>
-            <pre class="code-block"><code id="cli-code"><span class="cli-comment"># 打开多个文件（已打开标签自动复用）</span>
+            <pre class="code-block"><code id="cli-code"><span class="cli-comment"># 在新窗口打开多个文件，同一窗口内重复打开时复用标签</span>
 <span class="cli-line">LiteText.exe notes.txt data.csv</span>
 
 <span class="cli-comment"># 便携模式：配置、草稿与样式存放在指定目录</span>

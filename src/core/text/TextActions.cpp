@@ -1,5 +1,6 @@
 #include "TextActions.h"
 #include "GraphemeUtils.h"
+#include "core/document/FileMetadata.h"
 #include <QHash>
 #include <QSet>
 #include <QUrl>
@@ -40,7 +41,10 @@ TextResult clean(const QByteArray& input, A action, const QString& parameter, co
     const bool frequency = action == A::Unique || action == A::Duplicate || action == A::Dedupe;
     auto readLine = [&](qsizetype& i, QByteArrayView& ending) {
         const auto start = i;
-        while (i < bytes.size() && bytes[i] != '\r' && bytes[i] != '\n') ++i;
+        while (i < bytes.size() && bytes[i] != '\r' && bytes[i] != '\n') {
+            if ((i & 65535) == 0 && stop) break;
+            ++i;
+        }
         const auto text = bytes.sliced(start,i-start);
         const auto end = i;
         if (i < bytes.size() && bytes[i] == '\r') ++i;
@@ -53,6 +57,7 @@ TextResult clean(const QByteArray& input, A action, const QString& parameter, co
         for (qsizetype i = 0; i < bytes.size();) {
             if (stop) return cancelledResult();
             const auto text = readLine(i, ending);
+            if (stop) return cancelledResult();
             if (sort) {
                 if (lines.size() >= maxSortLines)
                     return {{}, QStringLiteral("排序行数过多，请缩小选区或使用大文件排序。"), {}, 0};
@@ -82,6 +87,7 @@ TextResult clean(const QByteArray& input, A action, const QString& parameter, co
     for (qsizetype i = 0; i < bytes.size();) {
         if (stop) return cancelledResult();
         auto line = readLine(i, ending);
+        if (stop) return cancelledResult();
         if (sort) line = lines[sortedIndex++];
         bool keep = true;
         switch (action) {
@@ -133,14 +139,14 @@ TextResult spelling(const QString& text, const QString& directory, const std::at
     const auto unload = qScopeGuard([library] { FreeLibrary(library); });
     auto resolve = [library](const char* name) { return GetProcAddress(library, name); };
     auto dictionaryPath = [](const QString& path) {
-        const auto native = QDir::toNativeSeparators(path).toStdWString();
-        const DWORD length = GetShortPathNameW(native.c_str(), nullptr, 0);
-        if (length) {
-            std::wstring shortPath(length, 0);
-            const DWORD count = GetShortPathNameW(native.c_str(), shortPath.data(), length);
-            if (count && count < length) return QString::fromWCharArray(shortPath.data(), count).toUtf8();
-        }
-        return QString::fromStdWString(native).toUtf8();
+        // Hunspell 用扩展路径前缀识别 UTF-8，普通路径按系统代码页打开。
+        auto native = QDir::toNativeSeparators(path);
+        if (native.startsWith("\\\\?\\")) return native.toUtf8();
+        const auto local = native.toLocal8Bit();
+        if (local.size() < MAX_PATH && QString::fromLocal8Bit(local) == native) return local;
+        if (native.startsWith("\\\\")) native = "\\\\?\\UNC\\" + native.mid(2);
+        else native.prepend("\\\\?\\");
+        return native.toUtf8();
     };
 #else
     QLibrary library(dll);
@@ -173,7 +179,7 @@ TextResult spelling(const QString& text, const QString& directory, const std::at
     return r;
 }
 
-QString decodeEscapes(const QString& input, bool html, bool& ok) {
+QString decodeEscapes(const QString& input, bool html, bool& ok, const std::atomic<bool>& stop) {
     static const QRegularExpression entity(R"(&(amp|lt|gt|quot|apos|#x[0-9a-fA-F]+|#[0-9]+);)");
     static const QRegularExpression unicode(R"(\\(\\|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|u|U))");
     static const QHash<QString,QString> predefined{{"amp","&"},{"lt","<"},{"gt",">"},{"quot","\""},{"apos","'"},{"\\","\\"}};
@@ -181,6 +187,7 @@ QString decodeEscapes(const QString& input, bool html, bool& ok) {
     qsizetype pos = 0;
     auto it = (html ? entity : unicode).globalMatch(input);
     while (it.hasNext()) {
+        if (stop) return {};
         auto m = it.next();
         out += QStringView(input).mid(pos,m.capturedStart()-pos);
         auto code = m.captured(1);
@@ -211,7 +218,21 @@ TextResult transformText(const QByteArray& input, A action, const QString& param
         return r;
     }
     if (action <= A::Cr) return clean(input,action,parameter,stop);
+    if (action == A::Base64 || action == A::Url) {
+        // Base64 的分块必须按完整三字节组对齐，百分号编码可直接逐字节处理。
+        constexpr qsizetype chunkSize = 3 * 64 * 1024;
+        for (qsizetype pos = 0; pos < input.size(); pos += chunkSize) {
+            if (stop) return cancelledResult();
+            const auto part = input.mid(pos, chunkSize);
+            const auto encoded = action == A::Base64 ? part.toBase64() : part.toPercentEncoding();
+            if (r.bytes.size() + encoded.size() > FileLimits::regularBytes)
+                return {{}, QStringLiteral("编码结果超出常规文档容量，请缩小选区。"), {}, 0};
+            r.bytes += encoded;
+        }
+        return stop ? cancelledResult() : r;
+    }
     auto text = QString::fromUtf8(input);
+    if (stop) return cancelledResult();
     bool valid = true;
     switch (action) {
     case A::NFC: text = text.normalized(QString::NormalizationForm_C); break;
@@ -221,6 +242,7 @@ TextResult transformText(const QByteArray& input, A action, const QString& param
     case A::Wide:
     case A::Narrow:
         for (auto& ch : text) {
+            if (stop.load(std::memory_order_relaxed)) return cancelledResult();
             const int u = ch.unicode();
             if (action == A::Wide && u >= 32 && u <= 126) ch = QChar(u == 32 ? 0x3000 : u+0xfee0);
             if (action == A::Narrow && (u == 0x3000 || (u >= 0xff01 && u <= 0xff5e)))
@@ -229,18 +251,28 @@ TextResult transformText(const QByteArray& input, A action, const QString& param
         break;
     case A::Upper: text = text.toUpper(); break;
     case A::Lower: text = text.toLower(); break;
-    case A::Entities: text = text.toHtmlEscaped().replace('\'',"&apos;"); break;
-    case A::Unentities: case A::Unescape: text = decodeEscapes(text,action==A::Unentities,valid); break;
+    case A::Entities:
+        for (qsizetype pos = 0; pos < text.size();) {
+            if (stop) return cancelledResult();
+            auto n = std::min<qsizetype>(text.size() - pos, 64 * 1024);
+            if (pos + n < text.size() && text.at(pos + n - 1).isHighSurrogate()) --n;
+            r.bytes += text.mid(pos, n).toHtmlEscaped().replace('\'', "&apos;").toUtf8();
+            if (r.bytes.size() > FileLimits::regularBytes)
+                return {{}, QStringLiteral("转义结果超出常规文档容量，请缩小选区。"), {}, 0};
+            pos += n;
+        }
+        return r;
+    case A::Unentities: case A::Unescape: text = decodeEscapes(text,action==A::Unentities,valid,stop); break;
     case A::Escape:
         for (auto ch : text) {
             if (stop) return cancelledResult();
             if (ch == '\\') r.bytes += "\\\\";
             else if (ch.unicode() < 128) r.bytes += char(ch.unicode());
             else r.bytes += "\\u" + QByteArray::number(ch.unicode(),16).rightJustified(4,'0');
+            if (r.bytes.size() > FileLimits::regularBytes)
+                return {{}, QStringLiteral("转义结果超出常规文档容量，请缩小选区。"), {}, 0};
         }
         return r;
-    case A::Base64: r.bytes = input.toBase64(); return r;
-    case A::Url: r.bytes = input.toPercentEncoding(); return r;
     case A::Unurl:
     case A::Unbase64: {
         if (action == A::Unurl) {
@@ -251,14 +283,17 @@ TextResult transformText(const QByteArray& input, A action, const QString& param
             valid = bool(decoded);
             r.bytes = decoded.decoded;
         }
+        if (stop) return cancelledResult();
         if (!valid || r.bytes.contains('\0') || !r.bytes.isValidUtf8())
             r.error = QStringLiteral("编码无效或解码结果不是 UTF-8 文本，原文未修改。");
         return r;
     }
     case A::Validate: {
         qsizetype suspicious = 0;
-        for (auto ch : text)
+        for (auto ch : text) {
+            if (stop.load(std::memory_order_relaxed)) return cancelledResult();
             if (ch == QChar::ReplacementCharacter || (ch.category() == QChar::Other_Control && !ch.isSpace())) ++suspicious;
+        }
         r.report = QStringLiteral("UTF-8 有效，可疑控制字符或替换字符共 %1 个。").arg(suspicious);
         return r;
     }
@@ -280,8 +315,9 @@ TextResult transformText(const QByteArray& input, A action, const QString& param
     case A::Spell: return spelling(text,parameter,stop);
     default: r.error = QStringLiteral("未识别的文本操作。"); return r;
     }
+    if (stop) return cancelledResult();
     if (!valid) r.error = QStringLiteral("转义序列或 Unicode 码位无效，已取消。");
     else r.bytes = text.toUtf8();
-    return r;
+    return stop ? cancelledResult() : r;
 }
 } // namespace litetext

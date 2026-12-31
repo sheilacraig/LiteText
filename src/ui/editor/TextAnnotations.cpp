@@ -81,7 +81,7 @@ QString keyFor(const ScintillaDocument& doc) {
 QString fileRevision(const ScintillaDocument& doc) {
     const auto& disk=doc.diskMeta();
     return QStringLiteral("%1/%2/%3/%4").arg(disk.fileSize).arg(disk.mtimeMsUtc)
-        .arg(disk.mtime100ns).arg(doc.encoding().name);
+        .arg(disk.mtime100ns).arg(doc.diskEncoding());
 }
 }
 
@@ -110,15 +110,19 @@ void ScintillaDocument::loadMarks() {
     const auto key=keyFor(*this);
     if (!key.isEmpty() && QFile::exists(TextMarks::storagePath(key))) {
         const auto revision = m_filePath.isEmpty() ? draftRevision() : fileRevision(*this);
-        if (!TextMarks::read(key, revision, totalBytes(), spans))
-            emit pageStatus(tr("文件已变化或标注数据无效，未应用旧标注。"));
+        try {
+            if (!TextMarks::read(key, revision, totalBytes(), spans))
+                emit pageStatus(tr("文件已变化或标注数据无效，未应用旧标注。"));
+        } catch (const std::bad_alloc&) {
+            emit pageStatus(tr("内存不足，未载入本地标注。"));
+        }
     }
     m_marks.reset(std::move(spans));
     ++m_markVersion;
     renderMarks();
 }
 
-void ScintillaDocument::writeMarks(const TextMarks::Spans& spans, bool isCurrent) {
+void ScintillaDocument::writeMarks(const TextMarks::Spans& spans, bool isCurrent) try {
     // 普通文档保存不需要解析标注路径或访问本地数据目录。
     if (!m_markDirty && spans.isEmpty()) return;
     const auto key=keyFor(*this);
@@ -177,6 +181,9 @@ void ScintillaDocument::writeMarks(const TextMarks::Spans& spans, bool isCurrent
         return;
     }
     if (isCurrent) m_markDirty=false;
+} catch (const std::bad_alloc&) {
+    m_markDirty=true;
+    emit pageStatus(tr("内存不足，未能保存本地标注。"));
 }
 
 void ScintillaDocument::persistMarks(bool detaching) {
@@ -214,14 +221,38 @@ void ScintillaDocument::flushDraftMarks(std::function<void(bool)> done) {
 
 void ScintillaDocument::captureSaveMetadata() {
     m_savingMarks=m_marks.spans();
+    m_savingEncoding=m_encoding.name;
 }
 
 int ScintillaDocument::undoStep() const {
     return m_view?int(m_view->send(SCI_GETUNDOCURRENT)):0;
 }
 
+void ScintillaDocument::beginMarkBatch() {
+    m_markBatch=MarkBatch{m_marks,m_pages?m_pages->previousMarks:TextMarks::Spans{},
+                          undoStep(),m_markDirty,m_pages && m_pages->capturedMarks};
+}
+
+void ScintillaDocument::finishMarkBatch(bool commit) {
+    if (!m_markBatch) return;
+    auto& batch=*m_markBatch;
+    if (commit) {
+        m_marks.recordBatch(batch.first,undoStep(),batch.original.spans());
+    } else {
+        m_marks=std::move(batch.original);
+        m_markDirty=batch.dirty;
+        if (m_pages) {
+            m_pages->previousMarks=std::move(batch.previousMarks);
+            m_pages->capturedMarks=batch.captured;
+        }
+        // 正文回滚时指示器也会移动，需按原始标注重新绘制，但不能因此覆盖已保存的标注。
+        renderMarks();
+    }
+    m_markBatch.reset();
+}
+
 void ScintillaDocument::trackSplice(int type,qint64 pos,qint64 length) {
-    if (m_resettingText || !m_view || length<=0) return;
+    if (m_resettingText || !m_view || length<=0 || (m_markBatch && (type & SC_PERFORMED_UNDO))) return;
     if (m_pages && !m_pages->capturedMarks) {
         m_pages->previousMarks=m_marks.spans();
         m_pages->capturedMarks=true;
@@ -229,7 +260,7 @@ void ScintillaDocument::trackSplice(int type,qint64 pos,qint64 length) {
     if (m_marks.spans().isEmpty() && !m_markDirty && !m_marks.hasHistory()) return;
     const bool undo=type & SC_PERFORMED_UNDO;
     m_marks.splice(pageStart()+pos,length,type & SC_MOD_INSERTTEXT,undoStep()-(undo?0:1),
-                   undo,type & SC_PERFORMED_REDO);
+                   undo,type & SC_PERFORMED_REDO,m_markBatch.has_value());
     ++m_markVersion;
     m_markWriteGen->fetch_add(1, std::memory_order_acq_rel);
     if (m_pages && !m_view->send(SCI_GETMODIFY)) {
@@ -331,17 +362,17 @@ void ScintillaDocument::renderMarks() {
     m_view->send(SCI_SETINDICATORVALUE,value);
     const bool fontLayoutChanged = (visibleFontSpans != m_lastFontSpans);
     // 字形改变会影响字宽和折行，通知视图重新排版，保留词法器原有字节。
-    if (fonts && !m_markFonts) {
-        if (auto* editor=qobject_cast<ScintillaEditorView*>(m_view.data()))
-            editor->configureMarks(*editor);
-    } else if (fontLayoutChanged) {
-        m_view->send(SCI_STYLESETBOLD,firstVariant,1);
-    }
     if (fontLayoutChanged) {
         m_lastFontSpans = std::move(visibleFontSpans);
-        emit markLayoutChanged();
+        emit markLayoutChanged(fonts && !m_markFonts);
     }
     m_markFonts=fonts;
+}
+
+void ScintillaEditorView::refreshMarkLayout(bool prepareFonts) {
+    // 最后一处标注移除时，各视图也要使本地字形布局缓存失效。
+    if (prepareFonts) configureMarks(*this);
+    else send(SCI_STYLESETBOLD,firstVariant,1);
 }
 
 void ScintillaEditorView::configureMarks(ScintillaEditBase& view) const {
@@ -355,8 +386,7 @@ void ScintillaEditorView::configureMarks(ScintillaEditBase& view) const {
     view.send(SCI_INDICSETSTYLE,strike,INDIC_STRIKE);
     view.send(SCI_INDICSETFORE,strike,bgr(m_palette.editorFg));
     view.send(SCI_INDICSETSTYLE,fontMask,INDIC_HIDDEN);
-    // 未标注的普通视图无需设置全部字形变体。分屏共享文档，预先准备两侧字体。
-    if (&view==this && m_doc->marks().isEmpty()) return;
+    if (m_doc->marks().isEmpty()) return;
     // 为每种字形组合预留语法配色，主题切换时一起更新。
     const QColor colors[]={m_palette.editorFg,m_palette.syntaxKeyword,m_palette.syntaxString,
         m_palette.syntaxComment,m_palette.syntaxNumber,m_palette.syntaxType,

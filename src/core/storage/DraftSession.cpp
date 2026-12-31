@@ -47,7 +47,7 @@ void DraftStore::setUnrestoredDrafts(const QVector<DraftEntry>& entries) {
     m_unrestored = entries;
 }
 
-bool DraftStore::saveSession(const DraftSession& current, QString* backupPath) {
+bool DraftStore::saveSession(const DraftSession& current, QString* backupPath, const std::atomic_bool* invalidated) {
     if (backupPath) backupPath->clear();
     std::lock_guard<std::mutex> lock(m_mutex);
     DraftSession session = current;
@@ -103,6 +103,7 @@ bool DraftStore::saveSession(const DraftSession& current, QString* backupPath) {
             return false;
         }
     }
+    if (invalidated && *invalidated) return false;
     if (!writeInstances(sessionFilePath(), instances)) {
         return false;
     }
@@ -194,6 +195,18 @@ static bool definitelyMissing(const QString& path) {
 #endif
 }
 
+// 上次已写出正文却未能提交清单时，仅清理逐字节确认相同的旧副本。
+static bool identicalDrafts(const QString& oldPath, const QString& modernPath) {
+    QFile oldFile(oldPath), modern(modernPath);
+    if (!oldFile.open(QIODevice::ReadOnly) || !modern.open(QIODevice::ReadOnly)
+        || oldFile.size() != modern.size()) return false;
+    while (!oldFile.atEnd()) {
+        const auto chunk = oldFile.read(64 * 1024);
+        if (chunk.isEmpty() || chunk != modern.read(chunk.size())) return false;
+    }
+    return modern.atEnd() && oldFile.error() == QFileDevice::NoError && modern.error() == QFileDevice::NoError;
+}
+
 DraftSession DraftStore::claimRecoverableSession(bool* committed, bool* legacyPending, QString* backupPath) {
     if (backupPath) backupPath->clear();
     if (legacyPending) *legacyPending = false;
@@ -267,9 +280,11 @@ DraftSession DraftStore::claimRecoverableSession(bool* committed, bool* legacyPe
             const DraftSession legacy = parseSessionObject(*maybeLegacy, nullptr);
             const int baseOffset = static_cast<int>(claimed.drafts.size());
             for (const auto& d : legacy.drafts) {
-                if (seenIds.contains(d.draftId)) continue;
                 const QString modernPath = draftFilePath(d.draftId);
                 const QString oldTxtPath = legacyDraftFilePath(d.draftId);
+                if (!definitelyMissing(oldTxtPath) && !definitelyMissing(modernPath) &&
+                    identicalDrafts(oldTxtPath, modernPath)) legacyTxtFilesToCleanup.push_back(oldTxtPath);
+                if (seenIds.contains(d.draftId)) continue;
                 if (definitelyMissing(modernPath)) {
                     if (definitelyMissing(oldTxtPath)) continue;
                     QFile oldFile(oldTxtPath);

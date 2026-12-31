@@ -33,6 +33,13 @@ private slots:
     void test_close_timeout_keeps_window_open_and_ignores_late_completion();
     void test_close_prompt_tracks_document_during_save();
     void test_close_after_conflict_or_failed_save();
+    void test_draft_retyped_while_empty_snapshot_pending();
+    void test_draft_directory_switch_failure_keeps_old_owner();
+    void test_continuous_draft_input_is_checkpointed();
+    void test_discard_failed_draft_removes_old_copy();
+    void test_deferred_save_rejects_changed_target();
+    void test_pending_save_keeps_blank_tab_identity();
+    void test_ignore_external_change_until_next_write();
     void test_close_after_save_rechecks_guards_data();
     void test_close_after_save_rechecks_guards();
     void test_edit_immediately_after_draft_restore_data();

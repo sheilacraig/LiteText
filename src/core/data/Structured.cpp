@@ -113,8 +113,8 @@ QString formatText(const QString& input, bool xml, QString& error, const std::at
             kinds.last() |= 1;
         else if (reader.isEndElement() && !kinds.isEmpty() && kinds.takeLast() == 3)
             mixed = true;
-        if (reader.isCDATA() || (!kinds.isEmpty() && (reader.isComment() || reader.isProcessingInstruction())))
-            mixed = true;
+        if (!kinds.isEmpty() && reader.isComment()) kinds.last() |= 2;
+        if (reader.isCDATA() || (!kinds.isEmpty() && reader.isProcessingInstruction())) mixed = true;
     }
     if (reader.hasError()) {
         error = QString("XML 第 %1 行，第 %2 列 · %3")

@@ -3,6 +3,8 @@
 #include "ui/editor/ScintillaEditorView.h"
 #include "core/storage/AppPaths.h"
 #include "core/io/FileIO.h"
+#include "core/text/ReplaceOrchestrator.h"
+#include <QInputMethodEvent>
 #include "ui/editor/EditorTools.h"
 #include "ui/theme/ThemeManager.h"
 #include "ui/commands/CommandRegistry.h"
@@ -243,6 +245,117 @@ void PhaseTwoTests::styleEditing() {
     QCOMPARE(d->marks().last().start,9);
 }
 
+void PhaseTwoTests::preserveBatchMarks() {
+    QTemporaryDir dir;
+    const auto previous=AppPaths::portableBaseDir();
+    AppPaths::setPortableBaseDir(dir.path());
+    const auto cleanup=qScopeGuard([&]{ AppPaths::setPortableBaseDir(previous); });
+    const auto path=dir.filePath("marked.txt");
+    QFile file(path);
+    const auto text=QByteArray("xa").repeated(100);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(text),text.size());
+    file.close();
+    ScintillaEditorView v;
+    auto d=v.scintillaDocument();
+    QCOMPARE(d->loadFromFile(path).error,OpenError::None);
+    d->setByteSelection(0,text.size());
+    d->applyMark(TextMarks::Bold);
+    const auto original=d->marks();
+    const auto sidecar=TextMarks::storagePath("file:"+FileIO::canonicalPathKey(path));
+    const auto hash=digest(sidecar);
+    QVERIFY(!hash.isEmpty());
+    for (const bool commit : {false,true}) {
+        d->captureSaveMetadata();
+        const auto savedVersion=d->contentVersion();
+        QVERIFY(d->beginReplacement(d->contentVersion()));
+        for (int i=0;i<100;++i) QVERIFY(d->applyReplacementBlock(2*i,2*i+1,"y"));
+        if (!commit) {
+            QVERIFY(d->acceptSavedSnapshot(path,d->diskMeta(),savedVersion));
+            QCOMPARE(digest(sidecar),hash);
+            int remaining=100;
+            while (!d->rollbackReplacementSlice()) QVERIFY(--remaining>0);
+        }
+        d->finishReplacement(commit,{});
+        if (commit) {
+            const auto changed=d->marks();
+            QVERIFY(changed!=original);
+            d->undo();
+            QVERIFY(d->marks()==original);
+            d->redo();
+            QVERIFY(d->marks()==changed);
+            d->undo();
+        }
+        QCoreApplication::processEvents();
+        QCOMPARE(d->allBytes(),text);
+        QVERIFY(d->marks()==original);
+        QVERIFY(!d->isModified());
+        QCOMPARE(digest(sidecar),hash);
+    }
+    QCOMPARE(d->replaceAll("x","yy",{}).replacedCount,100);
+    d->undo();
+    QVERIFY(d->marks()==original);
+    d->undo();
+    QVERIFY(d->marks().isEmpty());
+    d->redo();
+    QVERIFY(d->marks()==original);
+    ReplaceOrchestrator worker;
+    MatchCountRequest request;
+    request.docId=d->docId();
+    request.docVersion=d->contentVersion();
+    request.replacement="abc";
+    MatchCountResult plan;
+    plan.cancelled=true;
+    QSignalSpy finished(&worker,&ReplaceOrchestrator::replacementFinished);
+    worker.start(d.get(),d.get(),request,d->byteLength(),false,&plan);
+    QCOMPARE(worker.phase(),ReplaceOrchestrator::Phase::Idle);
+    QCOMPARE(finished.size(),1);
+    QVERIFY(!finished.first().first().toBool());
+    TextMarks::Spans many;
+    for (int i=0;i<5000;++i) many.append({i,i+1,{i%2,-1,0}});
+    TextMarks marks;
+    marks.reset(many);
+    marks.splice(0,many.size(),false,0,false,false);
+    marks.splice(0,many.size(),true,0,true,false);
+    QVERIFY(marks.spans()==many);
+    marks.splice(0,1,false,0,false,false);
+    marks.splice(0,1,true,0,true,false);
+    QVERIFY(marks.spans()==many);
+}
+
+void PhaseTwoTests::splitImeAndMarkers() {
+    MainWindow w(false);
+    w.disableDraftAutoSave();
+    w.resize(900,500);
+    w.show();
+    auto* left=w.currentScintillaView();
+    left->setInitialContent("one two\n",true);
+    auto d=left->scintillaDocument();
+    auto* tools=w.editorTools();
+    tools->setMarkers({"one","two"});
+    tools->split(Qt::Horizontal,w.currentTabIndex());
+    auto* right=tools->secondView();
+    QVERIFY(right);
+    QCOMPARE(right->send(SCI_INDICGETSTYLE,22),INDIC_ROUNDBOX);
+    QCOMPARE(left->send(SCI_INDICGETFORE,23),right->send(SCI_INDICGETFORE,23));
+    tools->activateSplit(true);
+    d->setByteSelection(0,0);
+    QSignalSpy updates(d.get(),&ScintillaDocument::stateChanged);
+    QInputMethodEvent preedit("pinyin",{});
+    QApplication::sendEvent(right,&preedit);
+    QCOMPARE(updates.size(),1);
+    QVERIFY(left->isImeComposing() && right->isImeComposing());
+    QInputMethodEvent commit("yin",{});
+    commit.setCommitString(QStringLiteral("拼音"));
+    QApplication::sendEvent(right,&commit);
+    QCOMPARE(updates.size(),2);
+    QVERIFY(!left->isImeComposing() && !right->isImeComposing());
+    QCOMPARE(d->allBytes(),QByteArray("拼音one two\n"));
+    d->setReadOnlyMode(true);
+    QApplication::sendEvent(right,&preedit);
+    QVERIFY(!left->isImeComposing() && !right->isImeComposing());
+}
+
 void PhaseTwoTests::styleRendering() {
     // 仅为无界面像素对比加载真实字体，避免改变其它基准测试的字体环境。
     QVector<int> fonts;
@@ -408,12 +521,15 @@ void PhaseTwoTests::styleReviewFixes() {
         d->insertUtf8AtCaret("2");
         d->setByteSelection(0,2);
         d->applyMark(TextMarks::Underline);
-        QTimer::singleShot(20,&w,[&] {
-            auto* dlg=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        QTimer historyDialog;
+        connect(&historyDialog, &QTimer::timeout, &w, [&] {
+            auto* dlg = qobject_cast<QDialog*>(QApplication::activeModalWidget());
             if (!dlg) return;
+            historyDialog.stop();
             if (auto* history=dlg->findChild<QListWidget*>()) history->setCurrentRow(0);
             dlg->accept();
         });
+        historyDialog.start(10);
         bool triggered=false;
         for (auto* a:w.findChildren<QAction*>()) {
             if (a->text()==QStringLiteral("撤销历史…")) { a->trigger(); triggered=true; break; }

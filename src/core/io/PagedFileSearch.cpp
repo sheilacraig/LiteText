@@ -47,7 +47,7 @@ PagedFile::Match PagedFile::search(const QByteArray& needle, qint64 origin, bool
             std::atomic<int> nextSlot{0};
             auto scanWorker = [&] {
                 QFile f(path);
-                if (!f.open(QIODevice::ReadOnly)) return;
+                if (!FileIO::openSharedRead(f)) return;
                 QByteArray buf(qsizetype(kBlockBytes + overlap + 8), Qt::Uninitialized);
                 while (!stop) {
                     const int slot = nextSlot.fetch_add(1, std::memory_order_relaxed);
@@ -115,10 +115,11 @@ PagedFile::Match PagedFile::search(const QByteArray& needle, qint64 origin, bool
     }
 
     const auto scan=[&](qint64 lo,qint64 hi) {
-        qint64 cursor=forward?lo:hi, consumed=lo;
-        while (!stop && (forward?cursor<hi:cursor>lo)) {
-            const auto begin=forward?cursor:std::max(lo,cursor-FileIO::kStreamChunkSize);
-            const auto end=forward?std::min(hi,begin+FileIO::kStreamChunkSize):cursor;
+        const bool ascending = countOnly || forward;
+        qint64 cursor=ascending?lo:hi, consumed=lo;
+        while (!stop && (ascending?cursor<hi:cursor>lo)) {
+            const auto begin=ascending?cursor:std::max(lo,cursor-FileIO::kStreamChunkSize);
+            const auto end=ascending?std::min(hi,begin+FileIO::kStreamChunkSize):cursor;
             const auto length=std::min(hi,end+overlap)-begin;
             const auto bytes=read(begin,length);
             if (bytes.size()!=length) { result.count=-1; return; }
@@ -137,10 +138,10 @@ PagedFile::Match PagedFile::search(const QByteArray& needle, qint64 origin, bool
                         result.start=at;
                         result.end=begin+skip+b;
                         return !forward;
-                    },&stop);
+                    },&stop,!ascending);
             }
             if (result.start>=0) return;
-            cursor=forward?end:begin;
+            cursor=ascending?end:begin;
         }
     };
     if (countOnly) scan(0,size);
@@ -176,7 +177,7 @@ qint64 PagedFile::find(const QByteArray& needle, qint64 start, bool forward, con
         qint64 bestPos = -1;
         auto worker = [&] {
             QFile f(path);
-            if (!f.open(QIODevice::ReadOnly)) { ioError = true; return; }
+            if (!FileIO::openSharedRead(f)) { ioError = true; return; }
             QByteArray buf(qsizetype(kBlockBytes + overlap), Qt::Uninitialized);
             while (!stop && !ioError.load(std::memory_order_relaxed)) {
                 const qint64 step = nextStep.fetch_add(1, std::memory_order_relaxed);

@@ -6,6 +6,7 @@
 #include <QJsonObject>
 #include <QPointer>
 #include <QTimer>
+#include <memory>
 
 namespace litetext {
 
@@ -32,11 +33,8 @@ QString MockAiServer::endpointUrl() const {
 
 void MockAiServer::onNewConnection() {
     while (QTcpSocket* sock = m_server.nextPendingConnection()) {
-        auto* buf = new QByteArray();
-        connect(sock, &QTcpSocket::disconnected, sock, [sock, buf]() {
-            delete buf;
-            sock->deleteLater();
-        });
+        auto buf = std::make_shared<QByteArray>();
+        connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
         connect(sock, &QTcpSocket::readyRead, this, [this, sock, buf]() {
             buf->append(sock->readAll());
             const int headerEnd = buf->indexOf("\r\n\r\n");

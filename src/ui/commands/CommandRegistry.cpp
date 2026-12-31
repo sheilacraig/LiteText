@@ -170,7 +170,7 @@ void CommandRegistry::rebuildAiTemplateMenus(const QVector<AiTemplate>& template
     if (!m_aiTemplatesMenu) return;
     m_aiTemplatesMenu->clear();
     for (const auto& tpl : templates) {
-        auto* item = m_aiTemplatesMenu->addAction(AppIcons::forTemplateId(tpl.id), tpl.name, this, [onInvokeTemplate, tpl]() {
+        auto* item = m_aiTemplatesMenu->addAction(AppIcons::forTemplateId(tpl.id), QString(tpl.name).replace("&", "&&"), this, [onInvokeTemplate, tpl]() {
             if (onInvokeTemplate) onInvokeTemplate(tpl);
         });
         item->setData(tpl.id);
@@ -206,7 +206,7 @@ void CommandRegistry::execEditorContextMenu(const QPoint& globalPos,
         aiSettings.enabled ? QStringLiteral("AI 选区命令") : QStringLiteral("AI 选区命令（已关闭）"));
     aiSub->setEnabled(aiSettings.enabled);
     for (const auto& tpl : templates) {
-        auto* act = aiSub->addAction(AppIcons::forTemplateId(tpl.id), tpl.name, [onInvokeTemplate, tpl]() {
+        auto* act = aiSub->addAction(AppIcons::forTemplateId(tpl.id), QString(tpl.name).replace("&", "&&"), [onInvokeTemplate, tpl]() {
             if (onInvokeTemplate) onInvokeTemplate(tpl);
         });
         act->setEnabled(hasSel);
@@ -242,9 +242,10 @@ void CommandRegistry::syncEditorActionStates(const IEditorView* view, const Sele
         a->setEnabled(hasDoc && !doc->usesLongLineMode());
         a->setChecked(hasDoc && view->wordWrap());
     }
-    if (auto* a = action(CommandId::ViewReadOnly); a && doc) {
+    if (auto* a = action(CommandId::ViewReadOnly); a) {
         QSignalBlocker b(a);
-        a->setChecked(doc->isReadOnly());
+        a->setEnabled(hasDoc && !doc->isApplyingReplacement());
+        a->setChecked(readOnly);
     }
 }
 
@@ -256,7 +257,8 @@ void CommandRegistry::syncAiSettingsState(const AiSettings& settings) {
     if (auto* a = action(CommandId::AiInlineComplete)) {
         const QKeySequence shortcut(settings.inlineShortcut);
         a->setShortcut({});
-        for (const auto* item : std::as_const(m_actions)) {
+        const auto actions = (parent() ? parent() : this)->findChildren<QAction*>();
+        for (const auto* item : actions) {
             if (item == a || shortcut.isEmpty()) continue;
             for (const auto& bound : item->shortcuts()) {
                 if (bound.isEmpty()) continue;

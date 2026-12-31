@@ -14,7 +14,7 @@
 namespace litetext {
 
 void ScintillaEditorView::setGhostSuggestion(const QString& text, uint64_t expectedVersion, int64_t expectedCaret) {
-    if (text.isEmpty() || m_imeComposing || m_doc->isReadOnly()) return;
+    if (text.isEmpty() || isImeComposing() || m_doc->isReadOnly()) return;
     const int64_t currentCaret = static_cast<int64_t>(send(SCI_GETCURRENTPOS));
     if (expectedVersion != m_doc->viewVersion() || expectedCaret != currentCaret) {
         return;
@@ -31,7 +31,11 @@ void ScintillaEditorView::clearGhostSuggestion() {
 }
 
 bool ScintillaEditorView::acceptGhostSuggestion() {
-    if (!m_ghost.isActive() || m_imeComposing || m_doc->isReadOnly()) return false;
+    if (!m_ghost.isActive() || isImeComposing()) return false;
+    if (m_doc->isReadOnly() || m_doc->isApplyingReplacement()) {
+        clearGhostSuggestion();
+        return false;
+    }
     const int64_t currentCaret = static_cast<int64_t>(send(SCI_GETCURRENTPOS));
     if (!m_ghost.matches(m_doc->viewVersion(), currentCaret) || send(SCI_GETSELECTIONS) != 1 ||
         send(SCI_GETSELECTIONSTART) != send(SCI_GETSELECTIONEND)) {
@@ -56,7 +60,7 @@ bool ScintillaEditorView::acceptGhostSuggestion() {
 void ScintillaEditorView::paintEvent(QPaintEvent* event) {
     ScintillaEditBase::paintEvent(event);
 
-    if (!m_ghost.isActive() || m_imeComposing) return;
+    if (!m_ghost.isActive() || isImeComposing()) return;
     const int64_t caretPos = static_cast<int64_t>(send(SCI_GETCURRENTPOS));
     if (!m_ghost.matches(m_doc->viewVersion(), caretPos)) return;
 
@@ -78,27 +82,29 @@ void ScintillaEditorView::paintEvent(QPaintEvent* event) {
                   y,
                   lineHeight,
                   atLineEnd,
-                  m_prefs.fontFamily,
-                  m_prefs.fontSizePt,
+                  m_prefs.fontFamily.isEmpty() ? QStringLiteral("Cascadia Mono") : m_prefs.fontFamily,
+                  std::max(1, std::clamp(m_prefs.fontSizePt, 7, 48) + int(send(SCI_GETZOOM))),
                   m_palette);
 }
 
 void ScintillaEditorView::keyPressEvent(QKeyEvent* event) {
-    if (!m_imeComposing && m_ghost.isActive()) {
+    if (!isImeComposing() && m_ghost.isActive()) {
         if (event->key()==Qt::Key_Right && event->modifiers()==Qt::ControlModifier) {
             const auto caret=send(SCI_GETCURRENTPOS);
             const auto text=m_ghost.text();
             const auto first=GraphemeUtils::sliceFirstGraphemes(text,1);
             if (m_ghost.matches(m_doc->viewVersion(),caret) && !first.isEmpty()) {
                 setGhostSuggestion(first,m_doc->viewVersion(),caret);
-                if (acceptGhostSuggestion() && text.size()>first.size())
-                    setGhostSuggestion(text.mid(first.size()),m_doc->viewVersion(),send(SCI_GETCURRENTPOS));
+                if (acceptGhostSuggestion()) {
+                    if (text.size() > first.size())
+                        setGhostSuggestion(text.mid(first.size()), m_doc->viewVersion(), send(SCI_GETCURRENTPOS));
+                    event->accept();
+                    return;
+                }
             }
-            event->accept();
-            return;
+            clearGhostSuggestion();
         }
-        if (event->key() == Qt::Key_Tab && event->modifiers() == Qt::NoModifier) {
-            acceptGhostSuggestion();
+        if (event->key() == Qt::Key_Tab && event->modifiers() == Qt::NoModifier && acceptGhostSuggestion()) {
             event->accept();
             return;
         }
@@ -142,12 +148,13 @@ QVariant ScintillaEditorView::inputMethodQuery(Qt::InputMethodQuery query) const
     while (last > caret && last < length && (send(SCI_GETCHARAT, last) & 0xc0) == 0x80) --last;
     if (query == Qt::ImSurroundingText)
         return QString::fromUtf8(m_doc->readRange(first, last - first));
-    const bool containsAnchor = anchor >= first && anchor <= last;
+    // 远端锚点截到同一段上下文的边界，保留方向，不把片段冒充完整选区。
+    const auto visibleAnchor = std::clamp<int64_t>(anchor, first, last);
     if (query == Qt::ImCurrentSelection) {
-        if (!containsAnchor) return {};
+        if (anchor != visibleAnchor) return {};
         return QString::fromUtf8(m_doc->readRange(std::min(caret, anchor), std::abs(caret - anchor)));
     }
-    const auto pos = query == Qt::ImAnchorPosition && containsAnchor ? anchor : caret;
+    const auto pos = query == Qt::ImAnchorPosition ? visibleAnchor : caret;
     return static_cast<int>(send(SCI_COUNTCODEUNITS, first, pos));
 }
 
@@ -155,18 +162,22 @@ void ScintillaEditorView::inputMethodEvent(QInputMethodEvent* event) {
     const bool hasPreedit = !event->preeditString().isEmpty();
     const bool hasCommit = !event->commitString().isEmpty();
 
-    m_imeComposing = hasPreedit;
+    if (m_doc->isReadOnly() || m_doc->isBatchEditing()) {
+        event->ignore();
+        return;
+    }
+    m_doc->setActiveView(this);
     if (hasPreedit || hasCommit) {
         clearGhostSuggestion();
     }
     // Scintilla 逐字插入预编辑串，提交时还会逐字回退。保留每段位置变化，
     // 在本次输入事件返回前一次性通知查找、草稿、AI 和状态栏。
     {
-        QScopedValueRollback<bool> processing(m_processingImeEvent, true);
+        QScopedValueRollback<bool> processing(m_doc->m_processingImeEvent, true);
         ScintillaEditBase::inputMethodEvent(event);
     }
-    if (!m_processingImeEvent && m_imeTextChanged) {
-        m_imeTextChanged = false;
+    if (!m_doc->m_processingImeEvent && m_doc->m_imeTextChanged) {
+        m_doc->m_imeTextChanged = false;
         m_doc->notifyExternalTextModified();
     }
 }
@@ -191,11 +202,7 @@ void ScintillaEditorView::dragEnterEvent(QDragEnterEvent* event) {
 
 void ScintillaEditorView::dragMoveEvent(QDragMoveEvent* event) {
     if (event->mimeData() && event->mimeData()->hasUrls()) {
-        if (hasLocalFileUrls(event->mimeData())) {
-            event->acceptProposedAction();
-        } else {
-            event->ignore();
-        }
+        event->acceptProposedAction();
         return;
     }
     ScintillaEditBase::dragMoveEvent(event);

@@ -104,7 +104,7 @@ LargeQueryResult LargeFileOps::queryPaged(const PagedFile& file,
         result.error = QStringLiteral("正则位置 %1 · %2").arg(re.patternErrorOffset()).arg(re.errorString());
         return result;
     }
-    FrequencyCounter counts(stop, result, tempDir);
+    FrequencyCounter counts(stop, result, resolveTempBase(tempDir, file.path));
     streamLines(file, stop, result.error, onProgress, [&](const LineView& lv) {
         const QString lineStr = decodeBody(lv.body);
         auto it = re.globalMatch(lineStr);

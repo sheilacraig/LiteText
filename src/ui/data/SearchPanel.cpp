@@ -174,7 +174,7 @@ void SearchPanel::select(int index, bool dir) {
 }
 
 void SearchPanel::cancelReadOnlyTask() {
-    if (replacement.isReplacing()) return replacement.requestCancellation();
+    if (replacement.isReplacing()) replacement.cancel();
     if (stop && !writing)
         *stop = true;
 }

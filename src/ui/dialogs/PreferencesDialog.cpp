@@ -1,4 +1,8 @@
 #include "PreferencesDialog.h"
+#include <QDir>
+#include <QFileInfo>
+#include <QMessageBox>
+#include <QTemporaryFile>
 #include "AiShortcutsPrefsPage.h"
 #include "EditorPrefsPage.h"
 #include "FilesPrefsPage.h"
@@ -53,13 +57,22 @@ PreferencesDialog::PreferencesDialog(const AppSettings& current, QWidget* parent
         m_baseSettings = AppSettings{};
         populateAll(m_baseSettings);
     });
-    connect(buttons->button(QDialogButtonBox::Apply), &QPushButton::clicked, this, [this]() {
-        emit applied(resultSettings());
-    });
-    connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
-        emit applied(resultSettings());
-        accept();
-    });
+    const auto apply = [this](bool closeAfter) {
+        const auto settings = resultSettings();
+        for (const auto& path : {settings.defaultSaveDir, settings.draftAutoSaveEnabled ? settings.customDraftDir : QString()}) {
+            if (path.isEmpty()) continue;
+            QTemporaryFile probe(QDir(path).filePath(".litetext-XXXXXX"));
+            if (!QDir::isAbsolutePath(path) || !QDir().mkpath(path) || !QFileInfo(path).isDir() || !probe.open()) {
+                m_navList->setCurrentRow(0);
+                QMessageBox::warning(this, tr("目录不可用"), tr("请指定可以写入的绝对目录。\n%1").arg(path));
+                return;
+            }
+        }
+        emit applied(settings);
+        if (closeAfter) accept();
+    };
+    connect(buttons->button(QDialogButtonBox::Apply), &QPushButton::clicked, this, [apply]() { apply(false); });
+    connect(buttons, &QDialogButtonBox::accepted, this, [apply]() { apply(true); });
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
 
     // Register built-in Phase 1 preference pages

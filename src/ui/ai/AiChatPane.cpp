@@ -13,14 +13,28 @@
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QTextBrowser>
+#include <QTextCursor>
 #include <QVBoxLayout>
+#include <algorithm>
 
 namespace litetext {
 
 namespace {
+constexpr qsizetype kMaxPreviewChars = 16 * 1024;
+constexpr qsizetype kVisibleMessages = 24;
+qsizetype previewEnd(const QString& s) {
+    auto end = std::min(s.size(), kMaxPreviewChars);
+    if (end > 0 && s.at(end - 1).isHighSurrogate()) --end;
+    return end;
+}
+
 QString escapePlainToHtml(const QString& s) {
-    return s.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br/>"));
+    const auto end = previewEnd(s);
+    auto text = s.left(end).toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br/>"));
+    if (end < s.size()) text += QStringLiteral("<br/>…（仅显示部分正文）");
+    return text;
 }
 } // namespace
 
@@ -34,6 +48,7 @@ AiChatPane::AiChatPane(AiService* service, QWidget* parent)
     m_newChatBtn = new QPushButton(AppIcons::get(IconId::NewFile), QStringLiteral("新建"), this);
     m_copyReplyBtn = new QPushButton(AppIcons::get(IconId::Copy), QStringLiteral("复制"), this);
     m_insertReplyBtn = new QPushButton(AppIcons::get(IconId::InsertCaret), QStringLiteral("插入"), this);
+    m_insertReplyBtn->setObjectName("chatInsertReply");
     m_newTabReplyBtn = new QPushButton(AppIcons::get(IconId::NewTab), QStringLiteral("新标签"), this);
     chatTopRow->addWidget(m_newChatBtn);
     auto* history=new QPushButton(tr("会话"),this);
@@ -87,6 +102,7 @@ AiChatPane::AiChatPane(AiService* service, QWidget* parent)
         if (!s.isEmpty()) QApplication::clipboard()->setText(s);
     });
     connect(m_insertReplyBtn, &QPushButton::clicked, this, [this]() {
+        if (!m_activeDoc || m_activeDoc->isReadOnly() || m_activeDoc->isApplyingReplacement()) return;
         const QString s = latestAssistantReply();
         if (!s.isEmpty()) emit insertAtCaretRequested(s);
     });
@@ -100,7 +116,7 @@ AiChatPane::AiChatPane(AiService* service, QWidget* parent)
     connect(&m_streamRenderTimer, &QTimer::timeout, this, [this]() {
         if (m_dirty) {
             m_dirty = false;
-            renderChatHistory();
+            appendStreamText();
         }
     });
 
@@ -179,12 +195,9 @@ void AiChatPane::stopRequest() {
 }
 
 QString AiChatPane::latestAssistantReply() const {
-    for (int i = static_cast<int>(m_chatHistory.size()) - 1; i >= 0; --i) {
-        if (m_chatHistory[i].role == QStringLiteral("assistant")) {
-            return m_chatHistory[i].content;
-        }
-    }
-    return m_streamingReply;
+    if (isBusy() || !m_lastError.isEmpty() || m_chatHistory.isEmpty() ||
+        m_chatHistory.constLast().role != QStringLiteral("assistant")) return {};
+    return m_chatHistory.constLast().content;
 }
 
 void AiChatPane::dispatchSnapshot(const AiRequestSnapshot& snap, const QString& statusMsg) {
@@ -207,6 +220,7 @@ void AiChatPane::dispatchSnapshot(const AiRequestSnapshot& snap, const QString& 
 }
 
 void AiChatPane::onSendClicked() {
+    if (isBusy()) return;
     if (!m_settings.enabled || !m_service) {
         QMessageBox::information(this, QStringLiteral("AI 已关闭"), QStringLiteral("请先启用并配置 AI 服务。"));
         return;
@@ -249,7 +263,15 @@ void AiChatPane::onPreviewClicked() {
 
 void AiChatPane::onNewChatClicked() {
     stopRequest();
-    if (!m_chatHistory.isEmpty()) m_archive[m_activeEndpointKey].prepend(conversation());
+    if (!m_chatHistory.isEmpty()) {
+        auto archived = m_archive.value(m_activeEndpointKey);
+        archived.prepend(conversation());
+        if (!fitsArchive(archived)) {
+            QMessageBox::warning(this, tr("会话空间不足"), tr("请先在会话管理中导出并清理旧会话。"));
+            return;
+        }
+        m_archive[m_activeEndpointKey] = archived;
+    }
     restoreConversation({});
     m_chatInput->clear();
     if (!m_activeEndpointKey.isEmpty()) {
@@ -319,14 +341,33 @@ void AiChatPane::onCancelled(uint64_t requestId) {
     updateActionButtons();
 }
 
+void AiChatPane::appendStreamText() {
+    const auto end = previewEnd(m_streamingReply);
+    if (m_renderedChars >= end) return;
+    auto* bar = m_chatView->verticalScrollBar();
+    const auto pos = bar->value();
+    const bool atEnd = pos >= bar->maximum() - 1;
+    QTextCursor cursor(m_chatView->document());
+    cursor.movePosition(QTextCursor::End);
+    cursor.insertText(m_streamingReply.mid(m_renderedChars, end - m_renderedChars));
+    m_renderedChars = end;
+    bar->setValue(atEnd ? bar->maximum() : pos);
+}
+
 void AiChatPane::renderChatHistory() {
+    auto* bar = m_chatView->verticalScrollBar();
+    const auto pos = bar->value();
+    const bool atEnd = pos >= bar->maximum() - 1;
     const auto& p = ThemeManager::instance().palette();
     QString html;
     html += QStringLiteral(
         "<div style='font-family:\"Microsoft YaHei UI\",sans-serif;font-size:12px;line-height:1.5;color:%1;'>")
         .arg(p.textPrimary.name());
 
-    for (const auto& m : m_chatHistory) {
+    const qsizetype start = std::max<qsizetype>(0, m_chatHistory.size() - kVisibleMessages);
+    if (start) html += tr("仅显示最近 %1 条消息，完整历史仍会随请求发送。").arg(kVisibleMessages);
+    for (qsizetype i = start; i < m_chatHistory.size(); ++i) {
+        const auto& m = m_chatHistory.at(i);
         const bool isUser = (m.role == QStringLiteral("user"));
         const QString bg = isUser ? p.accentTint.name() : p.surfaceBg.name();
         const QString label = isUser ? QStringLiteral("用户") : QStringLiteral("AI");
@@ -359,10 +400,17 @@ void AiChatPane::renderChatHistory() {
 
     html += QStringLiteral("</div>");
     m_chatView->setHtml(html);
+    m_renderedChars = previewEnd(m_streamingReply);
+    bar->setValue(atEnd ? bar->maximum() : pos);
 }
 
 void AiChatPane::updateActionButtons() {
     const bool busy = isBusy();
+    const bool ready = !latestAssistantReply().isEmpty();
+    m_copyReplyBtn->setEnabled(ready);
+    m_newTabReplyBtn->setEnabled(ready);
+    m_insertReplyBtn->setEnabled(ready && m_activeDoc && !m_activeDoc->isReadOnly() &&
+                                 !m_activeDoc->isApplyingReplacement());
     m_sendBtn->setEnabled(!busy && m_settings.enabled);
     const bool endpointChanged = m_lastSnapshot.has_value() &&
                                  AiSettings::normalizeEndpointKey(m_lastSnapshot->endpointUrl) !=

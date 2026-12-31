@@ -57,6 +57,22 @@ void PhaseFourTests::rejectPartialSavesAndInvalidMergeInputs() {
     options.inputPaths = {first, second};
     options.outputPath = target;
     std::atomic<bool> stop{false};
+    QVERIFY(writeBytes(second, "\xef\xbb\xbf" "last"));
+    for (const auto& separator : {QByteArray("\0", 1), QByteArray("\xff", 1)}) {
+        options.separatorEol = separator;
+        QVERIFY(!LargeFileOps::mergeFiles(options, stop).ok);
+        QCOMPARE(readAll(target), "keep");
+    }
+    options.separatorEol = "\n";
+    qint64 progress = 0, total = 0;
+    QVERIFY(LargeFileOps::mergeFiles(options, stop, [&](qint64 done, qint64 size) {
+        progress = done;
+        total = size;
+    }).ok);
+    QCOMPARE(progress, 10);
+    QCOMPARE(total, progress);
+    QCOMPARE(readAll(target), "first\nlast");
+    QVERIFY(writeBytes(target, "keep"));
     for (const auto hex : {"fffe4200", "feff0042", "410042", "d6d0", "e4b8"}) {
         QVERIFY(writeBytes(second, QByteArray::fromHex(hex)));
         QVERIFY(!LargeFileOps::mergeFiles(options, stop).ok);
@@ -86,7 +102,8 @@ void PhaseFourTests::migrateLongDraftPathsAndRemoveEmptyManifests() {
     QVERIFY(dir.isValid());
     bool committed = false;
     DraftStore empty(dir.path());
-    for (const auto& invalid : {QByteArray("{"), QByteArray(R"({"app":"LiteText","schemaVersion":99})")}) {
+    for (const auto& invalid : {QByteArray("{"), QByteArray(R"({"app":"LiteText","schemaVersion":99})"),
+            QByteArray(R"({"app":"LiteText","schemaVersion":2,"instances":{"invalid_id":{"drafts":[]}}})")}) {
         QTemporaryDir broken;
         QVERIFY(broken.isValid());
         DraftStore store(broken.path());
@@ -109,7 +126,7 @@ void PhaseFourTests::migrateLongDraftPathsAndRemoveEmptyManifests() {
         QCOMPARE(QDir(broken.path()).entryList({"*.bak"}).size(), 2);
         QCOMPARE(readAll(store.draftFilePath("draft_old")), "orphan");
     }
-    for (const auto& instances : {"{}", R"({"expired":{"drafts":[]}})"}) {
+    for (const auto& instances : {"{}", R"({"deadbeef00000001":{"drafts":[]}})"}) {
         const QByteArray manifest = QByteArray(R"({"app":"LiteText","schemaVersion":2,"instances":)") + instances + "}";
         QVERIFY(writeBytes(empty.sessionFilePath(), manifest));
         QVERIFY(empty.claimRecoverableSession(&committed).drafts.isEmpty());
@@ -163,23 +180,26 @@ void PhaseFourTests::migrateAvailableDraftsAndRetryRelease() {
         {"draftId":"draft_missing","title":"missing","caretByte":0,"eol":"LF"},
         {"draftId":"draft_present","title":"present","caretByte":0,"eol":"LF"}]})"));
     QVERIFY(writeBytes(store.legacyDraftFilePath("draft_present"), "legacy"));
+    // 上次迁移已生成新版正文，但新版清单未成功提交。
+    QVERIFY(writeBytes(store.draftFilePath("draft_present"), "legacy"));
     bool committed = false;
     auto claimed = store.claimRecoverableSession(&committed);
     QVERIFY(committed);
     QCOMPARE(claimed.drafts.size(), 2);
     QCOMPARE(readAll(store.draftFilePath("draft_present")), "legacy");
+    QVERIFY(!QFile::exists(store.legacyDraftFilePath("draft_present")));
     QVERIFY(!QFile::exists(store.legacySessionFilePath()));
 #ifdef Q_OS_WIN
     // 另一个窗口仍拥有这些草稿时，新窗口只清理重复的失效实例记录。
     auto root = QJsonDocument::fromJson(readAll(store.sessionFilePath())).object();
     auto instances = root.value("instances").toObject();
-    instances.insert("expired", instances.value(store.instanceId()));
+    instances.insert("deadbeef00000001", instances.value(store.instanceId()));
     root.insert("instances", instances);
     QVERIFY(writeBytes(store.sessionFilePath(), QJsonDocument(root).toJson()));
     DraftStore second(dir.path());
     QVERIFY(second.claimRecoverableSession(&committed).drafts.isEmpty());
     QVERIFY(committed);
-    QVERIFY(!readAll(store.sessionFilePath()).contains("expired"));
+    QVERIFY(!readAll(store.sessionFilePath()).contains("deadbeef00000001"));
 #endif
     const auto key = TextMarks::draftKey(id);
     QVERIFY(TextMarks::write(key, "revision", {{0, 1, {0, -1, 0}}}));
@@ -257,15 +277,19 @@ void PhaseFourTests::pagedEndAndCancelledCount() {
 
 void PhaseFourTests::cancelWaitsForWorker() {
     MainWindow window(false);
-    for (bool click : {true, false}) {
+    for (int operation : {0, 1, 2}) {
+        const bool committed = operation == 2;
         std::atomic<bool> ended{false};
         bool observed = false;
-        QTimer::singleShot(25, &window, [&window, click] {
-            if (auto* dialog = window.findChild<QProgressDialog*>()) {
-                if (click) dialog->findChild<QPushButton*>()->click();
+        QTimer cancelDialog;
+        connect(&cancelDialog, &QTimer::timeout, &window, [&] {
+            if (auto* dialog = window.findChild<QProgressDialog*>(); dialog && dialog->isVisible()) {
+                cancelDialog.stop();
+                if (operation != 1) dialog->findChild<QPushButton*>()->click();
                 else dialog->reject();
             }
         });
+        cancelDialog.start(10);
         ExternalOpResult result;
         const bool ok = data::largefileui::runWithProgress(&window, "取消测试", "工作中",
             [&](const std::atomic<bool>& stop, const auto&) {
@@ -273,9 +297,12 @@ void PhaseFourTests::cancelWaitsForWorker() {
                 observed = stop;
                 QThread::msleep(25);
                 ended = true;
-                return ExternalOpResult{};
+                ExternalOpResult output;
+                output.ok = committed;
+                return output;
             }, result);
-        QVERIFY(!ok);
+        QCOMPARE(ok, committed);
+        QCOMPARE(result.ok, committed);
         QVERIFY(ended);
         QVERIFY(observed);
     }

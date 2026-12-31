@@ -10,6 +10,7 @@
 #include <QVector>
 #include <cstdint>
 #include <mutex>
+#include <atomic>
 
 namespace litetext {
 
@@ -65,7 +66,8 @@ public:
     bool releaseDraftOwnership(const QString& draftId, bool removeMarksIfUnshared = false,
                                bool removeFileIfUnshared = false);
 
-    bool saveSession(const DraftSession& session, QString* backupPath = nullptr);
+    bool saveSession(const DraftSession& session, QString* backupPath = nullptr,
+                     const std::atomic_bool* invalidated = nullptr);
     // Read-only inspection of recoverable drafts (v2 manifest + read-only legacy v1 fallback).
     DraftSession loadSession() const;
     // Atomically claims all unowned/unlocked sessions (including legacy v1 ".txt" migration)
@@ -77,6 +79,7 @@ public:
 
 private:
     static bool validDraftId(const QString& id);
+    static bool validInstanceId(const QString& id);
     QString instanceLockPath(const QString& instId) const;
     QString dirLockPath() const;
     QString resolveExistingDraftPath(const QString& draftId) const;

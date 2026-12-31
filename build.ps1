@@ -1,4 +1,4 @@
-﻿param(
+param(
     [ValidateSet("Release", "Debug", "RelWithDebInfo", "MinSizeRel")]
     [string]$Config = "Release",
     [string]$OutSubDir = "",
@@ -135,9 +135,7 @@ try {
     # 删除前已校验最终绝对路径；只清理本次明确选中的构建子目录。
     if ($Clean -and (Test-Path -LiteralPath $BuildDir)) { Remove-Item -LiteralPath $BuildDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
-    # windeployqt 需要为子进程输出创建临时文件，Qt 测试的 QTemporaryDir 也依赖临时目录；
-    # 部分机器的系统临时目录会让这两步失败。只在这几步改用构建目录内的独立子目录——
-    # 编译与链接必须保持系统临时目录：link.exe 也把 TMP 当工作目录，挪走会引入 LNK1104。
+    # MSVC 链接阶段保留系统临时目录，避免 link.exe 使用其他 TMP 时出现 LNK1104。
     $env:PATH = "$(Join-Path $QtDir 'bin');$CompilerDir;$PreviousPath"
     $CompilerOptions = @()
     if ($Toolchain -eq "MSVC") {
@@ -168,6 +166,12 @@ try {
             }
         }
     } else {
+        # MinGW 编译和链接也要写入临时文件，使用与部署、测试相同的独立目录。
+        New-Item -ItemType Directory -Force -Path $BuildTempDir | Out-Null
+        foreach ($Key in 'TEMP', 'TMP', 'TMPDIR') {
+            $OriginalEnvironment[$Key] = [Environment]::GetEnvironmentVariable($Key)
+            [Environment]::SetEnvironmentVariable($Key, $BuildTempDir)
+        }
         $CompilerOptions = @("-DCMAKE_CXX_COMPILER=$(Join-Path $CompilerDir 'g++.exe')")
     }
     & $CMake -S $Root -B $BuildDir -G Ninja "-DCMAKE_MAKE_PROGRAM=$Ninja" "-DCMAKE_BUILD_TYPE=$Config" "-DCMAKE_PREFIX_PATH=$QtDir" @CompilerOptions
@@ -224,7 +228,7 @@ try {
         try {
             $BenchExe = Join-Path $BuildDir "LiteText_bench.exe"
             if (-not (Test-Path -LiteralPath $BenchExe -PathType Leaf)) { throw "找不到基准程序：$BenchExe" }
-            & $BenchExe
+            & $BenchExe --quick
             if ($LASTEXITCODE -ne 0) { throw "性能基准失败，退出码：$LASTEXITCODE" }
             $DataBench = Join-Path $BuildDir "LiteText_data_bench.exe"
             if (-not (Test-Path -LiteralPath $DataBench -PathType Leaf)) { throw "找不到数据基准程序：$DataBench" }

@@ -4,8 +4,31 @@
 #include "core/storage/JsonConfigStore.h"
 
 #include <QJsonObject>
+#include <QHostAddress>
 
 namespace litetext {
+
+bool usesRemoteHttp(const QString& url) {
+    const QUrl service(AiSettings::normalizeEndpointKey(url));
+    return service.scheme() == "http" && service.host() != "localhost" &&
+           !QHostAddress(service.host()).isLoopback();
+}
+
+QStringList inlineExtensions(const QString& patterns) {
+    QStringList result;
+    for (auto pattern : patterns.toLower().split(',')) {
+        pattern = pattern.trimmed();
+        if (pattern == "*") {
+            result.append(pattern);
+            continue;
+        }
+        if (pattern.startsWith("*.")) pattern.remove(0, 2);
+        else if (pattern.startsWith('.')) pattern.remove(0, 1);
+        if (!pattern.isEmpty() && !pattern.contains('*')) result.append(pattern);
+    }
+    result.removeDuplicates();
+    return result;
+}
 
 QString AiSettingsStore::configFilePath() {
     return AppPaths::aiSettingsFile();
@@ -31,12 +54,14 @@ AiSettings AiSettingsStore::load(const QString& overridePath) {
     s.inlineSkip = obj.value("inlineSkip").toString(s.inlineSkip);
     s.inlineSuffixes = obj.value("inlineSuffixes").toString(s.inlineSuffixes);
     s.automaticEndpoint = obj.value("automaticEndpoint").toString(s.automaticEndpoint);
+    s.automaticModel = obj.value("automaticModel").toString();
     s.automaticBefore = obj.value("automaticBefore").toInt(s.automaticBefore);
     s.automaticAfter = obj.value("automaticAfter").toInt(s.automaticAfter);
     s.inlineContextAuthorized = obj.value(QStringLiteral("inlineContextAuthorized")).toBool(false);
     s.inlineContextBeforeChars = obj.value(QStringLiteral("inlineContextBeforeChars")).toInt(400);
     s.inlineContextAfterChars = obj.value(QStringLiteral("inlineContextAfterChars")).toInt(200);
     s.inlineAuthorizedEndpoint = obj.value(QStringLiteral("inlineAuthorizedEndpoint")).toString();
+    s.inlineAuthorizedModel = obj.value("inlineAuthorizedModel").toString();
     s.inlineAuthorizedBeforeChars = obj.value(QStringLiteral("inlineAuthorizedBeforeChars")).toInt(0);
     s.inlineAuthorizedAfterChars = obj.value(QStringLiteral("inlineAuthorizedAfterChars")).toInt(0);
     s.alwaysPreviewBeforeSend = obj.value(QStringLiteral("alwaysPreviewBeforeSend")).toBool(false);
@@ -56,18 +81,23 @@ AiSettings AiSettingsStore::load(const QString& overridePath) {
         s.endpointUrl.clear();
         s.revokeInlineContextAuthorization();
     }
-    if (CredentialProtector::isSupported()) {
-        // Load per-endpoint DPAPI-protected API key map (isolates credentials per service URL)
+    if (s.model.trimmed().isEmpty()) s.enabled = false;
+    if (!s.isInlineContextAuthorizationValid()) s.revokeInlineContextAuthorization();
+    if (s.model.trimmed() != s.automaticModel) s.autoInline = false;
+    {
+        // 不支持解密的设备也需原样保留密文，避免保存其他偏好时丢失。
         const QJsonObject encMap = obj.value(QStringLiteral("endpointApiKeysProtected")).toObject();
         for (auto it = encMap.constBegin(); it != encMap.constEnd(); ++it) {
             const QString epKey = AiSettings::normalizeEndpointKey(it.key());
             const QString enc = it.value().toString();
             if (!epKey.isEmpty() && !enc.isEmpty()) {
-                const QString plain = CredentialProtector::unprotectFromBase64(enc, epKey);
+                const QString plain = CredentialProtector::isSupported()
+                    ? CredentialProtector::unprotectFromBase64(enc, epKey) : QString();
                 if (!plain.isEmpty()) {
                     s.endpointApiKeys.insert(epKey, plain);
                 } else {
                     s.unavailableKeyEndpoints.append(epKey);
+                    s.unavailableProtectedKeys.insert(epKey, enc);
                 }
             }
         }
@@ -77,14 +107,15 @@ AiSettings AiSettingsStore::load(const QString& overridePath) {
     s.apiKey = s.endpointApiKeys.value(normActive);
     s.apiKeyBoundEndpoint = normActive;
     s.persistApiKeyEncrypted = obj.value(QStringLiteral("persistApiKeyEncrypted"))
-                                   .toBool(!s.endpointApiKeys.isEmpty() || !s.apiKey.isEmpty());
+                                   .toBool(!s.endpointApiKeys.isEmpty() || !s.unavailableProtectedKeys.isEmpty());
     return s;
 }
 
 bool AiSettingsStore::save(const AiSettings& s, const QString& overridePath) {
     const QString path = overridePath.isEmpty() ? configFilePath() : overridePath;
 
-    if ((!s.endpointUrl.trimmed().isEmpty() || s.enabled) && AiSettings::normalizeEndpointKey(s.endpointUrl).isEmpty())
+    if ((s.enabled && s.model.trimmed().isEmpty()) ||
+        ((!s.endpointUrl.trimmed().isEmpty() || s.enabled) && AiSettings::normalizeEndpointKey(s.endpointUrl).isEmpty()))
         return false;
     QJsonObject obj;
     obj.insert(QStringLiteral("enabled"), s.enabled);
@@ -99,18 +130,20 @@ bool AiSettingsStore::save(const AiSettings& s, const QString& overridePath) {
     obj.insert("inlineSkip",s.inlineSkip);
     obj.insert("inlineSuffixes",s.inlineSuffixes);
     obj.insert("automaticEndpoint",AiSettings::normalizeEndpointKey(s.automaticEndpoint));
+    obj.insert("automaticModel",s.automaticModel);
     obj.insert("automaticBefore",s.automaticBefore);
     obj.insert("automaticAfter",s.automaticAfter);
     obj.insert(QStringLiteral("inlineContextAuthorized"), s.inlineContextAuthorized);
     obj.insert(QStringLiteral("inlineContextBeforeChars"), s.inlineContextBeforeChars);
     obj.insert(QStringLiteral("inlineContextAfterChars"), s.inlineContextAfterChars);
     obj.insert(QStringLiteral("inlineAuthorizedEndpoint"), AiSettings::normalizeEndpointKey(s.inlineAuthorizedEndpoint));
+    obj.insert("inlineAuthorizedModel", s.inlineAuthorizedModel);
     obj.insert(QStringLiteral("inlineAuthorizedBeforeChars"), s.inlineAuthorizedBeforeChars);
     obj.insert(QStringLiteral("inlineAuthorizedAfterChars"), s.inlineAuthorizedAfterChars);
     obj.insert(QStringLiteral("alwaysPreviewBeforeSend"), s.alwaysPreviewBeforeSend);
     obj.insert(QStringLiteral("persistApiKeyEncrypted"), s.persistApiKeyEncrypted);
 
-    if (s.persistApiKeyEncrypted && CredentialProtector::isSupported()) {
+    if (s.persistApiKeyEncrypted) {
         QMap<QString, QString> mergedKeys = s.endpointApiKeys;
         const QString normActive = AiSettings::normalizeEndpointKey(s.endpointUrl);
         if (!normActive.isEmpty() &&
@@ -123,8 +156,11 @@ bool AiSettingsStore::save(const AiSettings& s, const QString& overridePath) {
         }
 
         QJsonObject encMap;
+        for (auto it = s.unavailableProtectedKeys.cbegin(); it != s.unavailableProtectedKeys.cend(); ++it)
+            encMap.insert(it.key(), it.value());
         for (auto it = mergedKeys.constBegin(); it != mergedKeys.constEnd(); ++it) {
             if (it.key().isEmpty() || it.value().isEmpty()) continue;
+            if (!CredentialProtector::isSupported()) return false;
             const QString endpoint = AiSettings::normalizeEndpointKey(it.key());
             if (endpoint.isEmpty()) return false;
             const QString protectedKey = CredentialProtector::protectToBase64(it.value(), endpoint);

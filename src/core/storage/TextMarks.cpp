@@ -10,11 +10,13 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QSaveFile>
 #include <algorithm>
 
 namespace litetext {
 namespace {
+constexpr qsizetype maxFileBytes=64*1024*1024;
+constexpr int maxSteps=64;
+constexpr qsizetype maxCost=4096;
 void append(TextMarks::Spans& out,qint64 start,qint64 end,TextMarks::Style style) {
     if (end<=start || style==TextMarks::Style{}) return;
     if (!out.isEmpty() && out.last().end==start && out.last().style==style)
@@ -77,17 +79,32 @@ bool TextMarks::apply(QVector<Range> ranges,Attribute attribute,int color,int st
     if (next==m_spans) return false;
     m_redo.clear();
     m_undo.append({step,m_spans,next});
-    if (m_undo.size()>64) m_undo.removeFirst();
+    if (m_undo.size()>maxSteps) m_undo.removeFirst();
     m_spans=std::move(next);
     return true;
 }
 
-void TextMarks::splice(qint64 start,qint64 length,bool insertion,int step,bool undo,bool redo) {
+void TextMarks::recordBatch(int first,int end,const Spans& before) {
+    if (first>=end || (before.isEmpty() && m_spans.isEmpty())) return;
+    // 无论一组替换有多少原生动作，只保留起止两个隐式共享的快照。
+    m_batches.insert(first,Change{end,before,m_spans});
+    if (m_batches.size()>maxSteps) m_batches.erase(m_batches.begin());
+}
+
+void TextMarks::splice(qint64 start,qint64 length,bool insertion,int step,bool undo,bool redo,bool grouped) {
     if (!undo && !redo) {
         m_redo.clear();
+        while (!m_batches.isEmpty() && m_batches.last().step>step) m_batches.erase(std::prev(m_batches.end()));
         while (!m_deleted.isEmpty() && m_deleted.lastKey()>step) m_deleted.erase(std::prev(m_deleted.end()));
         m_undoneInserts.clear();
         while (!m_undo.isEmpty() && m_undo.last().step>step) m_undo.removeLast();
+    } else {
+        auto it=std::as_const(m_batches).upperBound(step);
+        if (it!=m_batches.cbegin() && step<(--it)->step) {
+            if (undo && step==it.key()) m_spans=it->before;
+            if (redo && step+1==it->step) m_spans=it->after;
+            return;
+        }
     }
     if (m_spans.isEmpty() && m_deleted.isEmpty() && m_undoneInserts.isEmpty()) return;
     // 被删除的标注与原生撤销动作一起恢复。选区外侧紧挨边界输入的文字不继承样式。
@@ -98,7 +115,11 @@ void TextMarks::splice(qint64 start,qint64 length,bool insertion,int step,bool u
         auto it=history.find(step);
         bool restoring=false;
         Spans restore;
-        if ((undo || redo) && it!=history.end() && !it->entries.isEmpty()) {
+        if ((undo || redo) && it!=history.end() && it->cost>maxCost) {
+            // 消费超限标记，防止分支编辑复用同一步号后继续丢失历史。
+            history.erase(it);
+            restoring=true;
+        } else if ((undo || redo) && it!=history.end() && !it->entries.isEmpty()) {
             const auto& entry=it->entries.last();
             restoring=entry.start==start && entry.length==length;
             if (restoring) {
@@ -119,7 +140,7 @@ void TextMarks::splice(qint64 start,qint64 length,bool insertion,int step,bool u
         Spans removed;
         for (const auto& s:std::as_const(m_spans)) {
             append(next,s.start,std::min(start,s.end),s.style);
-            append(removed,std::max(s.start,start),std::min(s.end,start+length),s.style);
+            if (!grouped) append(removed,std::max(s.start,start),std::min(s.end,start+length),s.style);
             append(next,std::max(s.start-length,start),s.end-length,s.style);
         }
         // 两段相同的样式可能在删除空隙后合并，撤销时须恢复未标注的空隙。
@@ -127,10 +148,18 @@ void TextMarks::splice(qint64 start,qint64 length,bool insertion,int step,bool u
             return s.start<start && s.end>start;
         });
         auto& history=undo?m_undoneInserts:m_deleted;
-        if (!removed.isEmpty() || gap || history.contains(step)) {
+        if (!grouped && removed.size()>=maxCost && !history.contains(step)) {
+            // 单次大范围删除也可复用整组快照，避免为同一动作保留超限的逐段副本。
+            const auto original=m_spans;
+            m_spans=std::move(next);
+            if (undo) {
+                m_batches.insert(step,Change{step+1,m_spans,original});
+                if (m_batches.size()>maxSteps) m_batches.erase(std::prev(m_batches.end()));
+            } else recordBatch(step,step+1,original);
+            return;
+        }
+        if (!grouped && (!removed.isEmpty() || gap || history.contains(step))) {
             // 撤销按步号倒序记录。整步超限时不保留残缺记录，避免恢复到错误的位置。
-            constexpr int maxSteps=64;
-            constexpr qsizetype maxCost=4096;
             auto& group=history[step];
             if (group.cost<=maxCost) {
                 group.cost+=1+removed.size();
@@ -159,6 +188,7 @@ void TextMarks::move(int step,bool redo) {
 }
 
 void TextMarks::resetHistory() {
+    m_batches.clear();
     m_undo.clear();
     m_redo.clear();
     m_deleted.clear();
@@ -189,8 +219,7 @@ bool TextMarks::write(const QString& key,const QString& revision,const Spans& sp
         records.append(QJsonArray{s.start,s.end,s.style.fore,s.style.back,s.style.flags});
     const auto data=QJsonDocument(QJsonObject{{"version",1},{"revision",revision},{"spans",records}})
         .toJson(QJsonDocument::Compact);
-    QSaveFile file(path);
-    return file.open(QIODevice::WriteOnly) && file.write(data)==data.size() && AtomicFileWriter::syncToDisk(file) && file.commit();
+    return data.size()<=maxFileBytes && AtomicFileWriter::writeBytes(path,data).error==SaveError::None;
 }
 
 bool TextMarks::read(const QString& key,const QString& revision,qint64 length,Spans& spans) {
@@ -199,8 +228,12 @@ bool TextMarks::read(const QString& key,const QString& revision,qint64 length,Sp
         spans.clear();
         return true;
     }
-    if (!file.open(QIODevice::ReadOnly) || file.size()>64*1024*1024) return false;
-    const auto root=QJsonDocument::fromJson(file.readAll()).object();
+    if (!file.open(QIODevice::ReadOnly)) return false;
+    const auto size=file.size();
+    if (size<=0 || size>maxFileBytes) return false;
+    const auto data=file.read(size);
+    if (file.error()!=QFileDevice::NoError || data.size()!=size || size!=file.size()) return false;
+    const auto root=QJsonDocument::fromJson(data).object();
     if (root.value("version").toInt()!=1 || root.value("revision").toString()!=revision ||
         !root.value("spans").isArray()) return false;
     Spans result;

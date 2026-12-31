@@ -10,6 +10,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 #endif
 
 #include <algorithm>
@@ -290,6 +292,26 @@ PreflightResult FileIO::preflightCheck(const QString& path,
     return res;
 }
 
+bool FileIO::openSharedRead(QFile& file) {
+#ifdef _WIN32
+    // 分页读取期间允许原子替换。调用方负责比较读前、读后的磁盘版本。
+    const HANDLE handle = CreateFileW(windowsFilePath(file.fileName()).c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_RDONLY | _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(handle);
+        return false;
+    }
+    if (file.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) return true;
+    _close(fd);
+    return false;
+#else
+    return file.open(QIODevice::ReadOnly);
+#endif
+}
+
 bool FileIO::streamReadPayload(const QString& path,
                                bool skipBom,
                                const std::function<bool(const char* data, int len)>& onChunk,
@@ -304,13 +326,14 @@ bool FileIO::streamReadPayload(const QString& path,
         if (errorOut) *errorOut = file.errorString();
         return false;
     }
+    const qint64 expectedSize = file.size();
     if (skipBom && (file.peek(3) != QByteArray::fromHex("efbbbf") || !file.seek(3))) {
         if (errorOut) *errorOut = QStringLiteral("文件的 UTF-8 BOM 与预检结果不一致。");
         return false;
     }
 
     std::vector<char> buffer(static_cast<size_t>(
-        std::min<int64_t>(std::max<int64_t>(file.size(), 4096), kStreamChunkSize)));
+        std::min<int64_t>(std::max<int64_t>(expectedSize, 4096), kStreamChunkSize)));
     while (!file.atEnd()) {
         if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
             if (errorOut) *errorOut = QStringLiteral("操作已取消");
@@ -325,6 +348,10 @@ bool FileIO::streamReadPayload(const QString& path,
         if (!onChunk(buffer.data(), static_cast<int>(n))) {
             return false;
         }
+    }
+    if (file.error() != QFileDevice::NoError || file.pos() != expectedSize || file.size() != expectedSize) {
+        if (errorOut) *errorOut = QStringLiteral("文件在读取期间发生变化或读取不完整。");
+        return false;
     }
     return true;
 }

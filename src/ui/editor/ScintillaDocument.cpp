@@ -102,7 +102,7 @@ void ScintillaDocument::setPageLineOffset(qint64 offset) {
     auto* native=static_cast<Scintilla::Internal::Document*>(
         reinterpret_cast<Scintilla::IDocumentEditable*>(nativeDocPointer()));
     if (native) native->displayLineOffset=offset;
-    m_view->viewport()->update();
+    emit pageLineOffsetChanged();
 }
 
 bool ScintillaDocument::ensureStyleStorage() {
@@ -135,6 +135,7 @@ void ScintillaDocument::resetBackingDocument(int64_t preallocateBytes) {
     const uptr_t allocBytes = static_cast<uptr_t>(std::max<int64_t>(0, preallocateBytes));
     const sptr_t docPtr = m_view->send(SCI_CREATEDOCUMENT, allocBytes, documentOptionsFor(preallocateBytes));
     if (docPtr != 0) {
+        m_formats.clear();
         m_view->send(SCI_SETDOCPOINTER, 0, docPtr);
         m_view->send(SCI_RELEASEDOCUMENT, 0, docPtr); // View owns refcount = 1 cleanly
     }
@@ -181,9 +182,20 @@ bool ScintillaDocument::isReadOnly() const {
     return m_view && m_view->send(SCI_GETREADONLY) != 0;
 }
 
+bool ScintillaDocument::isImeComposing() const {
+    if (m_replacing || !m_view) return false;
+    auto* native=static_cast<Scintilla::Internal::Document*>(
+        reinterpret_cast<Scintilla::IDocumentEditable*>(nativeDocPointer()));
+    return m_processingImeEvent || (native && native->TentativeActive());
+}
+
 void ScintillaDocument::setReadOnlyMode(bool readOnly) {
     if (m_replacing || (m_pages && m_pages->saving)) return;
     if (!m_view) return;
+    if (readOnly && isImeComposing()) {
+        emit pageStatus(tr("请先完成输入法组词，再切换只读模式。"));
+        return;
+    }
     m_view->send(SCI_SETREADONLY, readOnly ? 1 : 0);
     emit stateChanged();
 }
@@ -219,13 +231,19 @@ QByteArray ScintillaDocument::readRange(int64_t startByte, int64_t lengthBytes) 
 }
 
 QByteArray ScintillaDocument::lineBytes(int64_t lineIndex) const {
+    return boundedLineBytes(lineIndex, byteLength()).value_or(QByteArray{});
+}
+
+std::optional<QByteArray> ScintillaDocument::boundedLineBytes(int64_t lineIndex, int64_t maxBytes) const {
     if (!m_view) return {};
     const int64_t totalLines = lineCount();
     if (lineIndex < 0 || lineIndex >= totalLines) return {};
     const int64_t lineStart = static_cast<int64_t>(m_view->send(SCI_POSITIONFROMLINE, static_cast<uptr_t>(lineIndex)));
     const int64_t lineEnd = static_cast<int64_t>(m_view->send(SCI_GETLINEENDPOSITION, static_cast<uptr_t>(lineIndex)));
-    if (lineEnd <= lineStart) return {};
-    return readRange(lineStart, lineEnd - lineStart);
+    if (lineStart < 0 || lineEnd < lineStart || lineEnd - lineStart > maxBytes) return std::nullopt;
+    auto result = readRange(lineStart, lineEnd - lineStart);
+    if (result.size() != lineEnd - lineStart) return std::nullopt;
+    return result;
 }
 
 bool ScintillaDocument::streamAllBytes(const std::function<bool(const char* data, int len)>& writeChunk) const {
@@ -335,9 +353,9 @@ void ScintillaDocument::insertUtf8AtCaret(const QByteArray& utf8Text) {
     endUndoAction();
 }
 
-void ScintillaDocument::notifyExternalTextModified() {
+void ScintillaDocument::notifyExternalTextModified(int64_t position, int64_t inserted) {
     if (m_pages) m_pages->redo.clear();
-    refreshLongLineMode();
+    refreshLongLineMode(position, inserted);
     ++m_contentVersion;
     emit stateChanged();
 }
@@ -348,11 +366,13 @@ void ScintillaDocument::setLongLineMode(bool enabled) {
     emit longLineModeChanged();
 }
 
-void ScintillaDocument::refreshLongLineMode() {
+void ScintillaDocument::refreshLongLineMode(int64_t position, int64_t inserted) {
     if (!m_view || m_pages) return;
     // 按阈值取样行索引：任何超过阈值的行至少命中一次，无需逐字节或逐行扫描。
-    const auto total = byteLength();
-    int64_t position = 0;
+    // 原来没有长行时，仅插删触及的行可能跨过阈值。批处理和退出长行模式仍核对全文。
+    const bool local = position >= 0 && !m_longLineMode;
+    const auto total = local ? std::min(byteLength(), position + inserted + 1) : byteLength();
+    position = local ? std::max<int64_t>(0, position - 1) : 0;
     for (;;) {
         const auto line = m_view->send(SCI_LINEFROMPOSITION, static_cast<uptr_t>(position));
         const auto start = m_view->send(SCI_POSITIONFROMLINE, static_cast<uptr_t>(line));
@@ -362,7 +382,7 @@ void ScintillaDocument::refreshLongLineMode() {
             return;
         }
         if (position == total) {
-            setLongLineMode(false);
+            if (!local) setLongLineMode(false);
             return;
         }
         position = std::min(position + kLongLineThreshold, total);

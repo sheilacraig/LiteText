@@ -116,10 +116,6 @@ void EditorTools::split(Qt::Orientation orientation,int tab) {
     m_second->applyEditorPreferences(m_window->appSettings());
     m_second->setWordWrap(v->wordWrap());
     m_window->bindEditorView(m_second);
-    connect(v->scintillaDocument().get(), &ScintillaDocument::markLayoutChanged, m_second, [this] {
-        m_splitSource->configureMarks(*m_splitSource);
-        m_second->configureMarks(*m_second);
-    });
     // 弹出菜单或点击工具栏时保留最近获得焦点的编辑窗格。
     connect(m_second, &ScintillaEditBase::focusChanged, m_second, [this](bool focused) {
         if (focused) activateSplit(true);
@@ -138,7 +134,8 @@ void EditorTools::split(Qt::Orientation orientation,int tab) {
     auto pair=[&](QScrollBar* a,QScrollBar* b){ link(a,b); link(b,a); };
     pair(m_splitLeft->verticalScrollBar(),m_second->verticalScrollBar());
     pair(m_splitLeft->horizontalScrollBar(),m_second->horizontalScrollBar());
-    m_second->send(SCI_SETFIRSTVISIBLELINE,m_splitLeft->send(SCI_GETFIRSTVISIBLELINE));
+    m_second->send(SCI_SETFIRSTVISIBLELINE,v->send(SCI_GETFIRSTVISIBLELINE));
+    if (!v->scintillaDocument()->property("markerTerms").toStringList().isEmpty()) markVisible(v);
 }
 
 ScintillaEditorView* EditorTools::splitSource() const { return m_splitSource.data(); }
@@ -164,6 +161,7 @@ void EditorTools::unsplit() {
 void EditorTools::focusSelection() {
     if (!current()) return;
     auto d=current()->scintillaDocument();
+    if (d->isReadOnly() || d->isBatchEditing()) return message(tr("当前文档只读或正在编辑，无法窄化选区。"));
     auto s=d->selection();
     if (s.endByte<=s.startByte || current()->send(SCI_GETSELECTIONS)!=1 || current()->send(SCI_SELECTIONISRECTANGLE))
         return message(tr("请先选中一段连续文本"));
@@ -173,6 +171,7 @@ void EditorTools::focusSelection() {
     dialog.resize(760,520);
     QVBoxLayout layout(&dialog);
     auto* editor=new ScintillaEditorView(&dialog);
+    editor->setDefaultEolStyle(d->encoding().eol);
     editor->setInitialContent(d->readRange(s.startByte,s.endByte-s.startByte),true);
     layout.addWidget(editor);
     buttons(dialog,layout);
@@ -315,26 +314,24 @@ void EditorTools::setMarkers(const QStringList& terms) {
     auto clean=terms;
     clean.removeAll(QString());
     clean.removeDuplicates();
-    constexpr int colors[]={0x00bcff,0xfb9744,0x64c926,0xcb64e9,0x4958ed,0xcaac00,0xee8080,0x80e0e0};
-    for (int i=0;i<8;++i) {
-        v->send(SCI_INDICSETSTYLE,22+i,INDIC_ROUNDBOX);
-        v->send(SCI_INDICSETFORE,22+i,colors[i]);
-        v->send(SCI_INDICSETALPHA,22+i,105);
-    }
-    v->setProperty("markerTerms",clean.mid(0,8));
-    v->setProperty("markerKey",QVariant());
+    auto doc=v->scintillaDocument();
+    doc->setProperty("markerTerms",clean.mid(0,8));
+    doc->setProperty("markerKey",QVariant());
     markVisible(v);
 }
 
 void EditorTools::markVisible(ScintillaEditorView* v) {
     auto d=v->scintillaDocument();
-    auto terms=v->property("markerTerms").toStringList();
+    auto terms=d->property("markerTerms").toStringList();
     int64_t padding=4;
     for (auto& term:terms) padding=std::max<int64_t>(padding,term.size()*4);
+    // 指示器内容由文档共享，刷新时始终取同一文档两个可见区间的并集。
+    if (v==m_second && m_splitSource) v=m_splitSource;
     auto ranges=v->visibleRanges(0,d->byteLength(),padding,false);
+    if (v==m_splitSource && m_second) ranges+=m_second->visibleRanges(0,d->byteLength(),padding,false);
     const auto key=QByteArray::number(qulonglong(d->viewVersion()))+':'+QByteArray::number(qulonglong(qHash(ranges)));
-    if (v->property("markerKey").toByteArray()==key) return;
-    v->setProperty("markerKey",key);
+    if (d->property("markerKey").toByteArray()==key) return;
+    d->setProperty("markerKey",key);
     for (int i=0;i<8;++i) {
         v->send(SCI_SETINDICATORCURRENT,22+i);
         v->send(SCI_INDICATORCLEARRANGE,0,d->byteLength());

@@ -42,6 +42,9 @@ class Sheet final : public QDialog {
     std::shared_ptr<Stop> stop;
     QTimer poll;
     bool current;
+    bool readOnly = false;
+    QMenu* fillMenu = nullptr;
+    QPushButton* applyButton = nullptr;
     uint64_t docId = 0, version = 0;
     int column() const { return std::max(0, grid->currentIndex().column()); }
     void info() {
@@ -59,7 +62,7 @@ class Sheet final : public QDialog {
         bar->addWidget(b);
         return m;
     }
-    template <typename Work> void job(QString label, Work work, bool dirty = false, std::function<void()> done = {}) {
+    template <typename Work> void job(QString label, Work work, bool dirty = false, std::function<void()> done = {}, bool resetView = true) {
         if (stop)
             return;
         model.locked = true;
@@ -78,18 +81,22 @@ class Sheet final : public QDialog {
                 poll.stop();
                 cancel->setEnabled(false);
                 tools->setEnabled(true);
-                model.locked = false;
+                model.locked = readOnly || model.table.inconsistent;
                 stop.reset();
                 if (!ok || !next->error.isEmpty()) {
                     state->setText(*token ? "已取消" : ok ? next->error : "源文件变化或操作失败");
-                    if (!model.table.rows() || (model.table.rows() == 129 && property("loading").toBool())) {
+                    if (!model.table.rows() || property("loading").toBool()) {
+                        setProperty("loading", false);
                         model.reset({});
                         tools->setEnabled(false);
                     }
                     return;
                 }
                 setProperty("loading", false);
-                model.reset(std::move(*next));
+                if (resetView) model.reset(std::move(*next));
+                model.locked = readOnly || model.table.inconsistent;
+                fillMenu->setEnabled(!model.locked);
+                if (current) applyButton->setEnabled(!model.locked);
                 model.dirty |= dirty;
                 info();
                 if (done)
@@ -97,6 +104,7 @@ class Sheet final : public QDialog {
             });
     }
     void fill(int kind) {
+        if (model.locked) return;
         int col = column(), first = std::max(0, grid->currentIndex().row());
         if (first >= model.rowCount())
             return;
@@ -199,7 +207,7 @@ class Sheet final : public QDialog {
                                .arg(n ? QString::number(sum / n, 'g', 15) : "—");
                 return true;
             },
-            false, [this, message] { state->setText(*message); });
+            false, [this, message] { state->setText(*message); }, false);
     }
     void output(Transform op, bool back = false, bool pick = false) {
         Export spec;
@@ -335,7 +343,7 @@ class Sheet final : public QDialog {
                 }
                 model.dirty = false;
                 accept();
-            });
+            }, false);
     }
 
   public:
@@ -367,7 +375,7 @@ class Sheet final : public QDialog {
                 grid->showColumn(c);
         });
         cols->addAction("提取选中列…", this, [this] { output(Transform::Plain, false, true); });
-        auto* fillMenu = menu("填充");
+        fillMenu = menu("填充");
         int index = 0;
         for (auto title : {"自动填充…", "快速填充…", "序列编号…"}) {
             fillMenu->addAction(title, this, [this, index] { fill(index); });
@@ -403,6 +411,7 @@ class Sheet final : public QDialog {
         connect(statistics, &QPushButton::clicked, this, [this] { stats(); });
         bar->addStretch();
         auto* text = new QPushButton(current ? "应用到原文" : "打开原文", tools);
+        applyButton = text;
         bar->addWidget(text);
         connect(text, &QPushButton::clicked, this, [this, path] {
             if (current)
@@ -415,6 +424,7 @@ class Sheet final : public QDialog {
             auto* view = w->currentView();
             auto* doc = view ? view->document() : nullptr;
             if (!doc) return;
+            readOnly = doc->isReadOnly() || doc->isApplyingReplacement();
             docId = doc->docId();
             version = doc->contentVersion();
             tools->setEnabled(false);

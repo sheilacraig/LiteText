@@ -80,7 +80,7 @@ public:
     void requestOpenFile(const QString& path, bool interactive = true, const FileLimits& limits = {});
     bool isOpeningFile() const;
     void cancelFileOpen();
-    void requestModeChange(uint64_t id, uint64_t version, bool paged);
+    bool requestModeChange(uint64_t id, uint64_t version, bool paged, const QString& encoding = {});
     bool closeTab(int index, bool interactive = true) override;
     // 异步保存入口，返回是否接受请求；完成状态见 DocumentManager::saveFinished。
     bool saveCurrentDocument(bool interactive = true);
@@ -175,6 +175,7 @@ private:
     QToolBar* m_mainToolBar = nullptr;
     QToolBar* m_styleToolBar = nullptr;
     QSplitter* m_mainSplitter = nullptr;
+    QHash<uint64_t, FileDiskMeta> m_ignoredChanges;
     ExternalChangeBanner* m_extChangeBanner = nullptr;
     FindReplaceBar* m_findBar = nullptr;
     EditorTools* m_tools = nullptr;

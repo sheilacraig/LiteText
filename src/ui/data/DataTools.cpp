@@ -61,8 +61,13 @@ void format(MainWindow* w, bool xml, bool check) {
     }
     auto* active = w->currentView();
     auto* currentDoc = active ? active->document() : nullptr;
+    const auto bytes = result.toUtf8();
+    if (currentDoc && currentDoc->byteLength() - (end - start) + bytes.size() > FileLimits::regularBytes) {
+        QMessageBox::warning(w, "格式化", "结果超出普通文档容量，未写入。");
+        return;
+    }
     if (active != view || !currentDoc || currentDoc->docId() != id ||
-        !currentDoc->replaceRange(start, end, result.toUtf8(), version))
+        !currentDoc->replaceRange(start, end, bytes, version))
         QMessageBox::warning(w, "格式化", "文档已变化或只读");
 }
 // 大差异仅展示首个差异点附近的原文，限制 QTextDocument 在界面线程中的排版工作量。
@@ -106,7 +111,8 @@ void compare(MainWindow* w) {
             if (*stop)
                 return;
             if (!x.error.isEmpty() || !y.error.isEmpty()) {
-                *out << x.error << y.error;
+                *out << (x.error.isEmpty() ? QStringLiteral("右侧文件读取失败，无法比较") : x.error)
+                     << (y.error.isEmpty() ? QStringLiteral("左侧文件读取失败，无法比较") : y.error);
                 return;
             }
             if (x.text == y.text) {
@@ -138,6 +144,7 @@ void compare(MainWindow* w) {
         [&](bool ok) {
             if (!ok) {
                 a.setPlainText("比较失败");
+                b.setPlainText("比较失败");
                 return;
             }
             if (out->size() == 3) {

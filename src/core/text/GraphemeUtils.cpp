@@ -73,11 +73,16 @@ int64_t GraphemeUtils::utf8OffsetToGraphemeColumn(const QByteArray& lineUtf8, in
     int64_t clamped = std::clamp<int64_t>(byteOffsetInLine, 0, lineUtf8.size());
     while (clamped > 0 && clamped < lineUtf8.size() && (lineUtf8[clamped] & 0xc0) == 0x80) --clamped;
     if (clamped == 0) return 0;
-    if (isPureAscii(lineUtf8.constData(), clamped)) {
+    if (clamped < lineUtf8.size() && lineUtf8[clamped - 1] == '\r' && lineUtf8[clamped] == '\n') --clamped;
+    if (clamped == lineUtf8.size()) return countGraphemes(lineUtf8);
+    if (isPureAscii(lineUtf8.constData(), clamped + 1)) {
         return countAsciiGraphemes(lineUtf8.constData(), clamped);
     }
-    const QString prefix = QString::fromUtf8(lineUtf8.constData(), clamped);
-    return countGraphemes(prefix);
+    // 字素边界依赖偏移处的后一个码位。只截取前缀会把组合字符或 ZWJ 序列拆成两列。
+    auto end = clamped + 1;
+    while (end < lineUtf8.size() && (lineUtf8[end] & 0xc0) == 0x80) ++end;
+    const QString prefix = QString::fromUtf8(lineUtf8.constData(), end);
+    return std::max<int64_t>(0, countGraphemes(prefix) - 1);
 }
 
 QVector<QString> GraphemeUtils::splitGraphemes(const QString& text) {

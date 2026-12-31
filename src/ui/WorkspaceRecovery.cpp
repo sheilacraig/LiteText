@@ -159,15 +159,19 @@ ScintillaEditorView* WorkspaceController::restoreFile(ScintillaEditorView* view,
     if (copy.paged && matching && copy.paged->unchanged()) {
         restored = view->scintillaDocument()->applyPagedFileEdit(std::move(*copy.paged));
     } else if (copy.loader) {
+        std::unique_ptr<ScintillaEditorView> detached;
+        QString title;
         if (!matching || view->document()->isPaged()) {
-            const auto title = tr("%1（恢复副本）").arg(QFileInfo(original).fileName());
+            title = tr("%1（恢复副本）").arg(QFileInfo(original).fileName());
             auto* only = m_window->scintillaViewAt(0);
             if (m_window->tabCount() == 1 && only && !pinned(only) && only->document()->isUntitled() &&
                 !only->document()->isModified() && !only->document()->byteLength() && !only->document()->isReadOnly()) {
                 view = only;
-                view->setUntitledName(title);
             } else {
-                view = static_cast<ScintillaEditorView*>(m_window->createNewTab(title));
+                // 副本应用成功后再登记标签，失败时不改变标签顺序和当前页。
+                detached.reset(static_cast<ScintillaEditorView*>(m_window->createEditorView()));
+                view = detached.get();
+                view->applyEditorPreferences(m_window->appSettings());
             }
         }
         EncodingInfo format;
@@ -177,11 +181,16 @@ ScintillaEditorView* WorkspaceController::restoreFile(ScintillaEditorView* view,
         format.trailingNewline = state.value("trailing").toBool();
         restored = view->scintillaDocument()->restoreEdits(
             reinterpret_cast<intptr_t>(copy.loader->ConvertToDocument()), format);
+        if (restored && !title.isEmpty()) {
+            view->setUntitledName(title);
+            if (detached) m_window->addViewTab(detached.release(), title);
+        }
     }
     if (!restored) {
         m_quarantined.append(state);
+        listIsolatedCopy(state);
         m_notice = tr("部分恢复副本无法应用，已保留在 %1").arg(m_store->directory());
-        return view;
+        return nullptr;
     }
     auto doc = view->scintillaDocument();
     if (doc->isUntitled() && doc->byteLength() > 0) {
@@ -214,7 +223,9 @@ void WorkspaceController::restore() {
         return;
     }
     QJsonArray tabs;
-    m_ready = m_store->claim(tabs, m_window->appSettings().restoreWorkspace);
+    QJsonArray isolated;
+    m_ready = m_store->claim(tabs, m_window->appSettings().restoreWorkspace, &isolated);
+    for (const auto& entry : std::as_const(isolated)) listIsolatedCopy(entry.toObject());
     if (!m_ready) {
         m_restoring = false;
         warn(tr("工作区清单无法访问或格式无效，本次不写入恢复记录。原记录保留在 %1").arg(m_store->directory()));
@@ -296,6 +307,8 @@ void WorkspaceController::cancelRestore(bool silent) {
     for (const auto& entry : std::as_const(m_pending)) {
         if (m_closing || entry.toObject().contains("copy")) m_unresolved.append(entry);
     }
+    if (!m_closing && !m_unresolved.isEmpty())
+        m_notice = tr("已暂停恢复部分未保存的副本，下次启动将重新尝试。手动保存对应文件后会单独保留旧副本。");
     m_pending = {};
     finishRestore();
 }
@@ -457,7 +470,7 @@ void WorkspaceController::advanceSnapshot() {
     if (!job || m_closing) return;
     if (job->index >= 0 && !job->paged) {
         auto* doc = job->view ? job->view->document() : nullptr;
-        if (!doc || doc->contentVersion() != job->version || doc->isApplyingReplacement() || doc->isPaged()) {
+        if (!doc || job->view->isImeComposing() || doc->contentVersion() != job->version || doc->isApplyingReplacement() || doc->isPaged()) {
             m_snapshot.reset();
             return schedule();
         }

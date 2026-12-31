@@ -30,6 +30,12 @@ void LongLineTests::test_document_cache_line_changes() {
     QCOMPARE(get(1, 2, 2).get(), second.get());
     QCOMPARE(second->validity, Level::checkTextAndStyle);
     QVERIFY(deleted.expired());
+    cache.SetLevel(Scintilla::LineCache::Page);
+    auto page=get(7,8,3);
+    std::weak_ptr removed=page;
+    page.reset();
+    get(0,2,4);
+    QVERIFY(removed.expired());
 }
 
 void LongLineTests::test_windowed_brace_styles_and_positions() {
@@ -39,7 +45,9 @@ void LongLineTests::test_windowed_brace_styles_and_positions() {
     constexpr int last = first + LineWindow::capacity;
     LineLayout ll(0, length);
     ll.SetUniformPositions(64);
+    ll.uniformIndentEnd=100;
     ll.window.commit({first, last, length, first + 100, first + 100, length}, ll);
+    QCOMPARE(ll.uniformIndentEnd,0);
     QVERIFY(ll.GetPosition(0) < ll.GetPosition(first));
     QVERIFY(ll.GetPosition(last) < ll.GetPosition(last + 1));
     QVERIFY(ll.GetPosition(last + 1) < ll.GetPosition(length));
@@ -142,6 +150,7 @@ void LongLineTests::test_long_line_ime_context() {
     QCOMPARE(view.inputMethodQuery(Qt::ImCurrentSelection).toString(), QStringLiteral("甲😀"));
     view.setByteSelection(0, original.size());
     QVERIFY(!view.inputMethodQuery(Qt::ImCurrentSelection).isValid());
+    QCOMPARE(view.inputMethodQuery(Qt::ImAnchorPosition).toInt(), 0);
     QCOMPARE(view.inputMethodQuery(Qt::ImCursorPosition).toInt(), view.inputMethodQuery(Qt::ImSurroundingText).toString().size());
 
     view.setByteSelection(mid, mid);
@@ -166,6 +175,13 @@ void LongLineTests::test_windowed_layout_cache_and_resize() {
     view.show();
     const QByteArray text(1'100'000, 'x');
     view.setInitialContent(text, true);
+    view.send(SCI_SETCARETSTYLE,CARETSTYLE_BLOCK);
+    const auto width=[&]{return view.send(SCI_POINTXFROMPOSITION,0,text.size())-view.send(SCI_POINTXFROMPOSITION,0,0);};
+    const auto normal=width();
+    view.send(SCI_SETZOOM,6);
+    view.viewport()->repaint();
+    QVERIFY(width()>normal);
+    view.send(SCI_SETZOOM,0);
     view.setByteSelection(text.size(), text.size());
     view.viewport()->repaint();
     auto* doc = view.document();

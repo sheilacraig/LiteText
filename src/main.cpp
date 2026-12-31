@@ -6,13 +6,24 @@
 
 #include "core/async/SerialTaskQueue.h"
 #include <QScopeGuard>
+#include <QTemporaryDir>
+#include <optional>
 #include <QApplication>
 #include <QFileInfo>
 #include <QFont>
 #include <cstdio>
+#include "core/text/LiteralMatcher.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 int main(int argc, char* argv[]) {
+#ifdef _WIN32
+    if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)) return 1;
+#endif
+    litetext::initializeLiteralMatching();
     QApplication app(argc, argv);
+    std::optional<QTemporaryDir> temporaryProfile;
     const auto shutdown = qScopeGuard(&litetext::SerialTaskQueue::waitForRetiredWorkers);
     app.setApplicationName(QStringLiteral("LiteText"));
     app.setOrganizationName(QStringLiteral("LiteText"));
@@ -30,13 +41,16 @@ int main(int argc, char* argv[]) {
     }
     if (!opts.portableDir.isEmpty()) {
         litetext::AppPaths::setPortableBaseDir(opts.portableDir);
+    } else if (!opts.shouldLoadPersistedSettings()) {
+        if (!temporaryProfile.emplace().isValid()) return 1;
+        litetext::AppPaths::setPortableBaseDir(temporaryProfile->path());
     }
 
     litetext::MainWindow window(opts.shouldLoadPersistedSettings());
 
     const bool interactiveOpen = opts.shouldLoadPersistedSettings();
     for (const QString& filePath : opts.filesToOpen) {
-        if (QFileInfo::exists(filePath)) {
+        if (QFileInfo(filePath).isFile()) {
             if (interactiveOpen) window.requestOpenFile(filePath);
             else window.openFile(filePath, false);
         }

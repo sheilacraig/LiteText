@@ -4,6 +4,7 @@
 #include <QDirIterator>
 #include "core/io/Utf8Validator.h"
 #include <QFile>
+#include <QStringDecoder>
 #include <algorithm>
 #include <numeric>
 #include <future>
@@ -64,17 +65,73 @@ Source loadText(const QString& path, const std::atomic<bool>& stop) {
     return src;
 }
 
-QString expandReplacement(const QString& value, const QRegularExpressionMatch& match, QString& error) {
-    QString out;
+Source loadMatchingLines(const QString& path, const QString& literal, qsizetype maxBytes, const std::atomic<bool>& stop) {
+    Source result;
+    const auto needle = literal.toUtf8();
+    if (needle.isEmpty() || needle.size() > maxBytes) {
+        result.error = QStringLiteral("检索词为空或超过发送上限");
+        return result;
+    }
+    QByteArray output, pending;
+    bool oversized = false;
+    const auto consume = [&](QByteArrayView chunk) {
+        pending.append(chunk.data(), chunk.size());
+        qsizetype start = 0;
+        for (qsizetype i = 0; i < pending.size(); ++i) {
+            if (!(i & 65535) && stop) return false;
+            if (pending.at(i) != '\r' && pending.at(i) != '\n') continue;
+            if (pending.at(i) == '\r' && i + 1 == pending.size()) break;
+            const auto body = QByteArrayView(pending).sliced(start, i - start);
+            if (pending.at(i) == '\r' && pending.at(i + 1) == '\n') ++i;
+            if (body.contains(needle)) {
+                if (oversized || output.size() + i + 1 - start > maxBytes) return false;
+                output.append(pending.constData() + start, i + 1 - start);
+            }
+            oversized = false;
+            start = i + 1;
+        }
+        pending.remove(0, start);
+        if (pending.size() > maxBytes) {
+            if (pending.contains(needle)) return false;
+            // 超长未命中行只留跨块匹配需要的后缀。
+            oversized = true;
+            pending = pending.right(std::max<qsizetype>(1, needle.size() - 1));
+        }
+        return true;
+    };
+    QString error;
+    const bool ok = TextCodec::streamDecoded(path, stop, [&](QByteArrayView chunk) {
+        if (consume(chunk)) return true;
+        error = stop ? QStringLiteral("已取消") : QStringLiteral("匹配内容超过发送上限，请缩小检索范围");
+        return false;
+    }, error);
+    if (!ok) result.error = error.isEmpty() ? QStringLiteral("读取失败") : error;
+    else if (pending.contains(needle) && (oversized || output.size() + pending.size() > maxBytes))
+        result.error = QStringLiteral("匹配内容超过发送上限，请缩小检索范围");
+    else {
+        if (pending.contains(needle)) output += pending;
+        if (output.isEmpty()) result.error = QStringLiteral("没有匹配的文件内容");
+        else {
+            QStringDecoder decode(QStringDecoder::Utf8, QStringConverter::Flag::ConvertInitialBom);
+            result.text = decode(output);
+        }
+    }
+    return result;
+}
+
+bool streamReplacement(const QString& value, const QRegularExpressionMatch& match, QString& error,
+                       const std::function<bool(QStringView)>& write) {
     for (int i = 0; i < value.size(); ++i) {
         QChar c = value[i];
         if ((c != '$' && c != '\\') || i + 1 == value.size()) {
-            out += c;
+            const auto start = i;
+            while (i + 1 < value.size() && value[i + 1] != '$' && value[i + 1] != '\\') ++i;
+            if (!write(QStringView(value).sliced(start, i + 1 - start))) return false;
             continue;
         }
         auto next = value[i + 1];
         if (next == c) {
-            out += c;
+            if (!write(QStringView(&c, 1))) return false;
             ++i;
             continue;
         }
@@ -98,7 +155,15 @@ QString expandReplacement(const QString& value, const QRegularExpressionMatch& m
                     if (!numeric)
                         index = -1;
                 } else {
-                    index = match.regularExpression().namedCaptureGroups().indexOf(name);
+                    const auto groups = match.regularExpression().namedCaptureGroups();
+                    index = groups.indexOf(name);
+                    // 同名组可分布在互斥分支，只取实际参与匹配的组。
+                    for (auto group = index; group >= 0; group = groups.indexOf(name, group + 1)) {
+                        if (match.capturedStart(group) >= 0) {
+                            index = int(group);
+                            break;
+                        }
+                    }
                 }
                 i = end;
             } else {
@@ -114,14 +179,31 @@ QString expandReplacement(const QString& value, const QRegularExpressionMatch& m
                 error = "替换表达式引用了不存在的捕获组";
                 return {};
             }
-            out += match.captured(index);
+            if (!write(match.capturedView(index))) return false;
         } else if (c == '\\' && QString("nrt").contains(next)) {
-            out += next == 'n' ? '\n' : next == 'r' ? '\r' : '\t';
+            c = next == 'n' ? '\n' : next == 'r' ? '\r' : '\t';
+            if (!write(QStringView(&c, 1))) return false;
             ++i;
-        } else
-            out += c;
+        } else if (!write(QStringView(&c, 1))) return false;
     }
+    return true;
+}
+
+QString expandReplacement(const QString& value, const QRegularExpressionMatch& match, QString& error) {
+    QString out;
+    if (!streamReplacement(value, match, error, [&](QStringView part) {
+        if (part.size() > FileLimits::regularBytes - out.size()) {
+            error = QStringLiteral("单处替换内容过大");
+            return false;
+        }
+        out += part;
+        return true;
+    })) return {};
     return out;
+}
+
+static QString normalizedLines(QString value) {
+    return value.replace(QStringLiteral("\r\n"), QStringLiteral("\n")).replace('\r', '\n');
 }
 
 bool compileFilter(const Query& query, CompiledFilter& out, QString& error) {
@@ -131,7 +213,7 @@ bool compileFilter(const Query& query, CompiledFilter& out, QString& error) {
     if (!query.sensitive)
         options |= QRegularExpression::CaseInsensitiveOption;
     static const QString special = QStringLiteral("\\^$.|?*+()[]{}");
-    for (const auto& group : query.pattern.split(QStringLiteral("\n\n"), Qt::SkipEmptyParts)) {
+    for (const auto& group : normalizedLines(query.pattern).split(QStringLiteral("\n\n"), Qt::SkipEmptyParts)) {
         QVector<FilterCondition> tests;
         for (const auto& condition : group.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
             QRegularExpression re(condition, options);
@@ -170,14 +252,20 @@ bool matchFilter(QStringView line, const CompiledFilter& levels, bool any, QStri
 }
 
 // 第一列置零，计算关键词与行中任意子串的最小编辑距离。
-static bool nearMatch(QStringView line, const QString& needle, int distance, const std::atomic<bool>& stop) {
+using CodePoints = decltype(QString().toUcs4());
+static bool nearMatch(QStringView line, const CodePoints& needle, int distance, const std::atomic<bool>& stop) {
     QVector<int> cost(needle.size() + 1);
     std::iota(cost.begin(), cost.end(), 0);
     if (cost.last() <= distance)
         return true;
-    for (auto c : line) {
+    for (qsizetype i = 0; i < line.size(); ++i) {
         if (stop)
             return false;
+        char32_t c = line[i].unicode();
+        if (line[i].isHighSurrogate() && i + 1 < line.size() && line[i + 1].isLowSurrogate()) {
+            c = QChar::surrogateToUcs4(line[i], line[i + 1]);
+            ++i;
+        }
         int diag = 0;
         for (int j = 1; j < cost.size(); ++j) {
             int old = cost[j];
@@ -189,6 +277,20 @@ static bool nearMatch(QStringView line, const QString& needle, int distance, con
     }
     return false;
 }
+
+static QString previewText(QStringView value) {
+    auto n = std::min<qsizetype>(value.size(), 256);
+    if (n && value[n - 1].isHighSurrogate()) --n;
+    return value.left(n).toString();
+}
+
+static qint64 utf8Size(QStringView text) {
+    qint64 bytes = 0;
+    for (auto c : text)
+        bytes += c.unicode() < 0x80 ? 1 : c.unicode() < 0x800 || c.isSurrogate() ? 2 : 3;
+    return bytes;
+}
+
 void indexHitOffsets(const QString& text, QVector<Hit>& hits, const std::atomic<bool>& stop) {
     qsizetype pos = 0;
     qint64 bytes = 0;
@@ -196,7 +298,7 @@ void indexHitOffsets(const QString& text, QVector<Hit>& hits, const std::atomic<
         while (pos < to && !stop) {
             auto n = std::min<qsizetype>(to - pos, 64 * 1024);
             if (pos + n < to && text[pos + n - 1].isHighSurrogate()) --n;
-            bytes += QStringView(text).sliced(pos, n).toUtf8().size();
+            bytes += utf8Size(QStringView(text).sliced(pos, n));
             pos += n;
         }
         return bytes;
@@ -211,6 +313,9 @@ void indexHitOffsets(const QString& text, QVector<Hit>& hits, const std::atomic<
 Result analyze(const QString& text, const Query& query, const std::atomic<bool>& stop, int limit,
                const QSet<int>& skipped, RegexPreview* preview) {
     Result result;
+    // 只有整轮成功才发布稀疏编辑，取消及错误路径不能暴露旧结果或半份计划。
+    if (preview) preview->edits.clear();
+    QVector<Edit> edits;
     auto& error = result.error;
     if (query.mode == Mode::Convert) {
         result.output = text;
@@ -231,8 +336,18 @@ Result analyze(const QString& text, const Query& query, const std::atomic<bool>&
         return re;
     };
     if (query.mode == Mode::Rules) {
+        if (!skipped.isEmpty()) {
+            error = "多轮规则依次执行，不能跳过单处命中，请按整份文件选择";
+            return result;
+        }
+        const auto rules = normalizedLines(query.pattern).split('\n', Qt::SkipEmptyParts);
+        if (rules.isEmpty()) {
+            error = "请输入至少一条替换规则";
+            return result;
+        }
         result.output = text;
-        for (auto rule : query.pattern.split('\n', Qt::SkipEmptyParts)) {
+        for (const auto& rule : rules) {
+            if (stop) { error = "已取消"; return result; }
             auto at = rule.indexOf("=>");
             if (at <= 0) {
                 error = "每行一条规则，格式为 正则=>替换";
@@ -255,7 +370,16 @@ Result analyze(const QString& text, const Query& query, const std::atomic<bool>&
         CompiledFilter levels;
         if (query.mode == Mode::Filter && !compileFilter(query, levels, error))
             return result;
-        const auto needle = query.sensitive ? query.pattern : query.pattern.toCaseFolded();
+        CodePoints needle;
+        if (query.mode == Mode::Fuzzy) {
+            constexpr int maxNeedle = 256;
+            if (query.pattern.size() <= 2 * maxNeedle)
+                needle = (query.sensitive ? query.pattern : query.pattern.toCaseFolded()).toUcs4();
+            if (needle.isEmpty() || needle.size() > maxNeedle) {
+                error = QStringLiteral("模糊检索关键词不能超过 %1 个字符").arg(maxNeedle);
+                return result;
+            }
+        }
         qsizetype line = 0;
         for (qsizetype pos = 0; pos < text.size();) {
             if (stop) {
@@ -285,7 +409,7 @@ Result analyze(const QString& text, const Query& query, const std::atomic<bool>&
             }
             if (accepted != query.exclude) {
                 if (result.count++ < limit)
-                    result.hits.append({pos, end - pos, line, content.left(256).toString(), {}});
+                    result.hits.append({pos, end - pos, line, previewText(content), {}});
                 result.output += QStringView(text).sliced(pos, next - pos);
             }
             pos = next;
@@ -297,7 +421,13 @@ Result analyze(const QString& text, const Query& query, const std::atomic<bool>&
         return result;
     QHash<QString, int> counts;
     const bool sparse = preview && query.mode == Mode::Regex;
-    qsizetype byteOffset = 0, editedBytes = 0;
+    qint64 byteOffset = 0, outputBytes = 0;
+    auto fits = [&](qint64 extra) {
+        outputBytes += extra;
+        if (outputBytes <= FileLimits::regularBytes) return true;
+        error = "结果过大，请缩小范围";
+        return false;
+    };
     // 编辑区的 UTF-8 快照已经严格解码，避免再次逐字符验证整个文档。
     auto it = re.globalMatch(text, 0, QRegularExpression::NormalMatch,
                              sparse ? QRegularExpression::DontCheckSubjectStringMatchOption
@@ -328,7 +458,7 @@ Result analyze(const QString& text, const Query& query, const std::atomic<bool>&
             return result;
         if (result.count < limit) {
             result.hits.append(
-                {begin, end - begin, line, m.capturedView().left(256).toString(), replacement.left(256)});
+                {begin, end - begin, line, previewText(m.capturedView()), previewText(replacement)});
             if (!result.count && sparse && preview->first)
                 preview->first(result.hits.first());
             for (auto i = begin; i < end; ++i)
@@ -336,38 +466,30 @@ Result analyze(const QString& text, const Query& query, const std::atomic<bool>&
                     ++line;
         }
         ++result.count;
+        const auto gap = QStringView(text).sliced(last, begin - last);
+        const auto gapBytes = query.mode == Mode::Extract ? 1 : utf8Size(gap);
+        if (!fits(gapBytes + utf8Size(replacement))) return result;
         if (sparse) {
             // 零宽插入不能使用分块撤销接口。密集命中也改用整段写入，限制编辑记录的空间。
             if (begin == end || result.count > 20000) {
-                preview->edits.clear();
                 return analyze(text, query, stop, limit, skipped);
             }
-            byteOffset += QStringView(text).sliced(last, begin - last).toUtf8().size();
-            auto finish = byteOffset + m.capturedView().toUtf8().size();
+            byteOffset += gapBytes;
+            auto finish = byteOffset + utf8Size(m.capturedView());
             auto bytes = replacement.toUtf8();
-            editedBytes += bytes.size();
-            if (editedBytes > FileLimits::regularBytes) {
-                error = "替换内容过大";
-                return result;
-            }
-            preview->edits.append({byteOffset, finish, std::move(bytes)});
+            edits.append({byteOffset, finish, std::move(bytes)});
             byteOffset = finish;
             result.changed |= m.capturedView() != replacement;
         } else if (query.mode == Mode::Extract)
             result.output += replacement + "\n";
         else {
-            result.output += QStringView(text).sliced(last, begin - last);
+            result.output += gap;
             result.output += replacement;
         }
         last = end;
-        if (result.output.size() > text.size() + FileLimits::regularBytes) {
-            error = "结果过大，请缩小范围";
-            return result;
-        }
     }
     if (!it.isValid()) {
         // Qt 6.8 匹配超限时 hasNext() 为假，迭代器失效，不能留下之前命中的编辑。
-        if (preview) preview->edits.clear();
         return {QStringLiteral("正则匹配中止，请简化表达式"), {}, {}, 0, false};
     }
     if (query.mode == Mode::Frequency) {
@@ -375,13 +497,20 @@ Result analyze(const QString& text, const Query& query, const std::atomic<bool>&
         std::sort(keys.begin(), keys.end(), [&](const auto& a, const auto& b) {
             return counts.value(a) == counts.value(b) ? a < b : counts.value(a) > counts.value(b);
         });
-        for (auto& key : keys)
-            result.output += QString::number(counts.value(key)) + "\t" + key + "\n";
+        for (const auto& key : keys) {
+            const auto count = QString::number(counts.value(key));
+            if (!fits(count.size() + 2 + utf8Size(key))) return result;
+            result.output += count + "\t" + key + "\n";
+        }
         result.count = keys.size();
         return result;
     }
-    if (query.mode == Mode::Extract || sparse)
+    if (query.mode == Mode::Extract || !fits(utf8Size(QStringView(text).mid(last)))) return result;
+    if (sparse) {
+        if (stop) error = "已取消";
+        else preview->edits = std::move(edits);
         return result;
+    }
     result.output += QStringView(text).mid(last);
     result.changed = result.output != text;
     return result;
@@ -482,7 +611,7 @@ QString applyFile(const FilePreview& file, const Query& query, const QSet<int>& 
         return "命中数已变化";
     bool convert = query.mode == Mode::Convert;
     if (!convert && !result.changed)
-        return {};
+        return "无变更，跳过";
     auto saved = TextCodec::save(file.path, convert ? query.encoding : src.encoding.name,
                                  convert ? query.encoding.startsWith("UTF-16") : src.encoding.hasBom, &file.disk,
                                  {result.output.toUtf8()}, [&](SaveResult& error) {

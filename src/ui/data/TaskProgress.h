@@ -13,7 +13,7 @@ class TaskProgress final : public QProgressDialog {
 public:
     TaskProgress(const QString& label, int maximum, QWidget* parent, std::atomic<bool>& stop)
         : QProgressDialog(label, QStringLiteral("取消"), 0, maximum, parent), m_stop(stop) {
-        setWindowModality(Qt::WindowModal);
+        setWindowModality(Qt::ApplicationModal);
         setAutoClose(false);
         setAutoReset(false);
         connect(this, &QProgressDialog::canceled, this, &TaskProgress::requestStop);
@@ -22,8 +22,11 @@ public:
     bool waitForTask() {
         if (!m_finished) show();
         if (!m_finished) m_loop.exec();
+        if (!m_finished) m_stop = true;
         return m_finished && !m_stop;
     }
+
+    bool isFinished() const { return m_finished; }
 
     void complete() {
         m_finished = true;

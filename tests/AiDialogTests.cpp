@@ -9,6 +9,8 @@
 #include "ui/editor/ScintillaEditorView.h"
 #include "ui/widgets/QtUserInteraction.h"
 #include <QCheckBox>
+#include <QLabel>
+#include "ai/AiSettings.h"
 #include <QDoubleSpinBox>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -146,7 +148,15 @@ void IntegrationTests::test_ai_settings_clear_keys_and_revoke_grant() {
     settings.setApiKeyForEndpoint(other, QString(4, 'x'));
     win.setAiSettings(settings);
     AiSettingsDialog dialog(win.aiSettings());
+    auto* warning = dialog.findChild<QLabel*>("remoteHttpWarning");
+    QVERIFY(warning && warning->isHidden());
+    dialog.setEndpointUrl("http://example.invalid/api");
+    QVERIFY(!warning->isHidden());
+    dialog.setEndpointUrl("http://[::1]:8080");
+    QVERIFY(warning->isHidden());
+    QCOMPARE(inlineExtensions(" *.TxT, .cpp, *.d.ts, txt, *.*, .* "), QStringList({"txt", "cpp", "d.ts"}));
     dialog.setEndpointUrl(other);
+    QVERIFY(warning->isHidden());
     QVERIFY(!dialog.isInlineAuthChecked());
     dialog.setApiKey({});
     dialog.setInlineAuthChecked(true);
@@ -183,6 +193,16 @@ void IntegrationTests::test_ai_settings_clear_keys_and_revoke_grant() {
     AiSettingsDialog reopened(win.aiSettings());
     reopened.setEndpointUrl(endpoint);
     QVERIFY(reopened.apiKeyText().isEmpty());
+    reopened.setEndpointUrl("invalid");
+    reopened.setApiKey("local-value");
+    reopened.setEndpointUrl(endpoint);
+    QCOMPARE(reopened.resultSettings().apiKeyForEndpoint(endpoint), QString("local-value"));
+    win.setAiSettings(reopened.resultSettings());
+    auto switched = win.aiSettings();
+    switched.endpointUrl = other;
+    switched.apiKey.clear();
+    win.setAiSettings(switched);
+    QCOMPARE(win.aiSettings().apiKey, QString(4, 'x'));
 }
 
 void IntegrationTests::test_ai_history_dialog_respects_service_switch() {
@@ -194,6 +214,8 @@ void IntegrationTests::test_ai_history_dialog_respects_service_switch() {
     settings.endpointUrl = server.endpointUrl();
     AiService service;
     AiChatPane chat(&service);
+    ScintillaEditorView view;
+    chat.setActiveDocument(view.document());
     chat.setSettings(settings);
     chat.sendChatMessage("only for A", false);
     auto* input = chat.findChild<QPlainTextEdit*>();
@@ -201,6 +223,20 @@ void IntegrationTests::test_ai_history_dialog_respects_service_switch() {
     input->setPlainText("next question");
     QTRY_COMPARE(chat.chatHistory().size(), 2);
     QVERIFY(!chat.isRetryEnabled());
+    QCOMPARE(input->toPlainText(), QString("next question"));
+    auto* insert = chat.findChild<QPushButton*>("chatInsertReply");
+    QVERIFY(insert && insert->isEnabled());
+    QSignalSpy inserted(&chat, &AiChatPane::insertAtCaretRequested);
+    server.setMode(MockAiServer::Mode::TruncatedStream);
+    server.setReplyChunks({"partial"});
+    chat.sendChatMessage("next question", false);
+    QVERIFY(!insert->isEnabled());
+    QTRY_VERIFY(!chat.isBusy());
+    QVERIFY(!insert->isEnabled());
+    insert->click();
+    QVERIFY(inserted.isEmpty());
+    QCOMPARE(chat.chatHistory().size(), 2);
+    QVERIFY(chat.isRetryEnabled());
     QCOMPARE(input->toPlainText(), QString("next question"));
     auto* manage = chat.findChild<QPushButton*>("manageChats");
     QVERIFY(manage);

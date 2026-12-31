@@ -45,6 +45,7 @@ private:
     QMetaObject::Connection m_searchDestroyed;
     uint64_t m_generation = 0;
     bool m_replacement = false;
+    bool m_finishing = false;
     IDocument* m_document = nullptr;
     ISearchableDocument* m_searchable = nullptr;
     AsyncMatchCounter m_counter;

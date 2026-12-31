@@ -143,7 +143,7 @@ PagedFile::Index PagedFile::index(const std::atomic<bool>& stop) const {
             std::atomic<int> nextSlot{0};
             auto scanWorker = [&] {
                 QFile f(path);
-                if (!f.open(QIODevice::ReadOnly)) return;
+                if (!FileIO::openSharedRead(f)) return;
                 QByteArray buf(qsizetype(kBlockBytes + 1), Qt::Uninitialized);
                 while (!stop) {
                     const int slot = nextSlot.fetch_add(1, std::memory_order_relaxed);

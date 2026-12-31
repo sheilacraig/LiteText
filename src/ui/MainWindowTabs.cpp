@@ -1,4 +1,6 @@
 #include "MainWindow.h"
+#include "core/io/FileIO.h"
+#include <QTextDocument>
 #include "WorkspaceController.h"
 #include "app/AiController.h"
 #include "app/DocumentManager.h"
@@ -29,6 +31,7 @@ void MainWindow::bindEditorView(ScintillaEditorView* view) {
         if (view->document()->isUntitled() && m_drafts->isEnabled()) m_drafts->scheduleFlush();
     });
     connect(view, &ScintillaEditorView::textSpliced, this, [this, view](int64_t pos, int64_t removed, int64_t inserted) {
+        m_drafts->onTextSpliced(view, pos, removed, inserted);
         auto* active = currentView();
         if (active && active->document() == view->document())
             m_findBar->onTextSpliced(active, pos, removed, inserted);
@@ -90,7 +93,7 @@ void MainWindow::bindEditorView(ScintillaEditorView* view) {
 int MainWindow::addViewTab(IEditorView* view, const QString& label) {
     auto* widget = dynamic_cast<QWidget*>(view);
     if (!widget) return -1;
-    const int index = m_tabs->addTab(widget, label);
+    const int index = m_tabs->addTab(widget, QString(label).replace("&", "&&"));
     m_findBar->onTabsChanged();
     return index;
 }
@@ -129,8 +132,9 @@ int MainWindow::indexOfView(const IEditorView* view) const {
 }
 
 void MainWindow::setTabTitleAndTooltip(int index, const QString& title, const QString& tooltip) {
-    m_tabs->setTabText(index, WorkspaceController::pinned(scintillaViewAt(index)) ? tr("[固定] ") + title : title);
-    m_tabs->setTabToolTip(index, tooltip);
+    const auto label = QString(title).replace("&", "&&");
+    m_tabs->setTabText(index, WorkspaceController::pinned(scintillaViewAt(index)) ? tr("[固定] ") + label : label);
+    m_tabs->setTabToolTip(index, Qt::mightBeRichText(tooltip) ? Qt::convertFromPlainText(tooltip) : tooltip);
 }
 
 ScintillaEditorView* MainWindow::currentScintillaView() const {
@@ -165,11 +169,16 @@ void MainWindow::syncAllUiState() {
 
 void MainWindow::updateExternalBanner() {
     auto* active = currentView();
-    if (active && active->document() && active->hasExternalModification()) {
-        m_extChangeBanner->showForDocument(active->document()->displayName());
-    } else {
-        m_extChangeBanner->hide();
+    auto* doc = active ? active->document() : nullptr;
+    if (doc && active->hasExternalModification()) {
+        const auto ignored = m_ignoredChanges.constFind(doc->docId());
+        if (ignored == m_ignoredChanges.cend() || ignored.value() != FileIO::queryDiskMeta(doc->filePath())) {
+            return m_extChangeBanner->showForDocument(doc->displayName());
+        }
+    } else if (doc) {
+        m_ignoredChanges.remove(doc->docId());
     }
+    m_extChangeBanner->hide();
 }
 
 bool MainWindow::isExternalBannerVisible() const {
@@ -184,15 +193,18 @@ void MainWindow::requestOpenFile(const QString& path, bool interactive, const Fi
     if (m_closePhase == ClosePhase::Idle) m_fileOpen->enqueue(path, interactive, limits);
 }
 
-void MainWindow::requestModeChange(uint64_t id, uint64_t version, bool paged) {
-    if (m_closePhase != ClosePhase::Idle || !currentView() || m_docs->isSaving()) return;
+bool MainWindow::requestModeChange(uint64_t id, uint64_t version, bool paged, const QString& encoding) {
+    if (m_closePhase != ClosePhase::Idle || !currentView() || m_docs->isSaving()) return false;
     auto* doc = currentView()->document();
-    if (!doc || doc->docId() != id || doc->contentVersion() != version) return;
+    if (!doc || doc->docId() != id || doc->contentVersion() != version || doc->filePath().isEmpty() ||
+        doc->isApplyingReplacement()) return false;
     m_findBar->cancelReplacement();
     m_tools->cancelTextJob();
     FileLimits limits;
     limits.forcePaged = paged;
+    limits.requestedEncoding = encoding;
     m_fileOpen->enqueue(doc->filePath(), true, limits, id, version);
+    return true;
 }
 
 bool MainWindow::isOpeningFile() const { return m_fileOpen->busy(); }
@@ -206,6 +218,7 @@ IEditorView* MainWindow::openFile(const QString& path, bool interactive, const F
 }
 
 bool MainWindow::closeTab(int index, bool interactive) {
+    if (m_closePhase != ClosePhase::Idle) return false;
     if (WorkspaceController::pinned(scintillaViewAt(index))) {
         statusBar()->showMessage(tr("请先取消固定，再关闭标签。"), 3000);
         return false;

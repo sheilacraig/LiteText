@@ -169,6 +169,8 @@ ExternalOpResult LargeFileOps::splitFile(const PagedFile& file,
         if (onProgress) onProgress(processed, file.size);
         return !stop;
     });
+    // 空文件和仅含 BOM 的文件也应产生一个可合并的分片。
+    if (ok && !stop && file.size == 0 && !nextPart()) return res;
     if (!ok || stop || !validator.finish(processed) || !finishPart() || !file.unchanged()) {
         if (res.error.isEmpty()) res.error = stop ? QStringLiteral("已取消") : QStringLiteral("源文件变化、编码错误或读取失败。");
         return res;
@@ -205,6 +207,11 @@ ExternalOpResult LargeFileOps::mergeFiles(const MergeOptions& options,
         res.error = QStringLiteral("请选择要合并的源文件和输出路径。");
         return res;
     }
+    if (options.separatorEol.size() > INT_MAX || options.separatorEol.contains('\0') ||
+        !options.separatorEol.isValidUtf8()) {
+        res.error = QStringLiteral("合并分隔符必须为不含空字节的有效 UTF-8 文本。");
+        return res;
+    }
     const GuardedOutput output(options.outputPath, stop);
     QVector<FileDiskMeta> versions;
     const QString outKey = FileIO::canonicalPathKey(options.outputPath);
@@ -219,12 +226,17 @@ ExternalOpResult LargeFileOps::mergeFiles(const MergeOptions& options,
             return res;
         }
         QFile f(p);
-        if (!f.open(QIODevice::ReadOnly)) {
+        if (!versions[i].exists || !f.open(QIODevice::ReadOnly) || f.size() != versions[i].fileSize) {
             res.error = QStringLiteral("无法打开源文件：%1").arg(p);
             return res;
         }
-        if (i == 0) firstHasBom = f.peek(3) == QByteArray::fromHex("efbbbf");
-        totalBytes += f.size();
+        const bool hasBom = f.peek(3) == QByteArray::fromHex("efbbbf");
+        if (f.error() != QFileDevice::NoError || FileIO::queryDiskMeta(p) != versions[i]) {
+            res.error = QStringLiteral("合并预检时文件已变化或读取失败：%1").arg(p);
+            return res;
+        }
+        if (i == 0) firstHasBom = hasBom;
+        totalBytes += versions[i].fileSize - (hasBom ? 3 : 0);
     }
     if (const QString err = checkDiskSpace(QFileInfo(options.outputPath).absolutePath(), totalBytes + 4 * 1024 * 1024);
         !err.isEmpty()) {
@@ -245,7 +257,7 @@ ExternalOpResult LargeFileOps::mergeFiles(const MergeOptions& options,
             }
             if (stop) { res.error = QStringLiteral("已取消"); return false; }
             QFile f(p);
-            if (!f.open(QIODevice::ReadOnly)) {
+            if (!f.open(QIODevice::ReadOnly) || f.size() != versions[i].fileSize) {
                 res.error = QStringLiteral("无法打开源文件：%1").arg(p);
                 return false;
             }

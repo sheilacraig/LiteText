@@ -314,6 +314,13 @@ void IntegrationTests::test_A08_snapshot_invalidation_and_no_cloud_fallback() {
     ed->setByteSelection(0, seg1Len);
     s.grantInlineContextAuthorization();
     QVERIFY(s.isInlineContextAuthorizationValid());
+    win.setAiSettings(s);
+    QVERIFY(!win.triggerManualInlineCompletion(false));
+    auto changed = s;
+    changed.model = "different";
+    win.setAiSettings(changed);
+    QVERIFY(!win.aiSettings().isInlineContextAuthorizationValid());
+    QCOMPARE(localServer.capturedCount(), 0);
     s.endpointUrl = QStringLiteral("https://example-cloud-never-call.invalid/v1/chat/completions");
     QVERIFY(!AiRequestBuilder::isSnapshotValidForSend(snap, s, ed->document()));
     QVERIFY(!s.isInlineContextAuthorizationValid());

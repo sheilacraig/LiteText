@@ -54,10 +54,7 @@ void EditorTools::installText(QMenu* file, QMenu* menu) {
                 message(tr("文档已变化，重新打开已取消。"));
                 return;
             }
-            FileLimits limits;
-            limits.requestedEncoding = name;
-            const auto result = doc->loadFromFile(doc->filePath(),limits);
-            message(result.error == OpenError::None ? tr("已按 %1 重开").arg(name) : result.errorMessage);
+            m_window->requestModeChange(doc->docId(),doc->contentVersion(),doc->isPaged() && name=="UTF-8",name);
         });
         encoding->addAction(title,this,[this,title,name] {
             if (!current()) return;
@@ -83,6 +80,7 @@ void EditorTools::installText(QMenu* file, QMenu* menu) {
                 connect(&timer, &QTimer::timeout, &progress, [&] {
                     if (stop || !unchanged()) {
                         stop = true;
+                        timer.stop();
                         return progress.complete();
                     }
                     try {
@@ -104,7 +102,10 @@ void EditorTools::installText(QMenu* file, QMenu* menu) {
                         message(tr("校验编码时内存不足，未更改。"));
                         return;
                     }
-                    if (!valid || pos == length) progress.complete();
+                    if (!valid || pos == length) {
+                        timer.stop();
+                        progress.complete();
+                    }
                 });
                 timer.start(0);
                 if (!progress.waitForTask() || !unchanged()) return;
@@ -220,7 +221,8 @@ void EditorTools::applyChunks(QProgressDialog* progress, const std::shared_ptr<Q
                 const auto nextA=boundary(*input,part), nextB=boundary(result->bytes,part);
                 const auto from=reverse?start+nextA:start+b;
                 const auto to=reverse?start+a:from+nextA-a;
-                const auto replacement=reverse?result->bytes.mid(nextB,b-nextB):result->bytes.mid(b,nextB-b);
+                const auto replacement=QByteArray::fromRawData(result->bytes.constData()+std::min(b,nextB),
+                                                               std::abs(b-nextB));
                 if (!d->applyReplacementBlock(from,to,replacement)) {
                     *stop=true;
                     return;
@@ -262,7 +264,11 @@ void EditorTools::run(A action, const QString& argument) {
     const auto end = selected ? sel.endByte : d->byteLength();
     auto version = d->viewVersion();
     auto input = std::make_shared<QByteArray>();
-    input->reserve(end-start);
+    try {
+        input->reserve(end-start);
+    } catch (const std::bad_alloc&) {
+        return message(tr("内存不足，无法读取完整正文。"));
+    }
     auto stop = m_stop = std::make_shared<std::atomic<bool>>(false);
     auto* progress = new QProgressDialog(selected ? tr("正在处理选区…") :
         d->isPaged() ? tr("正在处理当前片段…") : tr("正在处理全文…"), tr("取消"),0,0,m_window);
@@ -277,10 +283,16 @@ void EditorTools::run(A action, const QString& argument) {
         }
         QElapsedTimer slice;
         slice.start();
-        while (start+input->size() < end && slice.elapsed()<3) {
-            const auto part = d->readRange(start+input->size(),std::min<int64_t>(262144,end-start-input->size()));
-            if (part.isEmpty()) { timer->stop(); finish(); message(tr("读取选区失败。")); return; }
-            *input += part;
+        try {
+            while (start+input->size() < end && slice.elapsed()<3) {
+                const auto part = d->readRange(start+input->size(),std::min<int64_t>(262144,end-start-input->size()));
+                if (part.isEmpty()) { timer->stop(); finish(); message(tr("读取选区失败。")); return; }
+                *input += part;
+            }
+        } catch (const std::bad_alloc&) {
+            timer->stop();
+            finish();
+            return message(tr("内存不足，未写入文档。"));
         }
         if (start+input->size()<end) return;
         timer->stop();
@@ -291,6 +303,11 @@ void EditorTools::run(A action, const QString& argument) {
             *differs = !*stop && *input != result->bytes;
         },
             [=,this](bool ok) {
+                if (!*stop && ok && result->error.isEmpty() && result->report.isEmpty() &&
+                    !d->isPaged() && *differs && result->bytes.size()>FileLimits::regularBytes-(d->byteLength()-input->size())) {
+                    finish();
+                    return message(tr("处理后文档超过 100 MB，未写入。"));
+                }
                 const auto summary=tr("%1处理完成，%2 字节 → %3 字节").arg(selected ? tr("选区") : d->isPaged() ? tr("当前片段") : tr("全文"))
                     .arg(input->size()).arg(result->bytes.size());
                 if (!*stop && ok && result->error.isEmpty() && result->report.isEmpty() && current() &&

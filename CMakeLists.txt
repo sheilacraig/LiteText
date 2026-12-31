@@ -10,7 +10,7 @@ set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 
 # Default to bundled Qt 6.8.3 if CMAKE_PREFIX_PATH not explicitly passed
-if(NOT CMAKE_PREFIX_PATH AND EXISTS "${CMAKE_SOURCE_DIR}/third_party/qt/6.8.3/msvc2022_64")
+if(MSVC AND NOT CMAKE_PREFIX_PATH AND EXISTS "${CMAKE_SOURCE_DIR}/third_party/qt/6.8.3/msvc2022_64")
     list(APPEND CMAKE_PREFIX_PATH "${CMAKE_SOURCE_DIR}/third_party/qt/6.8.3/msvc2022_64")
 endif()
 
@@ -22,10 +22,24 @@ if(BUILD_TESTING OR LITETEXT_BUILD_BENCHMARKS)
 endif()
 
 if(MSVC)
-    add_compile_options(/utf-8 /permissive- /EHsc)
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/permissive-;/EHsc;/sdl;/guard:cf>")
+    add_link_options(/GUARD:CF /DYNAMICBASE /NXCOMPAT /CETCOMPAT)
+elseif(MINGW)
+    add_link_options(-Wl,--dynamicbase,--nxcompat,--high-entropy-va)
 endif()
 if(WIN32)
     add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
+
+option(LITETEXT_SANITIZERS "启用地址检测和编译器支持的未定义行为检测" OFF)
+if(LITETEXT_SANITIZERS)
+    if(MSVC)
+        add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/fsanitize=address>")
+        add_link_options(/INCREMENTAL:NO)
+    else()
+        add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined;-fno-omit-frame-pointer>")
+        add_link_options(-fsanitize=address,undefined)
+    endif()
 endif()
 
 include(cmake/scintilla.cmake)
@@ -312,12 +326,14 @@ add_executable(LiteText WIN32
 )
 
 if(WIN32)
-    set_property(SOURCE src/LiteText.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/LiteText.ico")
+    set_property(SOURCE src/LiteText.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/LiteText.ico;${CMAKE_CURRENT_SOURCE_DIR}/src/LiteText.manifest")
 endif()
 target_link_libraries(LiteText PRIVATE litetext_ui)
 
 if(MSVC)
     target_compile_options(LiteText PRIVATE /W4)
+    # 便携包的 Qt 与运行库位于程序目录，系统依赖来自 System32。
+    target_link_options(LiteText PRIVATE /MANIFEST:NO /DEPENDENTLOADFLAG:0xA00)
 endif()
 
 # ============================================================================
@@ -371,11 +387,11 @@ target_link_libraries(LiteText_tests PRIVATE
     litetext_ui
     Qt6::Test
 )
-add_test(NAME AllTests COMMAND LiteText_tests -o -,txt)
-set_tests_properties(AllTests PROPERTIES
-    TIMEOUT 120
-    ENVIRONMENT "QT_QPA_PLATFORM_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::Core>/../plugins/platforms"
-)
+foreach(suite IN ITEMS core ai integration priority language longline findbar theme phase2 phase3 phase4)
+    add_test(NAME LiteText_${suite} COMMAND LiteText_tests --suite ${suite} -o -,txt -o ${suite}-results.txt,txt)
+    set_tests_properties(LiteText_${suite} PROPERTIES TIMEOUT 120
+        ENVIRONMENT "QT_QPA_PLATFORM_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::Core>/../plugins/platforms")
+endforeach()
 endif()
 
 # ============================================================================
@@ -409,8 +425,19 @@ target_link_libraries(LiteText_bench PRIVATE
 )
 if(BUILD_TESTING)
     foreach(value IN ITEMS 0 -1 invalid)
-        add_test(NAME BenchRejectCycles_${value} COMMAND LiteText_bench --cycles ${value})
-        set_tests_properties(BenchRejectCycles_${value} PROPERTIES WILL_FAIL TRUE TIMEOUT 10)
+        add_test(NAME BenchRejectCycles_${value} COMMAND "${CMAKE_COMMAND}"
+            "-DPROGRAM=$<TARGET_FILE:LiteText_bench>" "-DVALUE=${value}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check-bench-argument.cmake")
+        set_tests_properties(BenchRejectCycles_${value} PROPERTIES TIMEOUT 10
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORM_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::Core>/../plugins/platforms")
     endforeach()
 endif()
+endif()
+
+if(MSVC)
+    foreach(target IN ITEMS LiteText_tests LiteText_bench LiteText_data_bench LiteText_large_bench)
+        if(TARGET ${target})
+            target_compile_options(${target} PRIVATE /W4)
+        endif()
+    endforeach()
 endif()

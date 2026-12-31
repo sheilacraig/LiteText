@@ -35,11 +35,13 @@ public:
     void stopRequest();
     bool isBusy() const;
     bool isRetryEnabled() const;
+    QString activeModel() const { return m_chatModel.isEmpty() ? m_settings.model : m_chatModel; }
 
     const QVector<ChatMessage>& chatHistory() const { return m_chatHistory; }
     const QString& lastSnapshotPreview() const { return m_lastSnapshotPreview; }
 
 signals:
+    void chatModelChanged();
     void busyChanged(bool busy, const QString& statusText);
     void insertAtCaretRequested(const QString& text);
     void openInNewTabRequested(const QString& title, const QString& text);
@@ -59,6 +61,7 @@ private:
     void applyTheme();
     void dispatchSnapshot(const AiRequestSnapshot& snap, const QString& statusMsg);
     void renderChatHistory();
+    void appendStreamText();
     void updateActionButtons();
     bool canRetryLastSnapshot() const;
     QString latestAssistantReply() const;
@@ -87,6 +90,7 @@ private:
         double temperature = -1;
     };
     Conversation conversation() const;
+    static bool fitsArchive(const QList<Conversation>& chats);
     void restoreConversation(const Conversation& chat);
     AiSettings chatSettings() const;
     void manageChats();
@@ -96,6 +100,7 @@ private:
     QMap<QString, QList<Conversation>> m_archive;
     QVector<ChatMessage> m_chatHistory;
     QString m_streamingReply;
+    qsizetype m_renderedChars = 0;
     QString m_lastError;
     QString m_sentInput;
     std::optional<AiRequestSnapshot> m_lastSnapshot;

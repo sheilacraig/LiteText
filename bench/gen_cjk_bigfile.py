@@ -21,6 +21,7 @@
 """
 
 import argparse
+import io
 import os
 import random
 import sys
@@ -34,14 +35,14 @@ PUNCT = "，、。；：？！……——“”‘’（）《》"
 END_PUNCT = "，。；：、"
 
 
-def build_pool(rng):
+def build_pool(rng: random.Random) -> str:
     # 常用字分布：前 3500 个区段字权重高（近似常用字），其余均匀
     chars = [chr(CJK_START + rng.randrange(0, CJK_COUNT)) for _ in range(3500)]
     chars += [chr(CJK_START + rng.randrange(0, CJK_COUNT)) for _ in range(1500)]
     return "".join(chars)
 
 
-def make_line(pool, n_chars, rng, sentence_len):
+def make_line(pool: str, n_chars: int, rng: random.Random, sentence_len: int) -> str:
     """生成 n_chars 个字符的中文句子串（按句加标点、偶尔换气加空格）。"""
     out = []
     left = n_chars
@@ -67,7 +68,7 @@ def make_line(pool, n_chars, rng, sentence_len):
 STEP_BYTES = {"　": 3, " ": 1, "，": 3, "。": 3, "\t": 1, "、": 3, "；": 3, "：": 3}
 
 
-def make_short(pool, n_bytes, rng):
+def make_short(pool: str, n_bytes: int, rng: random.Random) -> list[str]:
     """生成一条约 n_bytes 字节的短行：汉字 3 字节，标点/空白按真实字节计。"""
     out = []
     left = n_bytes
@@ -77,7 +78,7 @@ def make_short(pool, n_bytes, rng):
             break
         out.append("".join(pool[rng.randrange(2500)] for _ in range(seg)))
         left -= seg * 3
-        if left >= 1:
+        if left >= 3:
             tok = "　" if rng.random() < 0.06 else ("，" if rng.random() < 0.7 else "。")
             out.append(tok)
             left -= STEP_BYTES[tok]
@@ -86,7 +87,7 @@ def make_short(pool, n_bytes, rng):
     return ["".join(out)]
 
 
-def plan(args, rng):
+def plan(args: argparse.Namespace, rng: random.Random) -> dict:
     """分配预算：长行固定约 3 字节/字；剩余字节均摊给短行。"""
     budget = int(args.target_mb * 1024 * 1024)
     eol = EOL_BYTES[args.eol.upper()]
@@ -119,14 +120,14 @@ def plan(args, rng):
     )
 
 
-def generate(args):
+def generate(args: argparse.Namespace) -> bool:
     rng = random.Random(args.seed)
     pool = build_pool(rng)
     p = plan(args, rng)
     eol_b = b"\r\n" if args.eol.upper() == "CRLF" else b"\n"
     long_at = dict(zip(p["positions"], p["long_specs"]))
 
-    out = open(args.out, "wb", buffering=0)
+    out = io.BufferedWriter(io.FileIO(args.out, "xb"))
     buf = bytearray()
     eol_b_len = len(eol_b)
     stats = {"lines": 0, "bytes": 0, "max_len": 0, "huge": [], "short_left": p["short_left"]}
@@ -157,17 +158,18 @@ def generate(args):
                 kind, chars = long_at[li]
                 emit_lines([make_line(pool, chars, rng, 40 if kind == "long" else 120)])
             else:
-                remaining_lines -= 1
-                # 按“剩余字节 / 剩余行数”配比，允许 ±35% 浮动，最后一行吃掉余额
-                if remaining_lines == 0:
+                # 当前行仍在预算中，后续每行至少保留一个汉字和换行符。
+                if remaining_lines == 1:
                     n = max(1, stats["short_left"] - eol_b_len)
                 else:
                     avg = (stats["short_left"] - remaining_lines * eol_b_len) / remaining_lines
                     n = int(avg * (0.8 + 0.4 * rng.random()))
-                    n = max(3, min(n, int(stats["short_left"] - remaining_lines * eol_b_len)))
+                    available = stats['short_left'] - (remaining_lines - 1) * (3 + eol_b_len) - eol_b_len
+                    n = max(3, min(n, available))
                 texts = make_short(pool, n, rng)
                 stats["short_left"] -= sum(len(t.encode("utf-8")) for t in texts) + len(texts) * eol_b_len
                 emit_lines(texts)
+                remaining_lines -= 1
             if len(buf) >= args.block_bytes:
                 flush()
                 if stats["lines"] % 1000000 < 100:
@@ -182,7 +184,7 @@ def generate(args):
 
     size = os.path.getsize(args.out)
     ok = True
-    print("完成: %s" % args.out)
+    print("📄 已生成 %s" % args.out)
     print("  目标大小    : %.1f MB  实际 %.2f MB" % (args.target_mb, size / 1048576.0))
     print("  行数        : %d (目标 ≥ %d)" % (stats["lines"], args.min_lines))
     print("  最长行      : %.2f MB" % (stats["max_len"] / 1048576.0))
@@ -200,10 +202,13 @@ def generate(args):
     if not stats["huge"]:
         print("  [FAIL] 没有超过 5 MB 的单行")
         ok = False
+    print('✅ 生成校验通过' if ok else '🔴 生成校验失败')
     return ok
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> None:
+    sys.stdout.reconfigure(encoding='utf-8')
+    sys.stderr.reconfigure(encoding='utf-8')
     ap = argparse.ArgumentParser(description="生成超大 CJK 测试文本")
     ap.add_argument("--out", required=True)
     ap.add_argument("--target-mb", type=float, default=100.0)

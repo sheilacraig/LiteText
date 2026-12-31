@@ -12,7 +12,7 @@ namespace litetext {
 PagedFile PagedFile::open(const QString& path) {
     const auto source = FileIO::queryDiskMeta(path);
     QFile input(path);
-    if (!source.exists || !input.open(QIODevice::ReadOnly)) return {};
+    if (!source.exists || !FileIO::openSharedRead(input)) return {};
     return fromInspected(path, source, input.peek(3) == QByteArray::fromHex("efbbbf"));
 }
 
@@ -60,7 +60,7 @@ PagedFile::Page PagedFile::readSlice(const QString& path, qint64 offset, qint64 
     const qint64 last = std::clamp<qint64>(first + clampedLen, first, file.size);
     const qint64 base = std::max<qint64>(0, first - 4);
     const qint64 count = std::min<qint64>(file.size, last + 4) - base;
-    const auto block = file.read(base, count);
+    auto block = file.read(base, count);
     if (block.size() != count || !file.unchanged()) {
         result.error = QStringLiteral("源文件已变化或读取失败，请重新加载。");
         return result;
@@ -79,7 +79,7 @@ PagedFile::Page PagedFile::readSlice(const QString& path, qint64 offset, qint64 
     }
     result.start = base + lo;
     result.startsMidLine = lo > 0 && block.at(lo - 1) != '\r' && block.at(lo - 1) != '\n';
-    result.bytes = block.mid(lo, std::max<qint64>(0, hi - lo));
+    result.bytes = std::move(block).mid(lo, std::max<qint64>(0, hi - lo));
     if (result.bytes.contains('\0') || !result.bytes.isValidUtf8() || (last > first && hi <= lo))
         result.error = QStringLiteral("当前区间不是有效 UTF-8 文本，已停止加载。");
     return result;
@@ -93,7 +93,8 @@ bool PagedFile::stream(qint64 start, qint64 length, const Sink& sink) const {
     if (start < 0 || start > size || length < 0 || length > size - start || !unchanged()) return false;
     if (length == 0) return true;
     QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) return false;
+    if (!FileIO::openSharedRead(file)) return false;
+    QByteArray block;
     qsizetype idx = 0;
     if (pieceEnds.size() == pieces.size() && !pieces.isEmpty()) {
         auto it = std::upper_bound(pieceEnds.cbegin(), pieceEnds.cend(), start);
@@ -112,8 +113,8 @@ bool PagedFile::stream(qint64 start, qint64 length, const Sink& sink) const {
         while (left > 0) {
             const int n = int(std::min<qint64>(left, FileIO::kStreamChunkSize));
             if (piece.added.isEmpty()) {
-                const auto block = file.read(n);
-                if (block.size() != n || !sink(block.constData(), n)) return false;
+                if (block.size() < n) block.resize(n);
+                if (file.read(block.data(), n) != n || !sink(block.constData(), n)) return false;
             } else if (!sink(piece.added.constData() + piece.offset + start, n)) return false;
             left -= n;
             length -= n;
@@ -127,6 +128,7 @@ bool PagedFile::stream(qint64 start, qint64 length, const Sink& sink) const {
 QByteArray PagedFile::read(qint64 start, qint64 length) const {
     QByteArray bytes;
     if (!stream(start, length, [&](const char* data, int n) {
+        if (bytes.isEmpty() && length <= FileLimits::regularBytes + 8) bytes.reserve(length);
         bytes.append(data, n);
         return true;
     })) return {};
@@ -170,6 +172,11 @@ static PagedFile::Page pageFromBlock(const QByteArray& block, qint64 size, qint6
     };
     auto lo = boundary(first - base);
     auto hi = boundary(last - base);
+    if (hi == lo && last > first && hi < count) {
+        ++hi;
+        while (hi < count && (static_cast<unsigned char>(block.at(hi)) & 0xc0) == 0x80) ++hi;
+        if (hi < count && block.at(hi-1) == '\r' && block.at(hi) == '\n') ++hi;
+    }
     // 优先在换行处切段，超长单行按完整 UTF-8 字符边界切分。
     if (backward && first > 0) {
         const auto p = block.indexOf('\n', lo);

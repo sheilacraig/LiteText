@@ -61,6 +61,7 @@ private slots:
     void sliceAndForcePagedOpen();
     void streamingQueryAndFilterToFile();
     void fullFileReplaceAllAndDiffRoundTrip();
+    void sortMixedEndingsAndSplitEmptyInput();
     void externalSortAndDiskCheck();
     void externalSortRejectsTruncatedChunk();
     void externalDedupeRejectsFlushFailure();

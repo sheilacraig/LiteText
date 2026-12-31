@@ -110,7 +110,10 @@ FindReplaceBar::FindReplaceBar(QWidget* parent, IEditorHost* host)
             completeTab(count, committed || noMatches ? QString() : message);
             return;
         }
-        if (committed && selectionOnly()) m_scopeEnd += growth;
+        if (committed && selectionOnly() && m_cacheKey.selectionOnly) {
+            m_scopeStart = m_cacheKey.scopeStart;
+            m_scopeEnd = m_cacheKey.scopeEnd + growth;
+        }
         m_lastReplacementCount = count;
         invalidateCache();
         m_previewLabel->clear();
@@ -266,10 +269,10 @@ void FindReplaceBar::onDocumentChanged(IEditorView* view) {
 }
 
 void FindReplaceBar::openFind(const QString& initialQuery) {
-    cancelReplacement();
+    if (isReplacing()) return;
     if (isHidden()) setAllTabs(false);
     m_replaceRow->setVisible(false);
-    if (!initialQuery.isEmpty() && !initialQuery.contains(QLatin1Char('\n'))) {
+    if (!initialQuery.isEmpty() && !initialQuery.contains(QLatin1Char('\n')) && !initialQuery.contains(QLatin1Char('\r'))) {
         m_findEdit->setText(initialQuery);
     }
     if (m_selectionOnlyCheck->isChecked()) {
@@ -283,15 +286,15 @@ void FindReplaceBar::openFind(const QString& initialQuery) {
 }
 
 void FindReplaceBar::openReplace(const QString& initialQuery) {
-    cancelReplacement();
+    if (isReplacing()) return;
     if (isHidden()) setAllTabs(false);
     m_replaceRow->setVisible(true);
-    if (!initialQuery.isEmpty() && !initialQuery.contains(QLatin1Char('\n'))) {
+    if (!initialQuery.isEmpty() && !initialQuery.contains(QLatin1Char('\n')) && !initialQuery.contains(QLatin1Char('\r'))) {
         m_findEdit->setText(initialQuery);
     }
     if (m_view && m_view->document()) {
         const SelectionRange sel = m_view->document()->selection();
-        if (!sel.isEmpty() && sel.selectedBytes() > 0 && initialQuery.contains(QLatin1Char('\n'))) {
+        if (!sel.isEmpty() && sel.selectedBytes() > 0 && (initialQuery.contains(QLatin1Char('\n')) || initialQuery.contains(QLatin1Char('\r')))) {
             m_selectionOnlyCheck->setChecked(true);
         }
     }

@@ -29,6 +29,7 @@ public:
     std::shared_ptr<ScintillaDocument> scintillaDocument() const { return m_doc; }
 
     void configureMarks(ScintillaEditBase& view) const;
+    void refreshMarkLayout(bool prepareFonts);
 
     // IEditorView
     IDocument* document() const override { return m_doc.get(); }
@@ -80,7 +81,7 @@ public:
     bool hasGhostSuggestion() const override { return m_ghost.isActive(); }
     QString ghostSuggestion() const override { return m_ghost.text(); }
     bool acceptGhostSuggestion() override;
-    bool isImeComposing() const override { return m_imeComposing; }
+    bool isImeComposing() const override { return m_doc->isImeComposing(); }
     QVariant inputMethodQuery(Qt::InputMethodQuery query) const override;
 
 signals:
@@ -118,7 +119,7 @@ private:
     void updateLineScroll();
     void scrollLongLine();
     void alignLongLine(qint64 position);
-    void hideLineScroll();
+    void hideLineScroll(bool preserveWidth=false);
     QScrollBar* m_lineScroll = nullptr;
     qint64 m_horizontalRemainder = 0;
     QTimer m_lineDelay;
@@ -163,9 +164,7 @@ private:
     int64_t m_lastHighlightScanBytes = 0;
 
     GhostOverlayRenderer m_ghost;
-    bool m_imeComposing = false;
-    bool m_processingImeEvent = false;
-    bool m_imeTextChanged = false;
+    bool m_primary = false;
 };
 
 } // namespace litetext

@@ -3,6 +3,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QSet>
+#include <QScopeGuard>
 #include <QStorageInfo>
 #include <QTemporaryDir>
 #include <QTemporaryFile>
@@ -95,9 +96,10 @@ struct DedupeBuckets {
             if (batchBytes >= budget && !spillBatch()) return false;
         }
         if (!spillBatch()) return false;
-        auto cleanupRuns = [&] {
+        // 守卫早于各轮输入句柄构造，失败或取消时先关闭所有句柄，再删除临时文件。
+        const auto cleanupRuns = qScopeGuard([&] {
             for (const auto& rp : sortRuns) QFile::remove(rp.path);
-        };
+        });
         auto readRec = [&](TempInput& rf, Rec& out, bool& ioErr) -> bool {
             const qint64 nIdx = rf.read(reinterpret_cast<char*>(&out.lineIdx), sizeof(out.lineIdx));
             if (nIdx == 0 && rf.complete()) return false;
@@ -123,34 +125,34 @@ struct DedupeBuckets {
                 if (ed - st == 1) { next.append(sortRuns[st]); continue; }
                 const QString mp = tempDir.filePath(QStringLiteral("fbm_%1.bin").arg(++subSeq));
                 QFile mout(mp);
-                if (!mout.open(QIODevice::WriteOnly)) { cleanupRuns(); res.error = QStringLiteral("无法创建去重归并分块。"); return false; }
+                if (!mout.open(QIODevice::WriteOnly)) { res.error = QStringLiteral("无法创建去重归并分块。"); return false; }
                 struct HItem { int idx; Rec rec; };
                 auto hcmp = [&](const HItem& a, const HItem& b) { return recLess(b.rec, a.rec); };
                 std::priority_queue<HItem, std::vector<HItem>, decltype(hcmp)> pq(hcmp);
                 std::vector<std::unique_ptr<TempInput>> ins;
                 for (int r = st; r < ed; ++r) {
                     auto f = std::make_unique<TempInput>(sortRuns[r]);
-                    if (!f->openChecked()) { cleanupRuns(); res.error = QStringLiteral("无法读取去重归并分块。"); return false; }
+                    if (!f->openChecked()) { res.error = QStringLiteral("无法读取去重归并分块。"); return false; }
                     Rec rec;
                     bool ioErr = false;
                     if (readRec(*f, rec, ioErr)) pq.push({r - st, std::move(rec)});
-                    if (ioErr) { cleanupRuns(); res.error = QStringLiteral("去重归并分块损坏。"); return false; }
+                    if (ioErr) { res.error = QStringLiteral("去重归并分块损坏。"); return false; }
                     ins.push_back(std::move(f));
                 }
                 while (!pq.empty()) {
-                    if (stop) { cleanupRuns(); res.error = QStringLiteral("已取消"); return false; }
+                    if (stop) { res.error = QStringLiteral("已取消"); return false; }
                     HItem top = pq.top();
                     pq.pop();
                     const quint32 l = quint32(top.rec.key.size());
                     if (mout.write(reinterpret_cast<const char*>(&top.rec.lineIdx), sizeof(top.rec.lineIdx)) != sizeof(top.rec.lineIdx) ||
                         mout.write(reinterpret_cast<const char*>(&l), sizeof(l)) != sizeof(l) ||
                         (l > 0 && mout.write(top.rec.key.constData(), qint64(l)) != qint64(l))) {
-                        cleanupRuns(); res.error = QStringLiteral("写入去重归并分块失败。"); return false;
+                        res.error = QStringLiteral("写入去重归并分块失败。"); return false;
                     }
                     Rec nr;
                     bool ioErr = false;
                     if (readRec(*ins[size_t(top.idx)], nr, ioErr)) pq.push({top.idx, std::move(nr)});
-                    if (ioErr) { cleanupRuns(); res.error = QStringLiteral("去重归并分块损坏。"); return false; }
+                    if (ioErr) { res.error = QStringLiteral("去重归并分块损坏。"); return false; }
                 }
                 TempChunk chunk;
                 if (!chunk.finish(mout, res.error)) return false;
@@ -166,17 +168,17 @@ struct DedupeBuckets {
         std::vector<std::unique_ptr<TempInput>> ins;
         for (int r = 0; r < sortRuns.size(); ++r) {
             auto f = std::make_unique<TempInput>(sortRuns[r]);
-            if (!f->openChecked()) { cleanupRuns(); res.error = QStringLiteral("无法读取去重兜底分块。"); return false; }
+            if (!f->openChecked()) { res.error = QStringLiteral("无法读取去重兜底分块。"); return false; }
             Rec rec;
             bool ioErr = false;
             if (readRec(*f, rec, ioErr)) pq.push({r, std::move(rec)});
-            if (ioErr) { cleanupRuns(); res.error = QStringLiteral("去重兜底分块损坏。"); return false; }
+            if (ioErr) { res.error = QStringLiteral("去重兜底分块损坏。"); return false; }
             ins.push_back(std::move(f));
         }
         bool hasPrev = false;
         QByteArray prevKey;
         while (!pq.empty()) {
-            if (stop) { cleanupRuns(); res.error = QStringLiteral("已取消"); return false; }
+            if (stop) { res.error = QStringLiteral("已取消"); return false; }
             HItem top = pq.top();
             pq.pop();
             if (hasPrev && prevKey == top.rec.key) {
@@ -189,10 +191,9 @@ struct DedupeBuckets {
             Rec nr;
             bool ioErr = false;
             if (readRec(*ins[size_t(top.idx)], nr, ioErr)) pq.push({top.idx, std::move(nr)});
-            if (ioErr) { cleanupRuns(); res.error = QStringLiteral("去重兜底分块损坏。"); return false; }
+            if (ioErr) { res.error = QStringLiteral("去重兜底分块损坏。"); return false; }
         }
         ins.clear();
-        cleanupRuns();
         return true;
     }
 
@@ -241,7 +242,8 @@ struct DedupeBuckets {
         }
         bucketSeen.clear();
         bucketSeen.squeeze();
-        if (depth >= 4) {
+        if (depth >= 4 || key.size() + 48 > budget) {
+            key = {};
             res.usedExternalBucketFallback = true;
             const bool fbOk = dedupeBucketByExternalSort(bf);
             bf.close();

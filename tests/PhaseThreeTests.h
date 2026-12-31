@@ -33,6 +33,7 @@ private slots:
     void editSortFilterFill();
     void transformations();
     void queries();
+    void matchingLinesStream();
     void batchFiles();
     void structured();
     void fileAndWebPermission();

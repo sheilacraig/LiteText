@@ -9,7 +9,7 @@ bool pollStop(const std::atomic<bool>* stop, qsizetype step) {
     return (step & 4095) == 0 && stop && stop->load(std::memory_order_relaxed);
 }
 
-QString escapeHtmlPreservingSpaces(const QString& s, const std::atomic<bool>* stop) {
+QString escapeHtmlPreservingSpaces(const QString& s, bool previousCr, const std::atomic<bool>* stop) {
     QString out;
     out.reserve(s.size() + 16);
     qsizetype step = 0;
@@ -18,13 +18,12 @@ QString escapeHtmlPreservingSpaces(const QString& s, const std::atomic<bool>* st
         if (ch == QLatin1Char('&')) out += QStringLiteral("&amp;");
         else if (ch == QLatin1Char('<')) out += QStringLiteral("&lt;");
         else if (ch == QLatin1Char('>')) out += QStringLiteral("&gt;");
-        else if (ch == QLatin1Char('\n')) out += QStringLiteral("<br/>");
-        else if (ch == QLatin1Char('\r')) {
-            if (step == s.size() || s.at(step) != QLatin1Char('\n')) out += QStringLiteral("<br/>");
+        else if (ch == '\r' || ch == '\n') {
+            if (ch != '\n' || !previousCr) out += QStringLiteral("<br/>");
         }
-        else if (ch == QLatin1Char('\t')) out += QStringLiteral("&nbsp;&nbsp;&nbsp;&nbsp;");
-        else if (ch == QLatin1Char(' ')) out += QStringLiteral("&nbsp;");
+        else if (ch == '\t') out += QStringLiteral("    ");
         else out += ch;
+        previousCr = ch == '\r';
     }
     return out;
 }
@@ -46,14 +45,17 @@ void DiffHtmlRenderer::renderSideBySide(const QString& original,
     left.reserve(original.size() * 2 + 64);
     right.reserve(suggested.size() * 2 + 64);
 
+    bool leftCr = false, rightCr = false;
     for (const auto& seg : segs) {
         if (stop && stop->load(std::memory_order_relaxed)) return;
-        const QString esc = escapeHtmlPreservingSpaces(seg.text, stop);
+        const bool insert = seg.kind == DiffSegment::Kind::Insert;
+        const QString esc = escapeHtmlPreservingSpaces(seg.text, insert ? rightCr : leftCr, stop);
         if (stop && stop->load(std::memory_order_relaxed)) return;
         switch (seg.kind) {
         case DiffSegment::Kind::Equal:
             left += esc;
-            right += esc;
+            right += leftCr != rightCr && seg.text.startsWith('\n')
+                         ? escapeHtmlPreservingSpaces(seg.text, rightCr, stop) : esc;
             break;
         case DiffSegment::Kind::Delete:
             left += QStringLiteral(
@@ -66,6 +68,8 @@ void DiffHtmlRenderer::renderSideBySide(const QString& original,
                 .arg(palette.diffInsertBg.name(), palette.diffInsertFg.name(), esc);
             break;
         }
+        if (!insert) leftCr = seg.text.endsWith('\r');
+        if (seg.kind != DiffSegment::Kind::Delete) rightCr = seg.text.endsWith('\r');
     }
 
     const QString wrapStyle = QStringLiteral(

@@ -44,9 +44,9 @@ QNetworkRequest OpenAiCompatibleProvider::buildNetworkRequest(const AiRequestSna
     req.setRawHeader("Accept", stream ? "text/event-stream, application/json" : "application/json");
     // Defense-in-depth: attach ONLY the key explicitly bound to this exact normalized endpoint
     if (!normSnap.isEmpty() && normSnap == normSettings) {
-        const QString key = settings.apiKeyForEndpoint(snapUrl).trimmed();
-        if (!key.isEmpty()) {
-            req.setRawHeader("Authorization", QByteArray("Bearer ") + key.toUtf8());
+        const QString key = settings.apiKeyForEndpoint(snapUrl);
+        if (!key.trimmed().isEmpty() && AiSettings::validApiKey(key)) {
+            req.setRawHeader("Authorization", QByteArray("Bearer ") + key.trimmed().toUtf8());
         }
     }
     return req;
@@ -116,6 +116,7 @@ bool OpenAiCompatibleProvider::parseSseDataPayload(const QByteArray& dataPayload
     if (!delta.isObject() && (outChunk.finishReason.isEmpty() || (!delta.isNull() && !delta.isUndefined()))) return false;
     const auto content = delta.toObject().value(QStringLiteral("content"));
     if (!content.isString() && !content.isNull() && !content.isUndefined()) return false;
+    if (content.toString().contains(QChar::Null)) return false;
     outChunk.deltaText = content.toString();
     return true;
 }
@@ -142,7 +143,8 @@ bool OpenAiCompatibleProvider::parseNonStreamBody(const QByteArray& rawBody,
     const QJsonObject choice0 = choices.first().toObject();
     const auto reason = choice0.value("finish_reason");
     const auto content = choice0.value("message").toObject().value("content");
-    if (!reason.isString() || reason.toString().trimmed().isEmpty() || !content.isString()) return false;
+    if (!reason.isString() || reason.toString().trimmed().isEmpty() || !content.isString() ||
+        content.toString().contains(QChar::Null)) return false;
     if (outFinishReason) *outFinishReason = reason.toString().trimmed();
     outFullText = content.toString();
     return true;

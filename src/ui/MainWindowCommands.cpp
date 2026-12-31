@@ -8,6 +8,9 @@
 #include "ui/dialogs/PreferencesDialog.h"
 #include "ui/theme/ThemeManager.h"
 #include <QAction>
+#include <QApplication>
+#include "ui/ai/AiSidebar.h"
+#include "ui/editor/ScintillaEditorView.h"
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QMessageBox>
@@ -31,7 +34,6 @@ void MainWindow::buildToolBars() {
     m_commands->rebuildAiTemplateMenus(m_ai->templates(), [this](const AiTemplate& tpl) {
         m_ai->invokeSelectionTemplate(tpl, true);
     });
-    m_commands->syncAiSettingsState(m_ai->settings());
     m_commands->syncToolbarLabelsState(m_appSettings.showToolbarLabels);
     m_commands->syncThemeState(m_appSettings.themeId);
 }
@@ -40,6 +42,14 @@ void MainWindow::registerAllCommands() {
     auto reg = [this](CommandId id, const char* key, const QString& text, IconId icon, bool hasIcon,
                       const QKeySequence& ks, const QString& tip, bool checkable,
                       std::function<void(bool)> fn) {
+        if (id == CommandId::EditUndo || id == CommandId::EditRedo || id == CommandId::EditCut ||
+            id == CommandId::EditCopy || id == CommandId::EditPaste || id == CommandId::EditSelectAll) {
+            fn = [this, edit = std::move(fn)](bool checked) {
+                auto* focus = QApplication::focusWidget();
+                if (m_aiSidebar && (focus == m_aiSidebar || m_aiSidebar->isAncestorOf(focus))) return;
+                edit(checked);
+            };
+        }
         m_commands->registerCommand(id, QString::fromLatin1(key), text, icon, hasIcon, ks, tip, checkable, std::move(fn));
     };
 
@@ -124,7 +134,8 @@ void MainWindow::registerAllCommands() {
             if (m_mainToolBar) {
                 m_mainToolBar->setToolButtonStyle(showText ? Qt::ToolButtonTextUnderIcon : Qt::ToolButtonIconOnly);
             }
-            AppSettingsStore::save(m_appSettings);
+            if (!AppSettingsStore::save(m_appSettings))
+                statusBar()->showMessage(tr("工具栏已更新，但未能保存设置。"), 5000);
         });
     const auto chooseTheme = [this](const QString& themeId, bool checked) {
         if (!checked) return;
@@ -180,6 +191,7 @@ void MainWindow::registerAllCommands() {
 }
 
 void MainWindow::openFindOrReplace(bool replaceMode) {
+    if (m_findBar->isReplacing()) return;
     auto* v = currentView();
     m_findBar->setTargetView(v);
     QString initQuery;
@@ -188,6 +200,12 @@ void MainWindow::openFindOrReplace(bool replaceMode) {
         if (!sel.isEmpty() && sel.selectedBytes() <= 256) {
             initQuery = QString::fromUtf8(v->document()->readRange(sel.startByte, sel.selectedBytes()));
         }
+    }
+    if (auto* editor = currentScintillaView()) {
+        const auto sel = editor->document()->selection();
+        if (!sel.isEmpty() && editor->send(SCI_LINEFROMPOSITION, sel.startByte) !=
+                              editor->send(SCI_LINEFROMPOSITION, sel.endByte))
+            m_findBar->setSelectionOnly(true);
     }
     if (replaceMode) {
         m_findBar->openReplace(initQuery);
@@ -226,10 +244,11 @@ void MainWindow::showAboutDialog() {
         this,
         QStringLiteral("关于 LiteText"),
         QStringLiteral(
-            "<b>LiteText 桌面文本编辑器（第一阶段 v0.1）</b><br/><br/>"
+            "<b>LiteText 桌面文本编辑器 v%1</b><br/><br/>"
             "• 技术栈：C++20 / Qt 6 / Scintilla 5.7.0<br/>"
             "• 能力：多标签可靠读写、普通查找替换、受控 AI 侧栏与选区差异对照、手动行内补全<br/>"
-            "• 插件接口声明：ABI v%1.%2（第一阶段仅声明接口，不加载外部插件）")
+            "• 插件接口声明：ABI v%2.%3（仅声明接口，不加载外部插件）")
+            .arg(QCoreApplication::applicationVersion().toHtmlEscaped())
             .arg(LITETEXT_PLUGIN_API_VERSION_MAJOR)
             .arg(LITETEXT_PLUGIN_API_VERSION_MINOR));
 }

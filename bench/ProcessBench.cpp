@@ -1,4 +1,5 @@
 #include "Benchmarks.h"
+#include "core/storage/AppPaths.h"
 #include "BenchSupport.h"
 #include "ui/MainWindow.h"
 #include "core/platform/ProcessMetrics.h"
@@ -22,7 +23,7 @@ void measureStartup(const QString& appExe, bool coldStartupAttested, const Recor
 
         for (int run = 0; run < 4; ++run) {
             QProcess proc;
-            proc.start(appExe, {QStringLiteral("--bench-startup")});
+            proc.start(appExe, {QStringLiteral("--portable-dir"), AppPaths::portableBaseDir(), QStringLiteral("--bench-startup")});
             if (proc.waitForFinished(15000) && proc.exitCode() == 0) {
                 const QByteArray out = proc.readAllStandardOutput().trimmed();
                 const QJsonObject obj = QJsonDocument::fromJson(out).object();
@@ -61,7 +62,7 @@ void measureStartup(const QString& appExe, bool coldStartupAttested, const Recor
 void measureIdle(const QString& appExe, int idleSeconds, const RecordGate& recordGate) {
     if (QFileInfo::exists(appExe) && idleSeconds > 0) {
         QProcess proc;
-        proc.start(appExe, {QStringLiteral("--bench-idle"), QString::number(idleSeconds)});
+        proc.start(appExe, {QStringLiteral("--portable-dir"), AppPaths::portableBaseDir(), QStringLiteral("--bench-idle"), QString::number(idleSeconds)});
         const int timeoutMs = (idleSeconds + 30) * 1000;
         bool parsed = false;
         double deltaCpuMs = -1.0;

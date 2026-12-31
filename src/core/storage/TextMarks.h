@@ -25,8 +25,9 @@ public:
     const Spans& spans() const { return m_spans; }
     bool covers(const QVector<Range>& ranges, Attribute flag) const;
     bool apply(QVector<Range> ranges, Attribute attribute, int color, int step);
-    void splice(qint64 start, qint64 length, bool insertion, int step, bool undo, bool redo);
-    bool hasHistory() const { return !m_deleted.isEmpty() || !m_undoneInserts.isEmpty() || !m_undo.isEmpty() || !m_redo.isEmpty(); }
+    void splice(qint64 start, qint64 length, bool insertion, int step, bool undo, bool redo, bool grouped=false);
+    void recordBatch(int first, int end, const Spans& before);
+    bool hasHistory() const { return !m_batches.isEmpty() || !m_deleted.isEmpty() || !m_undoneInserts.isEmpty() || !m_undo.isEmpty() || !m_redo.isEmpty(); }
     bool canStep(int step, bool redo) const;
     void move(int step, bool redo);
     void resetHistory();
@@ -40,6 +41,7 @@ private:
     struct Change { int step; Spans before, after; };
     Spans m_spans;
     QVector<Change> m_undo,m_redo;
+    QMap<int,Change> m_batches;
     struct Deleted { qint64 start, length; Spans spans; };
     struct Deletions {
         QVector<Deleted> entries;

@@ -100,6 +100,10 @@ private slots:
         QCOMPARE(manager.currentThemeId(), QStringLiteral("dark"));
         QCOMPARE(manager.selectedThemeId(), QStringLiteral("system"));
         QCOMPARE(QApplication::palette().color(QPalette::Window), ThemePalette::dark().windowBg);
+        QCOMPARE(QApplication::palette().color(QPalette::HighlightedText), ThemePalette::dark().windowBg);
+        const auto foreground = QStringLiteral("color: ") + ThemePalette::dark().windowBg.name();
+        QVERIFY(manager.primaryAccentButtonStyle().contains(foreground));
+        QVERIFY(manager.primarySuccessButtonStyle().contains(foreground));
         hints->colorSchemeChanged(Qt::ColorScheme::Light);
         QCOMPARE(manager.currentThemeId(), QStringLiteral("light"));
         QSignalSpy colors(&manager, &ThemeManager::themeChanged);
@@ -179,7 +183,7 @@ private slots:
             QCOMPARE(window.appSettings().themeId, id);
             QCOMPARE(dialog.palette().color(QPalette::Window), ThemeManager::instance().palette().windowBg);
             QCOMPARE(combo->palette().color(QPalette::Text), ThemeManager::instance().palette().textPrimary);
-            QVERIFY(dialog.grab().save(QCoreApplication::applicationDirPath() +
+            QVERIFY(dialog.grab().save(m_directory->path() +
                 QStringLiteral("/theme-settings-%1.png").arg(id)));
         }
         const auto saved = window.appSettings().themeId;
@@ -226,7 +230,7 @@ private slots:
             QCOMPARE(view->document()->selection().startByte, selected.startByte);
             QVERIFY(view->document()->isModified());
             QVERIFY(view->document()->canUndo());
-            QVERIFY(window.grab().save(QCoreApplication::applicationDirPath() +
+            QVERIFY(window.grab().save(m_directory->path() +
                 QStringLiteral("/theme-main-%1.png").arg(id)));
         }
     }

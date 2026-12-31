@@ -16,6 +16,7 @@ public:
 
 signals:
     void reloadRequested();
+    void ignoreRequested();
 
 private:
     void applyTheme();

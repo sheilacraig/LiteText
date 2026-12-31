@@ -1,16 +1,37 @@
 #include "WorkspaceStore.h"
 #include "AppPaths.h"
+#include "DraftFileLock.h"
 #include "JsonConfigStore.h"
 #include "TextMarks.h"
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QLockFile>
+#include <QDebug>
 #include <QRegularExpression>
-#include <QScopeGuard>
 #include <QSet>
 #include <QUuid>
 
 namespace litetext {
+class WorkspaceLock {
+public:
+#ifdef _WIN32
+    WorkspaceLock(const QString& path, int wait) : lock(path, wait, true) {}
+    bool acquired() const { return lock.isLocked(); }
+private:
+    DraftFileLock lock;
+#else
+    WorkspaceLock(const QString& path, int wait) : lock(path) {
+        if (!wait) lock.setStaleLockTime(0);
+        lock.tryLock(wait);
+    }
+    bool acquired() const { return lock.isLocked(); }
+private:
+    QLockFile lock;
+#endif
+};
+
 namespace {
 QString newId() { return QUuid::createUuid().toString(QUuid::Id128); }
 
@@ -19,13 +40,10 @@ bool validId(const QString& id) {
     return pattern.match(id).hasMatch();
 }
 
-bool readSessions(const QString& path, QJsonObject& windows, QJsonArray& quarantined) {
-    if (!QFile::exists(path)) return true;
-    const auto obj = JsonConfigStore::readObject(path);
-    if (!obj || obj->value("version").toInt() != 1 || !obj->value("windows").isObject()) return false;
-    if (obj->contains("quarantined") && !obj->value("quarantined").isArray()) return false;
-    windows = obj->value("windows").toObject();
-    quarantined = obj->value("quarantined").toArray();
+bool backupCorrupt(const QString& path) {
+    const auto backup = path + ".corrupt-" + newId() + ".bak";
+    if (QFileInfo(path).isSymLink() || !QFile::copy(path, backup)) return false;
+    qWarning() << "工作区清单格式损坏，已备份" << backup;
     return true;
 }
 
@@ -33,6 +51,25 @@ bool saveSessions(const QString& path, const QJsonObject& windows, const QJsonAr
     QJsonObject root{{"version", 1}, {"windows", windows}};
     if (!quarantined.isEmpty()) root.insert("quarantined", quarantined);
     return JsonConfigStore::writeObject(path, root);
+}
+
+bool readSessions(const QString& path, QJsonObject& windows, QJsonArray& quarantined) {
+    if (!QFile::exists(path)) return true;
+    bool fullyRead = false;
+    const auto obj = JsonConfigStore::readObject(path, &fullyRead);
+    if (!fullyRead || (obj && obj->value("version").toInt() > 1)) return false;
+    if (obj && obj->value("version").toInt() == 1 && obj->value("windows").isObject() &&
+        (!obj->contains("quarantined") || obj->value("quarantined").isArray())) {
+        windows = obj->value("windows").toObject();
+        quarantined = obj->value("quarantined").toArray();
+        return true;
+    }
+    if (!backupCorrupt(path)) return false;
+    // 失去索引的副本仍可能包含未保存的正文，持久加入隔离清单，防止后续启动误删。
+    const auto files = QFileInfo(path).dir().entryList({"*.utf8", "*.ltdiff"}, QDir::Files | QDir::NoSymLinks);
+    for (const auto& name : files)
+        if (validId(name.left(32))) quarantined.append(QJsonObject{{"copy", name}});
+    return saveSessions(path, windows, quarantined);
 }
 
 QSet<QString> copies(const QJsonArray& tabs) {
@@ -57,17 +94,16 @@ void removeCopy(const QString& dir, const QString& name) {
 
 WorkspaceStore::WorkspaceStore()
     : m_dir(QDir(AppPaths::localDataDir()).absoluteFilePath("workspace")),
-      m_id(newId()), m_lease(m_dir + "/" + m_id + ".lock") {
-    m_lease.setStaleLockTime(0);
-}
+      m_id(newId()) {}
 
-bool WorkspaceStore::claim(QJsonArray& tabs, bool restore) {
-    if (!QDir().mkpath(m_dir) || !m_lease.tryLock()) return false;
-    const auto releaseOnFailure = qScopeGuard([this] {
-        if (!m_claimed) m_lease.unlock();
-    });
-    QLockFile guard(m_dir + "/sessions.lock");
-    if (!guard.tryLock(500)) return false;
+WorkspaceStore::~WorkspaceStore() = default;
+
+bool WorkspaceStore::claim(QJsonArray& tabs, bool restore, QJsonArray* isolated) {
+    if (m_claimed || !QDir().mkpath(m_dir)) return false;
+    auto lease = std::make_unique<WorkspaceLock>(m_dir + "/" + m_id + ".lock", 0);
+    if (!lease->acquired()) return false;
+    WorkspaceLock guard(m_dir + "/sessions.lock", 3000);
+    if (!guard.acquired()) return false;
     const auto path = m_dir + "/sessions.json";
     QJsonObject windows;
     QJsonArray quarantined;
@@ -76,9 +112,8 @@ bool WorkspaceStore::claim(QJsonArray& tabs, bool restore) {
     QJsonArray claimed;
     for (const auto& id : windows.keys()) {
         if (!validId(id) || !windows.value(id).isArray()) continue;
-        QLockFile other(m_dir + "/" + id + ".lock");
-        other.setStaleLockTime(0);
-        if (!other.tryLock()) continue;
+        WorkspaceLock other(m_dir + "/" + id + ".lock", 0);
+        if (!other.acquired()) continue;
         const auto entries = windows.value(id).toArray();
         if (!restore) {
             // 禁用工作区恢复时清理已关闭窗口的普通会话，避免日后重新开启时复活旧标签；
@@ -106,9 +141,8 @@ bool WorkspaceStore::claim(QJsonArray& tabs, bool restore) {
         if (lockName == "sessions.lock" || lockName == "recent.lock" || lockName == m_id + ".lock") continue;
         const auto stem = lockName.left(lockName.size() - 5);
         if (!validId(stem)) continue;
-        QLockFile probe(m_dir + "/" + lockName);
-        probe.setStaleLockTime(0);
-        if (!probe.tryLock()) {
+        WorkspaceLock probe(m_dir + "/" + lockName, 0);
+        if (!probe.acquired()) {
             otherAlive = true;
             break;
         }
@@ -121,15 +155,17 @@ bool WorkspaceStore::claim(QJsonArray& tabs, bool restore) {
         }
     }
 
+    if (isolated) *isolated = quarantined;
     tabs = claimed;
+    m_lease = std::move(lease);
     m_claimed = true;
     return true;
 }
 
 bool WorkspaceStore::commit(const QJsonArray& tabs, const QJsonArray& newlyQuarantined) {
     if (!m_claimed) return false;
-    QLockFile guard(m_dir + "/sessions.lock");
-    if (!guard.tryLock(1000)) return false;
+    WorkspaceLock guard(m_dir + "/sessions.lock", 1000);
+    if (!guard.acquired()) return false;
     const auto path = m_dir + "/sessions.json";
     QJsonObject windows;
     QJsonArray quarantined;
@@ -169,8 +205,11 @@ QString WorkspaceStore::recoveryPath(const QString& name) const {
 }
 
 void WorkspaceStore::promote(QStringList& files, const QString& path) {
-    files.removeIf([&](const QString& old) { return old.compare(path, Qt::CaseInsensitive) == 0; });
-    files.prepend(path);
+    const auto normalized = QDir::cleanPath(QDir::fromNativeSeparators(path));
+    files.removeIf([&](const QString& old) {
+        return QDir::cleanPath(QDir::fromNativeSeparators(old)).compare(normalized, Qt::CaseInsensitive) == 0;
+    });
+    files.prepend(normalized);
     if (files.size() > 20) files.resize(20);
 }
 
@@ -189,22 +228,23 @@ QStringList WorkspaceStore::recentFiles() const {
 
 bool WorkspaceStore::updateRecent(const QString& path) const {
     if (!QDir().mkpath(m_dir)) return false;
-    QLockFile guard(m_dir + "/recent.lock");
-    if (!guard.tryLock(1000)) return false;
+    WorkspaceLock guard(m_dir + "/recent.lock", 1000);
+    if (!guard.acquired()) return false;
     const auto recentPath = m_dir + "/recent.json";
     QStringList files;
-    if (!path.isEmpty()) {
-        if (QFile::exists(recentPath)) {
-            const auto list = JsonConfigStore::readArray(recentPath);
-            if (!list) return false;
+    if (QFile::exists(recentPath)) {
+        bool fullyRead = false;
+        const auto list = JsonConfigStore::readArray(recentPath, &fullyRead);
+        if (!fullyRead || (!list && !backupCorrupt(recentPath))) return false;
+        if (list && !path.isEmpty()) {
             for (const auto& entry : *list) {
                 const auto item = entry.toString();
                 if (QDir::isAbsolutePath(item)) files.append(item);
                 if (files.size() == 20) break;
             }
         }
-        promote(files, path);
     }
+    if (!path.isEmpty()) promote(files, path);
     return JsonConfigStore::writeArray(recentPath, QJsonArray::fromStringList(files));
 }
 

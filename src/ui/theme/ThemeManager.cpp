@@ -137,7 +137,7 @@ void ThemeManager::applyApplicationPalette() {
     palette.setColor(QPalette::ToolTipBase, m_palette.surfaceBg);
     palette.setColor(QPalette::ToolTipText, m_palette.textPrimary);
     palette.setColor(QPalette::Highlight, m_palette.accent);
-    palette.setColor(QPalette::HighlightedText, Qt::white);
+    palette.setColor(QPalette::HighlightedText, m_palette.id == "dark" ? m_palette.windowBg : QColor(Qt::white));
     palette.setColor(QPalette::Link, m_palette.accent);
     palette.setColor(QPalette::LinkVisited, m_palette.iconViolet);
     palette.setColor(QPalette::Accent, m_palette.accent);
@@ -223,19 +223,21 @@ QString ThemeManager::stopButtonStyle() const {
 QString ThemeManager::primaryAccentButtonStyle() const {
     const auto& p = m_palette;
     return QStringLiteral(
-        "QPushButton { background: %1; color: #ffffff; border: 1px solid %1; font-weight: 600; }"
+        "QPushButton { background: %1; color: %4; border: 1px solid %1; font-weight: 600; }"
         "QPushButton:hover { background: %2; }"
         "QPushButton:disabled { background: %3; border-color: %3; color: #ffffff; }")
-        .arg(p.accent.name(), p.accentHover.name(), p.accentDisabled.name());
+        .arg(p.accent.name(), p.accentHover.name(), p.accentDisabled.name(),
+             p.id == "dark" ? p.windowBg.name() : QStringLiteral("#ffffff"));
 }
 
 QString ThemeManager::primarySuccessButtonStyle() const {
     const auto& p = m_palette;
     return QStringLiteral(
         "QPushButton { background: %1; color: #ffffff; border: 1px solid %2; font-weight: 600; }"
-        "QPushButton:hover { background: %2; }"
+        "QPushButton:hover { background: %2; color: %4; }"
         "QPushButton:disabled { background: %3; color: #ffffff; border-color: %3; }")
-        .arg(p.success.name(), p.successHover.name(), p.successDisabled.name());
+        .arg(p.success.name(), p.successHover.name(), p.successDisabled.name(),
+             p.id == "dark" ? p.windowBg.name() : QStringLiteral("#ffffff"));
 }
 
 QString ThemeManager::warningBannerStyle() const {

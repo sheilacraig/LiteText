@@ -115,10 +115,12 @@ void MainWindow::handleCloseFlush(quint64 requestId, bool ok) {
         m_cancelClose->hide();
         m_workspace->finishClose([this](bool saved) {
             if (!saved) {
+                QPointer<MainWindow> self(this);
                 const bool quit = m_activeUserInteraction && m_activeUserInteraction->askConfirm(
                     tr("工作区未保存"),
                     tr("无法更新工作区，下次启动可能显示上一次的恢复记录。仍要退出吗？"),
                     false);
+                if (!self || m_closePhase != ClosePhase::Workspace) return;
                 if (!quit) return resetClose();
             }
             m_closePhase = ClosePhase::Ready;
@@ -131,7 +133,10 @@ void MainWindow::handleCloseFlush(quint64 requestId, bool ok) {
 void MainWindow::confirmClose(bool draftsFlushedOk) {
     m_closePhase = ClosePhase::Confirming;
     m_closeDraftsFlushedOk = draftsFlushedOk;
-    if (!m_docs->confirmCloseAllDocuments(m_drafts->isEnabled(), draftsFlushedOk)) {
+    QPointer<MainWindow> self(this);
+    const bool confirmed = m_docs->confirmCloseAllDocuments(m_drafts->isEnabled(), draftsFlushedOk);
+    if (!self || m_closePhase != ClosePhase::Confirming) return;
+    if (!confirmed) {
         if (m_docs->isSaving()) {
             m_closePhase = ClosePhase::Saving;
             statusBar()->showMessage(tr("正在保存文件，完成后继续关闭…"));
@@ -142,7 +147,7 @@ void MainWindow::confirmClose(bool draftsFlushedOk) {
     }
     m_closePhase = ClosePhase::Draining;
     // 提示期间的另存为可能产生清理任务，必须完成后才能退出。
-    m_closeRequest = m_drafts->isEnabled() ? m_drafts->drain() : m_drafts->discardPausedSession();
+    m_closeRequest = m_drafts->isEnabled() ? m_drafts->drain(m_docs->discardedDrafts()) : m_drafts->discardPausedSession();
 }
 
 void MainWindow::changeEvent(QEvent* event) {
@@ -165,7 +170,7 @@ void MainWindow::dragEnterEvent(QDragEnterEvent* event) {
 }
 
 void MainWindow::dragMoveEvent(QDragMoveEvent* event) {
-    if (m_closePhase == ClosePhase::Idle && hasLocalFileUrls(event->mimeData())) {
+    if (m_closePhase == ClosePhase::Idle && event->mimeData()->hasUrls()) {
         event->acceptProposedAction();
     } else {
         event->ignore();

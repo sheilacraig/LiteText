@@ -204,7 +204,8 @@ void SearchPanel::applyToPagedFile() {
                 updateActions();
                 return;
             }
-            if (!curDoc->applyPagedFileEdit(std::move(res->patched))) {
+            if (!res->appliedInMemory || !res->patched.unchanged() ||
+                !curDoc->applyPagedFileEdit(std::move(res->patched))) {
                 status->setText("应用替换失败，请检查源文件状态");
                 updateActions();
                 return;

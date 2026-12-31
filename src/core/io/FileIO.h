@@ -6,6 +6,8 @@
 #include <atomic>
 #include <functional>
 
+class QFile;
+
 namespace litetext {
 
 class FileIO {
@@ -14,6 +16,7 @@ public:
 
     static FileDiskMeta queryDiskMeta(const QString& path);
     static QString canonicalPathKey(const QString& path);
+    static bool openSharedRead(QFile& file);
 
     // Single-pass streaming preflight: size, single-line length, BOM, EOL, strict UTF-8 & binary check.
     // Supports optional cooperative cancellation token (checked per chunk for <= 200 ms cancel response).

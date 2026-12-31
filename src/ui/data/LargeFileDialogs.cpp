@@ -14,6 +14,9 @@
 #include <QListWidget>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QScopedValueRollback>
+#include <QStatusBar>
+#include "core/io/FileIO.h"
 #include <QVBoxLayout>
 
 namespace litetext::data::largefileui {
@@ -118,7 +121,10 @@ void showExternalSortDedupeDialog(MainWindow* w) {
         if (!d.isEmpty()) tmpEdit->setText(d);
     });
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    bool submitting = false;
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, [&]() {
+        if (submitting) return;
+        QScopedValueRollback<bool> busy(submitting, true);
         const QString srcPath = srcEdit->text().trimmed();
         const QString outPath = outEdit->text().trimmed();
         if (outPath.isEmpty()) {
@@ -146,7 +152,7 @@ void showExternalSortDedupeDialog(MainWindow* w) {
 
         ExternalOpResult result;
         const bool completed = runWithProgress(
-            w,
+            &dlg,
             isSort ? QStringLiteral("大文件外部排序") : QStringLiteral("大文件外部去重"),
             isSort ? QStringLiteral("正在执行外部归并排序…") : QStringLiteral("正在执行外部保序去重…"),
             [source, outPath, isSort, sortOpts, dedupeOpts](const std::atomic<bool>& stop,
@@ -155,7 +161,10 @@ void showExternalSortDedupeDialog(MainWindow* w) {
                 return LargeFileOps::dedupeExternal(*source, outPath, dedupeOpts, stop, prog);
             },
             result);
-        if (!completed) return;
+        if (!completed) {
+            w->statusBar()->showMessage(QStringLiteral("大文件操作已取消。"), 4000);
+            return;
+        }
         if (!result.ok) {
             QMessageBox::warning(&dlg, QStringLiteral("执行失败"), result.error);
             return;
@@ -240,7 +249,10 @@ void showSplitFileDialog(MainWindow* w) {
         if (!d.isEmpty()) dirEdit->setText(d);
     });
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    bool submitting = false;
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, [&]() {
+        if (submitting) return;
+        QScopedValueRollback<bool> busy(submitting, true);
         QString err;
         auto source = resolveSourceFile(w, srcEdit->text().trimmed(), err);
         if (!source) {
@@ -275,12 +287,15 @@ void showSplitFileDialog(MainWindow* w) {
         }
         ExternalOpResult result;
         const bool completed = runWithProgress(
-            w, QStringLiteral("拆分大文件"), QStringLiteral("正在按行与 UTF-8 边界拆分文件…"),
+            &dlg, QStringLiteral("拆分大文件"), QStringLiteral("正在按行与 UTF-8 边界拆分文件…"),
             [=](const std::atomic<bool>& stop, const LargeFileOps::Progress& prog) {
                 return LargeFileOps::splitFile(*source, opts, stop, prog);
             },
             result);
-        if (!completed) return;
+        if (!completed) {
+            w->statusBar()->showMessage(QStringLiteral("大文件操作已取消。"), 4000);
+            return;
+        }
         if (!result.ok) {
             QMessageBox::warning(&dlg, QStringLiteral("拆分失败"), result.error);
             return;
@@ -378,7 +393,10 @@ void showMergeFilesDialog(MainWindow* w) {
         if (!p.isEmpty()) outEdit->setText(p);
     });
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    bool submitting = false;
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, [&]() {
+        if (submitting) return;
+        QScopedValueRollback<bool> busy(submitting, true);
         MergeOptions opts;
         for (int i = 0; i < list->count(); ++i) opts.inputPaths << list->item(i)->text();
         opts.outputPath = outEdit->text().trimmed();
@@ -388,15 +406,30 @@ void showMergeFilesDialog(MainWindow* w) {
             QMessageBox::warning(&dlg, QStringLiteral("合并文件"), QStringLiteral("请添加输入文件并指定输出路径。"));
             return;
         }
+        for (const auto& path : std::as_const(opts.inputPaths)) {
+            const auto key = FileIO::canonicalPathKey(path);
+            for (int i = 0; i < w->tabCount(); ++i) {
+                auto* view = w->viewAt(i);
+                auto* doc = view ? view->document() : nullptr;
+                if (doc && !doc->isUntitled() && FileIO::canonicalPathKey(doc->filePath()) == key &&
+                    (doc->isModified() || doc->isApplyingReplacement() || view->isImeComposing())) {
+                    QMessageBox::warning(&dlg, "合并文件", "请先保存源文件的修改。");
+                    return;
+                }
+            }
+        }
         if (!confirmOutput(w, &dlg, opts.outputPath)) return;
         ExternalOpResult result;
         const bool completed = runWithProgress(
-            w, QStringLiteral("合并文件"), QStringLiteral("正在流式合并文件（自动去除中间 UTF-8 BOM）…"),
+            &dlg, QStringLiteral("合并文件"), QStringLiteral("正在流式合并文件（自动去除中间 UTF-8 BOM）…"),
             [=](const std::atomic<bool>& stop, const LargeFileOps::Progress& prog) {
                 return LargeFileOps::mergeFiles(opts, stop, prog);
             },
             result);
-        if (!completed) return;
+        if (!completed) {
+            w->statusBar()->showMessage(QStringLiteral("大文件操作已取消。"), 4000);
+            return;
+        }
         if (!result.ok) {
             QMessageBox::warning(&dlg, QStringLiteral("合并失败"), result.error);
             return;

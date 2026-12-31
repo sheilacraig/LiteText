@@ -1,7 +1,6 @@
 #pragma once
 
 #include "LargeFileOps.h"
-#include "core/storage/AppPaths.h"
 #include <QDir>
 #include <QDebug>
 #include <QDataStream>
@@ -44,13 +43,18 @@ class FrequencyCounter {
             result.error = stop ? QStringLiteral("已取消") : QStringLiteral("高频统计临时文件读写失败，请检查剩余空间。");
         return false;
     }
-    QString nextPath() {
+    QString nextPath(qint64 required) {
         if (!dir) {
-            if (tempBase.isEmpty()) tempBase = AppPaths::localDataDir();
+            if (tempBase.isEmpty()) tempBase = QDir::tempPath();
             if (!QDir().mkpath(tempBase)) return {};
             dir = std::make_unique<QTemporaryDir>(QDir(tempBase).filePath(QStringLiteral("litetext_freq_XXXXXX")));
         }
         if (!dir->isValid()) return {};
+        const auto error = LargeFileOps::checkDiskSpace(dir->path(), required);
+        if (!error.isEmpty()) {
+            result.error = error;
+            return {};
+        }
         return dir->filePath(QString::number(serial++));
     }
     static void discard(const Run& run) {
@@ -73,7 +77,7 @@ class FrequencyCounter {
     };
     bool merge(Run left, Run right, Run& merged) {
         Reader a(left), b(right);
-        merged = {nextPath(), 0};
+        merged = {nextPath(a.file.size() + b.file.size()), 0};
         QFile file(merged.path);
         if (merged.path.isEmpty() || !a.file.open(QIODevice::ReadOnly) || !b.file.open(QIODevice::ReadOnly) ||
             !file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) return fail();
@@ -114,8 +118,9 @@ class FrequencyCounter {
     }
     bool spill() {
         if (batch.isEmpty() && counts.isEmpty()) return true;
+        const qint64 required = bytes;
         sortedBatch();
-        Run run{nextPath(), batch.size()};
+        Run run{nextPath(required), batch.size()};
         QFile file(run.path);
         if (run.path.isEmpty() || !file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) return fail();
         QDataStream out(&file);
@@ -201,6 +206,7 @@ public:
             batch.append(reader.item);
             bytes += cost;
         }
+        if (!reader.next()) { fail(); return; }
         reader.file.close();
         discard(terms);
         Run ranked;
@@ -211,6 +217,7 @@ public:
             if (!sorted.next()) { fail(); return; }
             if (!append(sorted.item)) return;
         }
+        if (!sorted.next()) fail();
     }
 };
 

@@ -2,13 +2,17 @@
 
 #include "core/document/EolStyle.h"
 #include "core/io/FileIO.h"
+#include "core/io/PagedFile.h"
+#include "core/io/TextCodec.h"
 #include "core/io/Utf8Validator.h"
 #include "core/storage/AppPaths.h"
 #include "core/storage/AppSettings.h"
 #include "core/storage/DraftStore.h"
+#include "core/storage/JsonConfigStore.h"
 #include "core/text/AsyncMatchCounter.h"
 #include "core/text/DiffEngine.h"
 #include "core/text/GraphemeUtils.h"
+#include "core/text/LanguageDetector.h"
 
 #include <QDir>
 #include <QFile>
@@ -16,6 +20,7 @@
 #include <QSignalSpy>
 #include <QSemaphore>
 #include <stdexcept>
+#include <thread>
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
 
@@ -24,6 +29,97 @@ namespace litetext {
 class CoreUnitTests : public QObject {
     Q_OBJECT
 private slots:
+    void test_retired_queue_from_worker_is_joined_on_exit() {
+        std::atomic<bool> done{false};
+        QSemaphore release;
+        std::thread owner([&] {
+            SerialTaskQueue queue;
+            queue.submit([&] { release.acquire(); done = true; });
+        });
+        owner.join();
+        release.release();
+        SerialTaskQueue::waitForRetiredWorkers();
+        QVERIFY(done);
+    }
+
+    void test_atomic_target_and_stream_integrity() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        bool provided = false;
+        const auto saved = AtomicFileWriter::writeStream(dir.path(), false, [&](const auto&) {
+            provided = true;
+            return true;
+        });
+        QVERIFY(saved.error != SaveError::None);
+        QVERIFY(!provided);
+        const auto path = dir.filePath("data.txt");
+        const auto bytes = QByteArray(FileIO::kStreamChunkSize + 32768, 'x');
+        QCOMPARE(AtomicFileWriter::writeBytes(path, bytes).error, SaveError::None);
+        bool shortened = false;
+        QString error;
+        QVERIFY(!FileIO::streamReadPayload(path, false, [&](const char*, int) {
+            if (!shortened) shortened = QFile::resize(path, 10);
+            return true;
+        }, &error));
+        QVERIFY(shortened);
+        QVERIFY(!error.isEmpty());
+        QFile reader(path);
+        QVERIFY(FileIO::openSharedRead(reader));
+        QCOMPARE(AtomicFileWriter::writeBytes(path, "new").error, SaveError::None);
+        QCOMPARE(reader.readAll(), QByteArray(10, 'x'));
+    }
+
+    void test_paged_reverse_count_overlap_and_boundaries() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto path = dir.filePath("data.txt");
+        const std::atomic<bool> stop{false};
+        for (const auto& first : {QByteArray("中"), QByteArray("\r\n")}) {
+            const auto data = first + "aaa" + QByteArray(FileIO::kStreamChunkSize, '.') + "aAa";
+            QCOMPARE(AtomicFileWriter::writeBytes(path, data).error, SaveError::None);
+            auto file = PagedFile::open(path);
+            const auto page = file.page(1, true);
+            QVERIFY2(page.error.isEmpty(), qPrintable(page.error));
+            QCOMPARE(page.bytes, first);
+            QCOMPARE(file.search("aa", file.size, false, false, true, stop).count, 2);
+            QCOMPARE(file.search("aa", file.size, false, false, false, stop).start, file.size - 2);
+            file.replace(file.size - 2, 1, "a");
+            QCOMPARE(file.search("aa", file.size, false, true, true, stop).count, 2);
+        }
+    }
+
+    void test_codec_empty_ranges_and_config_bom() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto path = dir.filePath("empty");
+        QVERIFY(TextCodec::save(path, "invalid", false, nullptr, {}).error != SaveError::None);
+        QVERIFY(!QFile::exists(path));
+        QCOMPARE(AtomicFileWriter::writeBytes(path, {}).error, SaveError::None);
+        FileLimits limits;
+        limits.sliceLength = 100;
+        for (auto offset : {-1, 1}) {
+            limits.sliceStart = offset;
+            QVERIFY(TextCodec::inspect(path, limits, nullptr).error != OpenError::None);
+        }
+        limits.sliceStart = 0;
+        QCOMPARE(TextCodec::inspect(path, limits, nullptr).error, OpenError::None);
+        QCOMPARE(AtomicFileWriter::writeBytes(path, "\xef\xbb\xbf{\"version\":1}").error, SaveError::None);
+        const auto object = JsonConfigStore::readObject(path);
+        QVERIFY(object.has_value());
+        QCOMPARE(object->value("version").toInt(), 1);
+    }
+
+    void test_grapheme_columns_and_language_detection() {
+        for (const auto& cluster : {QByteArray("\r\n"), QByteArray("e\xcc\x81"), QByteArray("🇨🇳"), QByteArray("👨‍💻")}) {
+            const auto line = "a" + cluster + "b";
+            for (int i = 1; i <= cluster.size(); ++i)
+                QCOMPARE(GraphemeUtils::utf8OffsetToGraphemeColumn(line, i), 1);
+            QCOMPARE(GraphemeUtils::utf8OffsetToGraphemeColumn(line, cluster.size() + 1), 2);
+        }
+        QCOMPARE(LanguageDetector::detect("x.log", "[2026-12-30 10:11] INFO ok").language, TextLanguage::PlainText);
+        QCOMPARE(LanguageDetector::detect("x.txt", "---\r\nitem: demo\r\n").language, TextLanguage::Yaml);
+    }
+
     void test_serial_tasks_keep_order_and_report_failure() {
         SerialTaskQueue tasks;
         QSignalSpy finished(&tasks, &SerialTaskQueue::taskFinished);
@@ -244,7 +340,6 @@ private slots:
             target, false, &origMeta,
             [&target](const std::function<bool(const char*, int)>& writeChunk) -> bool {
                 if (!writeChunk("EDITOR_NEW_DATA", 15)) return false;
-                QTest::qWait(25);
                 QFile ext(target);
                 if (!ext.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
                 ext.write("EXTERNAL_CONCURRENT_WRITE_MUST_SURVIVE");

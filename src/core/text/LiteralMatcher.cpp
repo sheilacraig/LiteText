@@ -32,7 +32,7 @@ void initializeLiteralMatching() {
 
 bool scanLiteralMatches(QByteArrayView text, QByteArrayView query, bool matchCase,
                         const std::function<bool(int64_t, int64_t)>& visit,
-                        const std::atomic<bool>* cancelled) {
+                        const std::atomic<bool>* cancelled, bool allowOverlap) {
     initializeLiteralMatching();
     if (query.isEmpty() || isCancelled(cancelled)) return !isCancelled(cancelled);
 
@@ -63,7 +63,7 @@ bool scanLiteralMatches(QByteArrayView text, QByteArrayView query, bool matchCas
             pos = found - text.data();
             if (std::memcmp(found, needle.constData(), static_cast<size_t>(needle.size())) == 0) {
                 if (!visit(pos, pos + needle.size())) return false;
-                pos += needle.size();
+                pos += allowOverlap ? 1 : needle.size();
             } else {
                 ++pos;
             }
@@ -101,7 +101,7 @@ bool scanLiteralMatches(QByteArrayView text, QByteArrayView query, bool matchCas
                 const auto start = starts[static_cast<qsizetype>((foldedPos + 1 - needle.size()) % static_cast<uint64_t>(needle.size()))];
                 if (start >= 0 && i + 1 == fold.size()) {
                     if (!visit(start, pos + width)) return false;
-                    matched = 0;
+                    matched = allowOverlap ? prefix[matched - 1] : 0;
                 } else {
                     matched = prefix[matched - 1];
                 }

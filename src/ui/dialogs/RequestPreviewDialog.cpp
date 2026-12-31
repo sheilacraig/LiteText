@@ -42,6 +42,11 @@ RequestPreviewDialog::RequestPreviewDialog(const AiSettings& settings,
         if (m_requestedExtras.testFlag(ExtraField::CurrentLine)) {
             m_currentLineCheck = new QCheckBox(
                 QStringLiteral("授权发送「当前行」（可能包含选区之外的同行文字）"), consentBox);
+            if (m_snapshot.currentLineUnavailable) {
+                m_currentLineCheck->setChecked(false);
+                m_currentLineCheck->setEnabled(false);
+                m_currentLineCheck->setText(tr("当前行超过 4 MiB 或无法完整读取，本次不会发送当前行。"));
+            }
             connect(m_currentLineCheck, &QCheckBox::toggled, this, &RequestPreviewDialog::rebuildPreview);
             cl->addWidget(m_currentLineCheck);
         }

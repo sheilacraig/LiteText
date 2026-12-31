@@ -25,7 +25,7 @@ ExternalChangeBanner::ExternalChangeBanner(QWidget* parent)
     applyTheme();
     connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, &ExternalChangeBanner::applyTheme);
     connect(reloadBtn, &QPushButton::clicked, this, &ExternalChangeBanner::reloadRequested);
-    connect(ignoreBtn, &QPushButton::clicked, this, &QWidget::hide);
+    connect(ignoreBtn, &QPushButton::clicked, this, &ExternalChangeBanner::ignoreRequested);
     hide();
 }
 

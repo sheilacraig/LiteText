@@ -55,7 +55,8 @@ struct LineWindow {
     bool prepare(Plan& plan, Layout& ll, const Model& model, Sci::Position start, int count,
                  int hint, double average) const {
         const double scroll = model.xOffset;
-        const bool known = active() && length == count;
+        const bool measured = active() && ll.validity != Layout::ValidLevel::invalid;
+        const bool known = measured && length == count;
         if (known && ll.validity == Layout::ValidLevel::lines) {
             if (hint >= 0) {
                 if (hint >= first && hint <= last) return true;
@@ -65,10 +66,10 @@ struct LineWindow {
             }
         }
         // 只有未换行的单向 UTF-8 行进入这里，不改变文档、选区和撤销坐标。
-        const double step = active() ? extent / length : std::max(1.0, average);
+        const double step = measured ? extent / length : std::max(1.0, average);
         int anchor = hint;
         if (anchor < 0) {
-            if (active()) {
+            if (measured) {
                 anchor = ll.FindBefore(scroll, ll.SubLineRange(0, Layout::Scope::visibleOnly));
                 const auto caret = model.sel.MainCaret() - start;
                 if (caret >= 0 && caret <= length && std::abs(ll.GetPosition(caret) - scroll) < margin)
@@ -84,8 +85,8 @@ struct LineWindow {
         plan.last = static_cast<int>(model.pdoc->MovePositionOutsideChar(start + end, -1) - start);
         plan.length = count;
         plan.anchor = anchor;
-        plan.anchorX = active() && anchor <= length ? ll.GetPosition(anchor) : anchor * step;
-        plan.extent = active() ? count * step : 0;
+        plan.anchorX = measured && anchor <= length ? ll.GetPosition(anchor) : anchor * step;
+        plan.extent = measured ? count * step : 0;
         return false;
     }
 
@@ -114,7 +115,8 @@ struct LineWindow {
         right = left + measured;
         ll.chars.offset = ll.styles.offset = first;
         ll.numCharsInLine = ll.numCharsBeforeEOL = length;
-        ll.uniformIndentEnd += first;
+        // 只有覆盖真实行首的等宽窗口能确定缩进，不能把窗口偏移当作缩进累加。
+        if (first != 0 || !ll.HasUniformPositions()) ll.uniformIndentEnd = 0;
     }
 };
 

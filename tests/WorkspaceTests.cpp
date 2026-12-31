@@ -336,6 +336,9 @@ void IntegrationTests::test_workspace_isolates_unavailable_copies() {
     {
         MainWindow w(true);
         QTRY_VERIFY(!w.isOpeningFile());
+        auto* isolated = w.findChild<QMenu*>("isolatedCopiesMenu");
+        QVERIFY(isolated && isolated->menuAction()->isVisible());
+        QVERIFY(isolated->actions().last()->text().contains(QFileInfo(damaged).fileName()));
         QCOMPARE(w.tabCount(), 1);
         QVERIFY(w.currentView()->document()->isUntitled());
         QVERIFY(closeWindow(w));
@@ -354,8 +357,12 @@ void IntegrationTests::test_workspace_isolates_unavailable_copies() {
     // 损坏的 recent.json 不应被新记录静默清空覆盖。
     const auto recentPath = p.path("data/workspace/recent.json");
     QVERIFY(putText(recentPath, "{corrupt"));
-    QVERIFY(!WorkspaceStore().updateRecent(other));
-    QCOMPARE(readText(recentPath), QByteArray("{corrupt"));
+    QVERIFY(WorkspaceStore().updateRecent(other));
+    const QDir workspace(p.path("data/workspace"));
+    const auto recentCopies = workspace.entryList({"recent.json.corrupt-*.bak"}, QDir::Files);
+    QCOMPARE(recentCopies.size(), 1);
+    QCOMPARE(readText(workspace.filePath(recentCopies.first())), QByteArray("{corrupt"));
+    QVERIFY(WorkspaceStore().recentFiles().contains(other));
     const auto manifest = p.path("data/workspace/sessions.json");
     QVERIFY(putText(manifest, "{invalid"));
     {
@@ -363,7 +370,10 @@ void IntegrationTests::test_workspace_isolates_unavailable_copies() {
         QVERIFY(!w.isOpeningFile());
         QVERIFY(closeWindow(w));
     }
-    QCOMPARE(readText(manifest), QByteArray("{invalid"));
+    const auto copies = workspace.entryList({"sessions.json.corrupt-*.bak"}, QDir::Files);
+    QCOMPARE(copies.size(), 1);
+    QCOMPARE(readText(workspace.filePath(copies.first())), QByteArray("{invalid"));
+    QCOMPARE(readText(damaged), QByteArray("tampered other"));
     QVERIFY(WorkspaceStore().recoveryPath("../../other.txt").isEmpty());
 }
 

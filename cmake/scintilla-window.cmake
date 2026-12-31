@@ -15,6 +15,8 @@ endfunction()
 
 function(_litetext_window_storage variable)
     set(body "${${variable}}")
+    _litetext_scintilla_replace(body "deco->EndRun(posLineStart);"
+        "deco->EndRun(posLineStart + lineRange.First());")
     _litetext_scintilla_replace_range(body "void LineLayout::Resize(int maxLineLength_) {" "\t\tlineStarts.reset();" [=[
 void LineLayout::EnsureStorage(int length) {
 	if (chars.size > length) return;
@@ -63,6 +65,33 @@ endfunction()
 
 function(_litetext_window_layout variable)
     set(body "${${variable}}")
+    # 块状光标为组合字符扩展绘制范围时，只能读取已测量的字节，不能从窗口外的占位值构造字符串。
+    _litetext_scintilla_replace(body "Sci::Position offsetFirstChar = offset;" [=[
+	const Sci::Position firstStored = std::max<Sci::Position>(lineStart, ll->chars.offset);
+	const Sci::Position lastStored = ll->window.active() ? ll->window.last : ll->numCharsInLine;
+	if (offset < firstStored || offset >= lastStored || numCharsToDraw > lastStored - offset) return;
+	Sci::Position offsetFirstChar = offset;]=])
+    _litetext_scintilla_replace(body "(offsetLastChar - numCharsToDraw) >= lineStart"
+        "(offsetLastChar - numCharsToDraw) > firstStored")
+    _litetext_scintilla_replace(body "std::max<Sci::Position>(offsetFirstChar, 0)"
+        "std::max<Sci::Position>(offsetFirstChar, firstStored)")
+    _litetext_scintilla_replace(body "(offsetLastChar <= ll->numCharsInLine)" "(offsetLastChar < lastStored)")
+    _litetext_scintilla_replace(body "offsetLastChar = offset + (posAfter - posCaret);\n\t\tif (ll->GetWidth"
+        "offsetLastChar = offset + (posAfter - posCaret);\n\t\tif (offsetLastChar > lastStored) break;\n\t\tif (ll->GetWidth")
+    _litetext_scintilla_replace(body "const std::string_view text(&ll->chars[offsetFirstChar], numCharsToDraw);"
+        "if (numCharsToDraw <= 0 || offsetFirstChar < ll->chars.offset || numCharsToDraw > ll->chars.size - (offsetFirstChar - ll->chars.offset)) return;\n\tconst std::string_view text(&ll->chars[offsetFirstChar], numCharsToDraw);")
+    # 边缘位置使用整行坐标，指示器只遍历当前窗口。
+    _litetext_scintilla_replace(body [=[
+			if (edgePosition >= posLineStart) {
+				edgePosition -= posLineStart;
+			}]=] [=[
+			edgePosition -= model.pdoc->LineStart(line);]=])
+    _litetext_scintilla_replace(body [=[
+	const Sci::Position lineStart = ll->LineStart(subLine);
+	const Sci::Position posLineEnd = posLineStart + lineEnd;]=] [=[
+	const Sci::Position lineStart = ll->window.active() ? ll->window.first : ll->LineStart(subLine);
+	const Sci::Position posLineEnd = posLineStart + (ll->window.active() ?
+		std::min<Sci::Position>(lineEnd, ll->window.last) : lineEnd);]=])
     _litetext_scintilla_replace(body
         "ll->chars[charInLine] = CaseForce(vstyle.styles[ll->styles[charInLine]].caseForce, chDoc, chPrevious);"
         "ll->chars.set(charInLine, CaseForce(vstyle.styles[ll->styles[charInLine]].caseForce, chDoc, chPrevious));")

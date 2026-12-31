@@ -39,8 +39,7 @@ void BenchHooks::installIfRequested(QApplication& app, MainWindow& window, const
         const QString outPath = opts.screenshotPath;
         QObject::connect(&window, &MainWindow::firstPaintReady, &app, [&app, &window, outPath]() {
             QTimer::singleShot(80, &app, [&app, &window, outPath]() {
-                window.grab().save(outPath);
-                app.quit();
+                app.exit(window.grab().save(outPath) ? 0 : 1);
             });
         });
         return;

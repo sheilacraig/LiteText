@@ -6,6 +6,7 @@
 #include "core/storage/DraftStore.h"
 
 #include <QSet>
+#include <atomic>
 #include <QFileSystemWatcher>
 #include <QTimer>
 #include <functional>
@@ -36,9 +37,12 @@ public:
 
     void reconfigure(const AppSettings& oldSettings, const AppSettings& newSettings);
     void scheduleFlush();
+    void onTextSpliced(IEditorView* view, int64_t position, int64_t removed, int64_t inserted);
+    bool switchingDirectory() const { return bool(m_destination); }
+    void setDirectoryCommitter(std::function<bool()> commit) { m_commitDirectory = std::move(commit); }
     void flushIfPending();
     quint64 requestFlush(int timeoutMs = 10000);
-    quint64 drain();
+    quint64 drain(const QStringList& discarded = {});
     void setAutomaticFlushEnabled(bool enabled);
     // 返回 true 表示操作已排队；false 表示调用方现在就可以安全执行。
     bool deferUntilIdle(std::function<void()> operation);
@@ -53,6 +57,8 @@ signals:
     void draftsFlushed();
     void flushFinished(quint64 requestId, bool ok);
     void recoveryPending(bool pending);
+    void directorySwitchFinished(bool ok);
+    void cleanupFailed();
     void manifestBackedUp(const QString& path);
 
 private:
@@ -68,6 +74,8 @@ private:
         QVector<PendingWrite> writes;
         QSet<QString> skipped;
         QVector<PendingWrite> emptyDrafts;
+        std::shared_ptr<std::atomic_bool> emptyInvalidated;
+        bool migrating = false;
         DraftSession session;
         QVector<std::shared_ptr<DraftStore>> retiredStores;
     };
@@ -76,6 +84,7 @@ private:
         bool sessionOk = false;
         QString backupPath;
         QVector<bool> written;
+        QVector<FileDiskMeta> writtenMeta;
         QSet<QString> missing;
         QVector<std::shared_ptr<DraftStore>> cleanedStores;
     };
@@ -95,6 +104,9 @@ private:
     DocumentManager* m_docs = nullptr;
     std::shared_ptr<DraftStore> m_store;
     std::shared_ptr<DraftStore> m_pausedStore;
+    std::shared_ptr<DraftStore> m_destination;
+    std::function<bool()> m_commitDirectory;
+    std::weak_ptr<FlushJob> m_removingEmpty;
     QVector<std::shared_ptr<DraftStore>> m_retiredStores;
     SerialTaskQueue m_tasks;
     DraftWriter m_writer;
@@ -104,6 +116,7 @@ private:
     bool m_restoring = false;
     bool m_automaticFlushEnabled = true;
     bool m_flushPending = false;
+    bool m_cleanupPending = false;
     std::optional<FlushJob> m_snapshot;
     qsizetype m_snapshotWrite = 0;
     int64_t m_snapshotOffset = 0;

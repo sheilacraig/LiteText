@@ -55,7 +55,7 @@ bool ScintillaDocument::metricsAreCurrent(const MetricsRequest& request) const {
         current.caretByte == request.selection.caretByte;
 }
 
-void ScintillaDocument::advanceMetricsSnapshot() {
+void ScintillaDocument::advanceMetricsSnapshot() try {
     if (m_metricsRunning || !m_metricsWanted) return;
     auto request = m_metricsWanted;
     if (!metricsAreCurrent(*request)) {
@@ -76,13 +76,15 @@ void ScintillaDocument::advanceMetricsSnapshot() {
         return true;
     };
     const auto& sel = request->selection;
+    const bool shared=sel.selectedGraphemes<0 && sel.graphemeColumn<0 &&
+        request->lineStart==sel.startByte && sel.caretByte==sel.endByte;
     if ((sel.selectedGraphemes < 0 && !copyRange(request->selectedBytes, sel.startByte, sel.endByte)) ||
-        (sel.graphemeColumn < 0 && !copyRange(request->columnBytes, request->lineStart, sel.caretByte))) {
+        (!shared && sel.graphemeColumn < 0 && !copyRange(request->columnBytes, request->lineStart, sel.caretByte))) {
         m_metricsWanted.reset();
         return;
     }
     if ((sel.selectedGraphemes < 0 && request->selectedBytes.size() < sel.selectedBytes()) ||
-        (sel.graphemeColumn < 0 && request->columnBytes.size() < sel.caretByte - request->lineStart)) {
+        (!shared && sel.graphemeColumn < 0 && request->columnBytes.size() < sel.caretByte - request->lineStart)) {
         m_metricsTimer.start(0);
         return;
     }
@@ -91,9 +93,10 @@ void ScintillaDocument::advanceMetricsSnapshot() {
     auto cancelled = std::make_shared<std::atomic<bool>>(false);
     m_metricsCancel = cancelled;
     auto result = std::make_shared<SelectionRange>(sel);
-    m_metricsTasks.submit([request, cancelled, result]() {
+    m_metricsTasks.submit([request, cancelled, result, shared]() {
         if (result->selectedGraphemes < 0) result->selectedGraphemes = GraphemeUtils::countGraphemes(request->selectedBytes, *cancelled);
-        if (result->graphemeColumn < 0) result->graphemeColumn = GraphemeUtils::countGraphemes(request->columnBytes, *cancelled);
+        if (shared) result->graphemeColumn=result->selectedGraphemes;
+        else if (result->graphemeColumn < 0) result->graphemeColumn = GraphemeUtils::countGraphemes(request->columnBytes, *cancelled);
     }, [this, request, cancelled, result](bool ok) {
         m_metricsRunning = false;
         if (ok && !cancelled->load(std::memory_order_relaxed) && metricsAreCurrent(*request)) {
@@ -103,6 +106,10 @@ void ScintillaDocument::advanceMetricsSnapshot() {
         }
         if (m_metricsWanted) m_metricsTimer.start(0);
     });
+} catch (const std::bad_alloc&) {
+    m_metricsWanted.reset();
+    m_metricsRunning=false;
+    emit pageStatus(tr("内存不足，暂时无法统计选区字数和列号。"));
 }
 
 } // namespace litetext

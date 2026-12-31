@@ -93,9 +93,11 @@ void PhaseTwoTests::editingCommands() {
         return false;
     };
     v->setByteSelection(4,7);
-    QTimer::singleShot(20,&w,[&] {
-        auto* dlg=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+    QTimer focusDialog;
+    connect(&focusDialog, &QTimer::timeout, &w, [&] {
+        auto* dlg = qobject_cast<QDialog*>(QApplication::activeModalWidget());
         if (!dlg) return;
+        focusDialog.stop();
         auto* narrowed=dlg->findChild<ScintillaEditorView*>();
         if (narrowed && narrowed->document()->allBytes()=="two") {
             narrowed->setByteSelection(3,3);
@@ -103,14 +105,18 @@ void PhaseTwoTests::editingCommands() {
         }
         dlg->accept();
     });
+    focusDialog.start(10);
     QVERIFY(trigger("窄化编辑选区…"));
     QCOMPARE(d->allBytes(),QByteArray("one\ntwo!\none\n"));
-    QTimer::singleShot(20,&w,[&] {
-        auto* dlg=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+    QTimer historyDialog;
+    connect(&historyDialog, &QTimer::timeout, &w, [&] {
+        auto* dlg = qobject_cast<QDialog*>(QApplication::activeModalWidget());
         if (!dlg) return;
+        historyDialog.stop();
         if (auto* history=dlg->findChild<QListWidget*>()) history->setCurrentRow(0);
         dlg->accept();
     });
+    historyDialog.start(10);
     QVERIFY(trigger("撤销历史…"));
     QCOMPARE(d->allBytes(),initial);
     v->setByteSelection(4,4);

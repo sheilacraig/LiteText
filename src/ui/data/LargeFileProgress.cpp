@@ -57,11 +57,24 @@ std::shared_ptr<const PagedFile> resolveSourceFile(MainWindow* w, const QString&
         err = QStringLiteral("请选择存在的源文件。");
         return {};
     }
-    if (auto* view = w->currentScintillaView()) {
+    const auto key = FileIO::canonicalPathKey(path);
+    for (int i = 0; i < w->tabCount(); ++i) {
+        auto* view = w->scintillaViewAt(i);
+        if (!view) continue;
         auto doc = view->scintillaDocument();
-        if (doc && doc->isPaged() &&
-            FileIO::canonicalPathKey(doc->filePath()) == FileIO::canonicalPathKey(path)) {
-            return doc->pagedSnapshot();
+        if (doc->isUntitled() || FileIO::canonicalPathKey(doc->filePath()) != key) continue;
+        if (doc->isApplyingReplacement() || view->isImeComposing()) {
+            err = QStringLiteral("源文档正在编辑，请完成操作后重试。");
+            return {};
+        }
+        if (doc->isPaged()) {
+            auto snapshot = doc->pagedSnapshot();
+            if (!snapshot) err = QStringLiteral("无法取得源文档快照。");
+            return snapshot;
+        }
+        if (doc->isModified()) {
+            err = QStringLiteral("源文档存在未保存修改，请先保存文件。");
+            return {};
         }
     }
     FileLimits limits;
@@ -114,7 +127,7 @@ bool confirmOutput(MainWindow* w, QWidget* dialog, const QString& path) {
                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
 }
 
-bool runWithProgress(MainWindow* w,
+bool runWithProgress(QWidget* parent,
                      const QString& title,
                      const QString& label,
                      std::function<ExternalOpResult(const std::atomic<bool>&, const LargeFileOps::Progress&)> work,
@@ -122,7 +135,7 @@ bool runWithProgress(MainWindow* w,
     auto stop = std::make_shared<std::atomic<bool>>(false);
     auto pctAtomic = std::make_shared<std::atomic<int>>(0);
     auto res = std::make_shared<ExternalOpResult>();
-    TaskProgress progress(label, 100, w, *stop);
+    TaskProgress progress(label, 100, parent, *stop);
     progress.setWindowTitle(title);
     progress.setValue(0);
     QTimer poll(&progress);
@@ -133,12 +146,13 @@ bool runWithProgress(MainWindow* w,
     poll.start();
 
     SerialTaskQueue queue;
+    struct WriteGuard {
+        WriteGuard() { beginBackgroundDiskWrite(); }
+        ~WriteGuard() { endBackgroundDiskWrite(); }
+    };
     queue.submit(
-        [work = std::move(work), stop, pctAtomic, res]() {
-            struct WriteGuard {
-                WriteGuard() { beginBackgroundDiskWrite(); }
-                ~WriteGuard() { endBackgroundDiskWrite(); }
-            } guard;
+        [work = std::move(work), stop, pctAtomic, res, guard = std::make_shared<WriteGuard>()]() {
+            (void)guard;
             *res = work(*stop, [stop, pctAtomic](qint64 done, qint64 total) {
                 if (*stop || total <= 0) return;
                 const int pct = int(std::min<qint64>(99, done * 100 / total));
@@ -151,7 +165,8 @@ bool runWithProgress(MainWindow* w,
             progress.complete();
         });
 
-    if (!progress.waitForTask()) return false;
+    // 取消与原子提交可能交错。任务确实完成且已经提交时仍要向用户展示输出路径。
+    if (!progress.waitForTask() && (!progress.isFinished() || !res->ok)) return false;
     outResult = std::move(*res);
     return true;
 }

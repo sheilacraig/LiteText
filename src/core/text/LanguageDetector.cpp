@@ -32,11 +32,11 @@ const QList<Rule>& contentRules() {
         {TextLanguage::Html, 95, QRegularExpression(QStringLiteral(R"(^\s*(?:<!DOCTYPE\s+html\b|<html\b|<(?:head|body|div|span|p|script|style)\b))"), QRegularExpression::CaseInsensitiveOption)},
         {TextLanguage::Xml, 95, QRegularExpression(QStringLiteral(R"(^\s*<\?xml\b)"))},
         {TextLanguage::Python, 95, QRegularExpression(QStringLiteral(R"(^#![^\n]*\bpython[\d.]*\b)"))},
-        {TextLanguage::Java, 90, QRegularExpression(QStringLiteral(R"(^\s*(?:package\s+[\w.]+\s*;|import\s+(?:static\s+)?javax?\.[\w.*]+\s*;|public\s+(?:(?:final|abstract|sealed)\s+)?(?:class|interface|enum|record)\s+\w+))"), multiline)},
-        {TextLanguage::Cpp, 90, QRegularExpression(QStringLiteral(R"(^\s*(?:#\s*include\s*[<"]|using\s+namespace\s+\w+\s*;|(?:int|auto)\s+main\s*\())"), multiline)},
-        {TextLanguage::TypeScript, 85, QRegularExpression(QStringLiteral(R"(^\s*(?:export\s+)?(?:interface\s+\w+\s*(?:extends[^\n{]+)?\{|type\s+\w+\s*=|(?:const|let)\s+\w+\s*:\s*(?:string|number|boolean|\w+\[\])\b))"), multiline)},
-        {TextLanguage::JavaScript, 85, QRegularExpression(QStringLiteral(R"(^\s*(?:(?:export\s+)?(?:async\s+)?function\s+\w+\s*\(|(?:const|let|var)\s+\w+\s*=|import\s+[^\n]+\s+from\s+['"]|export\s+default\b))"), multiline)},
-        {TextLanguage::Python, 85, QRegularExpression(QStringLiteral(R"(^\s*(?:(?:async\s+)?def\s+\w+\s*\([^\n]*\)\s*(?:->[^\n:]+)?\s*:|class\s+\w+(?:\([^\n]*\))?\s*:|from\s+[\w.]+\s+import\s+\w+))"), multiline)},
+        {TextLanguage::Java, 90, QRegularExpression(QStringLiteral(R"(^[ \t]*(?:package\s+[\w.]+\s*;|import\s+(?:static\s+)?javax?\.[\w.*]+\s*;|public\s+(?:(?:final|abstract|sealed)\s+)?(?:class|interface|enum|record)\s+\w+))"), multiline)},
+        {TextLanguage::Cpp, 90, QRegularExpression(QStringLiteral(R"(^[ \t]*(?:#\s*include\s*[<"]|using\s+namespace\s+\w+\s*;|(?:int|auto)\s+main\s*\())"), multiline)},
+        {TextLanguage::TypeScript, 85, QRegularExpression(QStringLiteral(R"(^[ \t]*(?:export\s+)?(?:interface\s+\w+\s*(?:extends[^\n{]+)?\{|type\s+\w+\s*=|(?:const|let)\s+\w+\s*:\s*(?:string|number|boolean|\w+\[\])\b))"), multiline)},
+        {TextLanguage::JavaScript, 85, QRegularExpression(QStringLiteral(R"(^[ \t]*(?:(?:export\s+)?(?:async\s+)?function\s+\w+\s*\(|(?:const|let|var)\s+\w+\s*=|import\s+[^\n]+\s+from\s+['"]|export\s+default\b))"), multiline)},
+        {TextLanguage::Python, 85, QRegularExpression(QStringLiteral(R"(^[ \t]*(?:(?:async\s+)?def\s+\w+\s*\([^\n]*\)\s*(?:->[^\n:]+)?\s*:|class\s+\w+(?:\([^\n]*\))?\s*:|from\s+[\w.]+\s+import\s+\w+))"), multiline)},
         {TextLanguage::Sql, 85, QRegularExpression(QStringLiteral(R"(^[ \t]*(?:SELECT[ \t]++[^;\r\n]{1,1024}?[ \t]++FROM[ \t]+|CREATE[ \t]+TABLE[ \t]+|INSERT[ \t]+INTO[ \t]+|DELETE[ \t]+FROM[ \t]+|UPDATE[ \t]+\w+[ \t]+SET[ \t]+))"), multiline | QRegularExpression::CaseInsensitiveOption)},
         {TextLanguage::Css, 85, QRegularExpression(QStringLiteral(R"((?:^|\n)[ \t]*[.#@a-zA-Z][\w \t.#:>+*,()=-]{0,512}\{[ \t]*(?:[\w-]+[ \t]*:[ \t]*[^{};\r\n]{1,1024};))"))},
     };
@@ -52,13 +52,14 @@ LanguageDetection LanguageDetector::detect(const QString& fileName, QByteArrayVi
     sample = sample.first(qMin(sample.size(), kSampleBytes));
     QString text = QString::fromUtf8(sample.data(), sample.size());
     if (text.startsWith(QChar(0xFEFF))) text.remove(0, 1);
+    text.replace(QStringLiteral("\r\n"), QStringLiteral("\n")).replace('\r', '\n');
     const auto trimmed = text.trimmed();
     if (trimmed.isEmpty()) return {};
 
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
         if (entireSample && !QJsonDocument::fromJson(trimmed.toUtf8()).isNull()) return {TextLanguage::Json, 95};
         static const QRegularExpression objectKey(QStringLiteral(R"(^\{\s*"(?:[^"\\]|\\.)*"\s*:)"));
-        static const QRegularExpression arrayStart(QStringLiteral(R"(^\[\s*(?:[\[{"\d-]|true\b|false\b|null\b))"));
+        static const QRegularExpression arrayStart(QStringLiteral(R"(^\[\s*(?:[\[{"]|-?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?(?=\s*(?:,|\]|$))|true\b|false\b|null\b))"));
         if (objectKey.match(trimmed).hasMatch() || arrayStart.match(trimmed).hasMatch()) return {TextLanguage::Json, 85};
     }
     for (const auto& rule : contentRules()) if (rule.expression.match(text).hasMatch()) return {rule.language, rule.confidence};
@@ -70,7 +71,8 @@ LanguageDetection LanguageDetector::detect(const QString& fileName, QByteArrayVi
     static const QRegularExpression yamlKey(QStringLiteral(R"(^([ \t]*)([\p{L}\p{N}_.-]+)\s*:\s*(.*)$)"));
     static const QRegularExpression yamlValue(QStringLiteral(R"(^(?:true|false|null|~|[>|][+-]?|[-+]?\d+(?:\.\d+)?)$)"), QRegularExpression::CaseInsensitiveOption);
     int keys = 0;
-    bool structured = trimmed.startsWith("---\n") || trimmed.startsWith("%YAML ");
+    const bool yamlHeader = trimmed.startsWith("---\n") || trimmed.startsWith("%YAML ");
+    bool structured = yamlHeader;
     bool markdown = false;
     int markdownSignals = 0;
     for (const auto& line : text.split('\n')) {
@@ -84,7 +86,7 @@ LanguageDetection LanguageDetector::detect(const QString& fileName, QByteArrayVi
         if (line.startsWith("# ") || line.startsWith("## ") || line.startsWith("### ")) { markdown = true; ++markdownSignals; }
         if (line.startsWith("- ") || line.startsWith("* ") || line.contains("](")) ++markdownSignals;
     }
-    if (keys >= 1 && structured && (keys >= 2 || text.contains("\n  ") || text.contains("\n\t"))) return {TextLanguage::Yaml, 80};
+    if (keys >= 1 && structured && (yamlHeader || keys >= 2 || text.contains("\n  ") || text.contains("\n\t"))) return {TextLanguage::Yaml, 80};
     if (markdown && markdownSignals >= 2) return {TextLanguage::Markdown, 80};
     return {};
 }

@@ -74,13 +74,14 @@ int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
     QTextStream out(stdout);
 
-    bool quick = app.arguments().contains(QStringLiteral("--quick"));
+    const auto args = app.arguments();
+    bool quick = args.contains(QStringLiteral("--quick"));
     qint64 targetBytes = quick ? (128LL * 1024 * 1024) : (512LL * 1024 * 1024);
-    for (int i = 1; i + 1 < argc; ++i) {
-        if (QString::fromLocal8Bit(argv[i]) == QStringLiteral("--size-mb")) {
-            targetBytes = std::max<qint64>(32, QString::fromLocal8Bit(argv[i + 1]).toLongLong()) * 1024 * 1024;
-        } else if (QString::fromLocal8Bit(argv[i]) == QStringLiteral("--size-gb")) {
-            targetBytes = std::max<qint64>(1, QString::fromLocal8Bit(argv[i + 1]).toLongLong()) * 1024 * 1024 * 1024;
+    for (int i = 1; i + 1 < args.size(); ++i) {
+        if (args.at(i) == QStringLiteral("--size-mb")) {
+            targetBytes = std::max<qint64>(32, args.at(i + 1).toLongLong()) * 1024 * 1024;
+        } else if (args.at(i) == QStringLiteral("--size-gb")) {
+            targetBytes = std::max<qint64>(1, args.at(i + 1).toLongLong()) * 1024 * 1024 * 1024;
         }
     }
 

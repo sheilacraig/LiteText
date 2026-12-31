@@ -52,6 +52,7 @@ signals:
     void statusTextChanged(const QString& text);
 
 private:
+    void updateServiceLabel();
     void applyTheme();
     void onPaneBusyChanged(bool busy, const QString& status);
 

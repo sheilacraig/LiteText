@@ -175,7 +175,7 @@ void LineLayoutCache::AllocateForLevel(Sci::Line /*linesOnScreen*/, Sci::Line li
 		cache.resize(entries);
 		cacheAges.resize(entries, 0);
 	}
-	if (level == LineCache::Document) {
+	if (level == LineCache::Page || level == LineCache::Document) {
 		if (linesInDoc < cachedDocumentLines) {
 			for (size_t i = 0; i < cache.size(); ++i) {
 				if (cache[i] && cache[i]->LineNumber() >= linesInDoc) {

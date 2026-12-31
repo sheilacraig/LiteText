@@ -32,8 +32,8 @@ QString CredentialProtector::protectToBase64(const QString& plainText, const QSt
     if (!CryptProtectData(&inBlob, L"LiteTextAiKey", &entropy, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
         return {};
     }
-    const QByteArray enc(reinterpret_cast<const char*>(outBlob.pbData), static_cast<int>(outBlob.cbData));
-    LocalFree(outBlob.pbData);
+    const auto release = qScopeGuard([&] { LocalFree(outBlob.pbData); });
+    const QByteArray enc = QByteArray::fromRawData(reinterpret_cast<const char*>(outBlob.pbData), outBlob.cbData);
     return QString::fromLatin1(enc.toBase64());
 #else
     return {};
@@ -43,8 +43,9 @@ QString CredentialProtector::protectToBase64(const QString& plainText, const QSt
 QString CredentialProtector::unprotectFromBase64(const QString& cipherBase64, const QString& endpoint) {
     if (endpoint.isEmpty() || cipherBase64.isEmpty()) return {};
 #ifdef _WIN32
-    const QByteArray raw = QByteArray::fromBase64(cipherBase64.toLatin1());
-    if (raw.isEmpty()) return {};
+    const auto encoded = cipherBase64.toLatin1();
+    const QByteArray raw = QByteArray::fromBase64(encoded, QByteArray::AbortOnBase64DecodingErrors);
+    if (raw.isEmpty() || raw.toBase64() != encoded) return {};
     DATA_BLOB inBlob{};
     inBlob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(raw.data()));
     inBlob.cbData = static_cast<DWORD>(raw.size());

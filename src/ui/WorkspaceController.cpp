@@ -6,7 +6,9 @@
 #include "ui/editor/FileOpenQueue.h"
 #include "ui/editor/ScintillaEditorView.h"
 
+#include <QDesktopServices>
 #include <QDir>
+#include <QUrl>
 #include <QFileInfo>
 #include <QMenuBar>
 #include <QScopedValueRollback>
@@ -41,6 +43,16 @@ WorkspaceController::WorkspaceController(MainWindow* window, bool persistent)
     });
     connect(window->m_docs, &DocumentManager::documentSaved, this, [this](IEditorView* view) {
         m_failedCopies.remove(view->document()->docId());
+        const auto target = FileIO::canonicalPathKey(view->document()->filePath());
+        for (qsizetype i = m_unresolved.size(); i-- > 0;) {
+            const auto state = m_unresolved.at(i).toObject();
+            if (FileIO::canonicalPathKey(state.value("path").toString()) != target) continue;
+            if (state.contains("copy")) {
+                m_quarantined.append(state);
+                listIsolatedCopy(state);
+            }
+            m_unresolved.removeAt(i);
+        }
         recordRecent(view->document()->filePath());
         schedule();
     });
@@ -89,6 +101,15 @@ void WorkspaceController::installMenu() {
         m_recentMenu->addSeparator();
         m_recentMenu->addAction(tr("清空最近文件列表"), this, [this] { recordRecent({}); });
     });
+    m_isolatedMenu = new QMenu(tr("已隔离的恢复副本"), file);
+    m_isolatedMenu->setObjectName("isolatedCopiesMenu");
+    file->insertMenu(commands->action(CommandId::FileSave), m_isolatedMenu);
+    m_isolatedMenu->menuAction()->setVisible(false);
+    m_isolatedMenu->addAction(tr("打开副本所在目录…"), this, [this] {
+        if (!QDesktopServices::openUrl(QUrl::fromLocalFile(m_store->directory())))
+            warn(tr("无法打开副本目录 %1").arg(m_store->directory()));
+    });
+    m_isolatedMenu->addSeparator();
     auto* close = commands->action(CommandId::FileCloseTab);
     m_pin = new QAction(tr("固定当前标签"), this);
     m_pin->setObjectName("file.pin_tab");
@@ -121,6 +142,16 @@ void WorkspaceController::installMenu() {
         if (action == pin) setPinned(m_window->indexOfView(view), !locked);
         if (action == closeTab) m_window->closeTab(m_window->indexOfView(view));
     });
+}
+
+void WorkspaceController::listIsolatedCopy(const QJsonObject& state) {
+    const auto name = state.value("copy").toString();
+    const auto path = m_store->recoveryPath(name);
+    if (path.isEmpty() || !QFileInfo(path).isFile()) return;
+    auto source = QFileInfo(state.value("path").toString()).fileName();
+    auto* item = m_isolatedMenu->addAction(source.isEmpty() ? name : source.replace("&", "&&") + "  ·  " + name);
+    item->setEnabled(false);
+    m_isolatedMenu->menuAction()->setVisible(true);
 }
 
 void WorkspaceController::recordRecent(const QString& path) {

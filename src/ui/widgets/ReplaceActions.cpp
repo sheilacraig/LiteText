@@ -66,6 +66,7 @@ void FindReplaceBar::onReplaceOneClicked() {
     if (!m_view || !m_view->document()) return;
     if (m_view->document()->isReadOnly()) {
         if (allTabs()) navigate(true, true);
+        else setStatusMessage(tr("当前文档只读，无法替换"));
         return;
     }
     auto* searchable = m_view->searchableDocument();
@@ -155,7 +156,7 @@ void FindReplaceBar::onReplaceAllClicked() {
     }
     if (!m_view || !m_view->document() || queryText().isEmpty()) return;
     if (allTabs()) return startTabBatch(true);
-    if (m_view->document()->isReadOnly()) return;
+    if (m_view->document()->isReadOnly()) return setStatusMessage(tr("当前文档只读，无法替换"));
     auto* searchable = m_view->searchableDocument();
     if (!searchable) return;
     if (selectionOnly() && m_scopeEnd <= m_scopeStart) {

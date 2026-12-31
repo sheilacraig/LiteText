@@ -1,4 +1,5 @@
 #include "CliOptions.h"
+#include <QFileInfo>
 
 namespace litetext {
 
@@ -32,6 +33,11 @@ CliOptions CliOptions::parse(const QStringList& args) {
         } else {
             opts.filesToOpen << arg;
         }
+    }
+    if (!opts.portableDir.isEmpty()) {
+        const QFileInfo dir(opts.portableDir);
+        if (dir.exists() && !dir.isDir()) opts.error = QStringLiteral("--portable-dir 不能指向普通文件");
+        opts.portableDir = dir.absoluteFilePath();
     }
     return opts;
 }

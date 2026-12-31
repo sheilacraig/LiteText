@@ -11,10 +11,11 @@ static QJsonDocument readConfig(const QString& path, bool* fullyRead = nullptr) 
     if (fullyRead) *fullyRead = false;
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly) || file.size() > kMaxConfigBytes) return {};
-    const auto bytes = file.read(kMaxConfigBytes + 1);
+    auto bytes = file.read(kMaxConfigBytes + 1);
     if (bytes.size() > kMaxConfigBytes || file.error() != QFileDevice::NoError ||
         !file.atEnd() || bytes.size() != file.size()) return {};
     if (fullyRead) *fullyRead = true;
+    if (bytes.startsWith("\xef\xbb\xbf")) bytes.remove(0, 3);
     return QJsonDocument::fromJson(bytes);
 }
 
@@ -29,8 +30,8 @@ bool JsonConfigStore::writeObject(const QString& path, const QJsonObject& obj) {
     return bytes.size() <= kMaxConfigBytes && AtomicFileWriter::writeBytes(path, bytes, /*createParentDirs=*/true).error == SaveError::None;
 }
 
-std::optional<QJsonArray> JsonConfigStore::readArray(const QString& path) {
-    const auto doc = readConfig(path);
+std::optional<QJsonArray> JsonConfigStore::readArray(const QString& path, bool* fullyRead) {
+    const auto doc = readConfig(path, fullyRead);
     if (!doc.isArray()) return std::nullopt;
     return doc.array();
 }

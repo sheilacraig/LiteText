@@ -35,6 +35,11 @@ ScintillaEditorView::ScintillaEditorView(std::shared_ptr<ScintillaDocument> shar
         send(SCI_RELEASEDOCUMENT, 0, ptr);
         applyIndentationAndCaretPrefs();
         updateLineNumberMargin();
+        if (m_doc->isPaged()) {
+            send(SCI_SETENDATLASTLINE,m_doc->pageStart()+m_doc->byteLength()==m_doc->totalBytes());
+            updateFileScroll();
+            updateLineScroll();
+        }
     }
 }
 
@@ -47,6 +52,7 @@ ScintillaEditorView::~ScintillaEditorView() {
 }
 
 void ScintillaEditorView::initializeView(bool attachNewDocument) {
+    m_primary=attachNewDocument;
     send(SCI_SETIMEINTERACTION, SC_IME_INLINE);
     send(SCI_SETIDLESTYLING, SC_IDLESTYLING_NONE);
     send(SCI_SETBUFFEREDDRAW, 0);
@@ -80,8 +86,24 @@ void ScintillaEditorView::initializeView(bool attachNewDocument) {
         scheduleSearchHighlight();
     });
     connect(m_doc.get(), &ScintillaDocument::beforeContentMutated, this, &ScintillaEditorView::clearGhostSuggestion);
+    connect(m_doc.get(), &ScintillaDocument::markLayoutChanged, this, &ScintillaEditorView::refreshMarkLayout);
     connect(this,&ScintillaEditBase::resized,this,&ScintillaEditorView::updateFileScroll);
     connect(m_doc.get(),&ScintillaDocument::horizontalReady,this,&ScintillaEditorView::alignLongLine);
+    connect(m_doc.get(),&ScintillaDocument::pageLineOffsetChanged,this,[this] { viewport()->update(); });
+    connect(m_doc.get(),&ScintillaDocument::pageLayoutChanged,this,[this] {
+        send(SCI_SETENDATLASTLINE,m_doc->pageStart()+m_doc->byteLength()==m_doc->totalBytes());
+        send(SCI_SETXOFFSET,0);
+        send(SCI_SETFIRSTVISIBLELINE,0);
+    });
+    connect(m_doc.get(),&ScintillaDocument::pageScrollRequested,this,[this](qint64 row,qint64 x) {
+        send(SCI_GOTOLINE,row);
+        send(SCI_SETFIRSTVISIBLELINE,row);
+        send(SCI_SETXOFFSET,x);
+    });
+    connect(m_doc.get(),&ScintillaDocument::pageEndRequested,this,[this](qint64 position) {
+        send(SCI_GOTOPOS,position);
+        send(SCI_SCROLLCARET);
+    });
     connect(this,&ScintillaEditBase::resized,this,&ScintillaEditorView::updateLineScroll);
     connect(m_doc.get(), &ScintillaDocument::stateChanged, this, [this]() {
         updateLineNumberMargin();
@@ -112,12 +134,11 @@ void ScintillaEditorView::initializeView(bool attachNewDocument) {
     updateLineNumberMargin();
 
     // 共享文档的每个视图都收到同一条修改通知，仅主视图推进文档版本。
-    if (attachNewDocument)
-        connect(this, &ScintillaEditBase::modified, this, &ScintillaEditorView::onScintillaModified);
+    connect(this, &ScintillaEditBase::modified, this, &ScintillaEditorView::onScintillaModified);
     connect(this, &ScintillaEditBase::resized, this, &ScintillaEditorView::scheduleSearchHighlight);
     connect(this, &ScintillaEditBase::updateUi, this, &ScintillaEditorView::onScintillaUpdateUi);
     connect(this, &ScintillaEditBase::savePointChanged, this, [this](bool) {
-        if (!m_processingImeEvent) emit documentStateChanged();
+        if (!m_doc->m_processingImeEvent && !m_doc->isBatchEditing()) emit documentStateChanged();
     });
     connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, &ScintillaEditorView::applyTheme);
 }
@@ -155,8 +176,10 @@ void ScintillaEditorView::applyVisualStyling() {
 void ScintillaEditorView::applyLanguage(bool force) {
     auto language = m_doc->usesLongLineMode() ? TextLanguage::PlainText : m_doc->effectiveLanguage();
     if (!force && m_appliedLanguage == language) return;
-    if (language!=TextLanguage::PlainText && !m_doc->ensureStyleStorage()) language=TextLanguage::PlainText;
-    SyntaxHighlighter::applyLexer(*this, language);
+    if (m_primary) {
+        if (language!=TextLanguage::PlainText && !m_doc->ensureStyleStorage()) language=TextLanguage::PlainText;
+        SyntaxHighlighter::applyLexer(*this, language);
+    }
     m_appliedLanguage = language;
     // 恢复默认配色，避免上一个语言的同编号样式遗留。
     applyVisualStyling();
@@ -268,19 +291,21 @@ void ScintillaEditorView::onScintillaModified(Scintilla::ModificationFlags type,
     const auto raw = static_cast<int>(type);
     if ((raw & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT)) != 0) {
         m_currentSearchMatch = {-1, -1};
-        clearSearchIndicators();
         if (m_ghost.isActive()) {
             clearGhostSuggestion();
         }
+        if (!m_primary) return;
+        clearSearchIndicators();
         emit textSpliced(position, (raw & SC_MOD_DELETETEXT) ? length : 0,
                          (raw & SC_MOD_INSERTTEXT) ? length : 0);
-        if (m_processingImeEvent) {
-            m_imeTextChanged = true;
+        if (m_doc->m_processingImeEvent) {
+            m_doc->m_imeTextChanged = true;
             return;
         }
         // 选区边界逐段跟踪，文档状态只在整组撤销或重做完成后刷新。
         if ((raw & SC_MULTISTEPUNDOREDO) && !(raw & SC_LASTSTEPINUNDOREDO)) return;
-        m_doc->notifyExternalTextModified();
+        if (raw & SC_MULTISTEPUNDOREDO) m_doc->notifyExternalTextModified();
+        else m_doc->notifyExternalTextModified(position, (raw & SC_MOD_INSERTTEXT) ? length : 0);
     }
 }
 
@@ -289,7 +314,7 @@ void ScintillaEditorView::onScintillaUpdateUi(Scintilla::Update updated) {
 
     const auto raw = static_cast<int>(updated);
     if (raw & SC_UPDATE_V_SCROLL) updateFileScroll();
-    if (raw & (SC_UPDATE_V_SCROLL|SC_UPDATE_H_SCROLL)) updateLineScroll();
+    if (raw & (SC_UPDATE_V_SCROLL|SC_UPDATE_H_SCROLL|SC_UPDATE_SELECTION)) updateLineScroll();
     if (raw & (SC_UPDATE_CONTENT | SC_UPDATE_V_SCROLL | SC_UPDATE_H_SCROLL)) scheduleSearchHighlight();
     if (raw & SC_UPDATE_SELECTION) refreshCurrentSearchMatch();
     if ((raw & (SC_UPDATE_SELECTION | SC_UPDATE_CONTENT)) != 0) {

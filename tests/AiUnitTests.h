@@ -8,8 +8,11 @@
 #include "ai/client/AiService.h"
 #include "ai/provider/OpenAiCompatibleProvider.h"
 #include "core/document/IDocument.h"
+#include "core/text/DiffEngine.h"
+#include "ui/theme/DiffHtmlRenderer.h"
 
 #include <QDir>
+#include <algorithm>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
@@ -58,6 +61,134 @@ private:
 class AiUnitTests : public QObject {
     Q_OBJECT
 private slots:
+    void test_diff_large_shared_middle_and_line_endings() {
+        const auto middle = QStringLiteral("相同内容\r\n").repeated(4200);
+        const auto diff = DiffEngine::compute("start\n" + middle + "end", "a\n" + middle + "b");
+        QVERIFY(std::any_of(diff.cbegin(), diff.cend(), [&](const auto& part) {
+            return part.kind == DiffSegment::Kind::Equal && part.text == middle;
+        }));
+        QString left, right;
+        DiffHtmlRenderer::renderSideBySide("a b\r\nc", "a b\nc", {}, left, right);
+        QCOMPARE(left.count("<br/>"), 1);
+        QCOMPARE(right.count("<br/>"), 1);
+        QVERIFY(left.contains("a b"));
+        QVERIFY(!right.contains("&nbsp;"));
+        // 枚举短字符串，逐个检查差异可还原两侧且编辑距离最小。
+        for (int x = 1; x < 64; ++x) {
+            for (int y = 1; y < 64; ++y) {
+                const auto a = QString::number(x, 2).mid(1);
+                const auto b = QString::number(y, 2).mid(1);
+                int cost[6][6]{};
+                for (int i = 0; i <= a.size(); ++i) {
+                    for (int j = 0; j <= b.size(); ++j) {
+                        if (!i || !j) cost[i][j] = i + j;
+                        else if (a[i - 1] == b[j - 1]) cost[i][j] = cost[i - 1][j - 1];
+                        else cost[i][j] = 1 + std::min(cost[i - 1][j], cost[i][j - 1]);
+                    }
+                }
+                QString from, to;
+                qsizetype edits = 0;
+                for (const auto& part : DiffEngine::compute(a, b)) {
+                    if (part.kind != DiffSegment::Kind::Insert) from += part.text;
+                    if (part.kind != DiffSegment::Kind::Delete) to += part.text;
+                    if (part.kind != DiffSegment::Kind::Equal) edits += part.text.size();
+                }
+                QCOMPARE(from, a);
+                QCOMPARE(to, b);
+                QCOMPARE(edits, cost[a.size()][b.size()]);
+            }
+        }
+    }
+
+    void test_model_grants_and_unavailable_ciphertext() {
+        QTemporaryDir dir;
+        const auto path = dir.filePath("settings.json");
+        AiSettings s;
+        s.enabled = true;
+        s.grantInlineContextAuthorization();
+        s.autoInline = true;
+        s.automaticEndpoint = s.inlineAuthorizedEndpoint;
+        s.automaticModel = s.inlineAuthorizedModel;
+        s.automaticBefore = s.inlineContextBeforeChars;
+        s.automaticAfter = s.inlineContextAfterChars;
+        s.persistApiKeyEncrypted = true;
+        s.unavailableProtectedKeys.insert(s.automaticEndpoint, "unavailable-data");
+        QVERIFY(AiSettingsStore::save(s, path));
+        auto loaded = AiSettingsStore::load(path);
+        QVERIFY(loaded.automaticAllowed());
+        loaded.model += "-other";
+        QVERIFY(!loaded.isInlineContextAuthorizationValid());
+        QVERIFY(!loaded.automaticAllowed());
+        loaded.grantInlineContextAuthorization();
+        QVERIFY(!loaded.automaticAllowed());
+        loaded.inlineAuthorizedModel.clear();
+        QVERIFY(AiSettingsStore::save(loaded, path));
+        const auto saved = AiSettingsStore::load(path);
+        QVERIFY(!saved.inlineContextAuthorized);
+        QVERIFY(!saved.autoInline);
+        QCOMPARE(saved.unavailableProtectedKeys, s.unavailableProtectedKeys);
+        QVERIFY(saved.apiKey.isEmpty());
+    }
+
+    void test_limit_current_line_and_chat_history() {
+        FakeDocument doc(QByteArray(AiRequestSnapshot::maxSelectionBytes + 1, 'a'));
+        doc.m_sel = {0, 2, 2};
+        AiTemplate tpl;
+        tpl.userPromptTemplate = "{{selection}}|{{current_line}}";
+        auto snap = AiRequestBuilder::buildSelectionSnapshot({}, tpl, doc, ExtraField::None);
+        QVERIFY(snap.currentLineUnavailable);
+        QVERIFY(snap.currentLinePreview.isEmpty());
+        QVERIFY(snap.validationError.isEmpty());
+        QCOMPARE(snap.messages.constLast().content, "aa|");
+        AiRequestBuilder::setSelectionExtras(snap, tpl, ExtraField::CurrentLine);
+        QVERIFY(!snap.validationError.isEmpty());
+        QVERIFY(snap.messages.isEmpty());
+        AiRequestBuilder::setSelectionExtras(snap, tpl, ExtraField::None);
+        QVERIFY(snap.validationError.isEmpty());
+        QCOMPARE(snap.messages.constLast().content, "aa|");
+        const QVector<ChatMessage> history(AiRequestSnapshot::maxChatMessages);
+        QVERIFY(!AiRequestBuilder::buildChatSnapshot({}, history, "?", nullptr, false).validationError.isEmpty());
+    }
+
+    void test_invalid_headers_and_response_integrity() {
+        MockAiServer server;
+        QVERIFY(server.start());
+        AiService service;
+        AiSettings settings;
+        settings.enabled = true;
+        settings.endpointUrl = server.endpointUrl();
+        settings.apiKey = "invalid\r\nTest: header";
+        AiRequestSnapshot snap;
+        snap.endpointUrl = settings.endpointUrl;
+        OpenAiCompatibleProvider provider;
+        QVERIFY(!provider.buildNetworkRequest(snap, settings, true).hasRawHeader("Authorization"));
+        auto* badKey = service.createSession(snap, settings, true);
+        QSignalSpy failure(badKey, &AiRequestSession::failed);
+        QVERIFY(!badKey->start());
+        QCOMPARE(failure.count(), 1);
+        QCOMPARE(server.capturedCount(), 0);
+        settings.apiKey = "unit-test-value";
+        server.setRawResponse("HTTP/1.1 500 Error\r\nConnection: close\r\n\r\nunit-test-value");
+        auto* echoed = service.createSession(snap, settings, true);
+        QSignalSpy httpError(echoed, &AiRequestSession::failed);
+        QVERIFY(echoed->start());
+        QTRY_COMPARE(httpError.size(), 1);
+        QVERIFY(!httpError.at(0)[2].toString().contains(settings.apiKey));
+        AiStreamChunk parsed;
+        QString message;
+        QVERIFY(!provider.parseSseDataPayload(R"({"choices":[{"delta":{"content":"a\u0000b"}}]})", parsed));
+        QVERIFY(!provider.parseNonStreamBody(
+            R"({"choices":[{"message":{"content":"abc\u0000"},"finish_reason":"stop"}]})", message));
+        server.setRawResponse("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                              "data: {\"choices\":[\r\n: note\r\ndata: {\"delta\":{\"content\":\"ok\"}}]}\r\n\r\n"
+                              "data: [DONE]\r\n\r\n");
+        auto* multiline = service.createSession(snap, settings, true);
+        QSignalSpy completed(multiline, &AiRequestSession::finished);
+        QVERIFY(multiline->start());
+        QTRY_COMPARE(completed.count(), 1);
+        QCOMPARE(completed.at(0)[1].toString(), "ok");
+    }
+
     // Regression for Bug #2: DPAPI-protected API key must persist across subsequent setting toggles!
     void test_ai_settings_dpapi_key_preserved_across_toggle() {
         QTemporaryDir tempDir;
@@ -68,6 +199,10 @@ private slots:
         initial.enabled = true;
         initial.apiKey = QStringLiteral("sk-test-secret-key-12345");
         initial.persistApiKeyEncrypted = true;
+#ifndef _WIN32
+        QVERIFY(!AiSettingsStore::save(initial, cfgPath));
+        return;
+#endif
         QVERIFY(AiSettingsStore::save(initial, cfgPath));
 
         AiSettings loaded1 = AiSettingsStore::load(cfgPath);
@@ -359,6 +494,10 @@ private slots:
         s.setApiKeyForEndpoint(epA, QStringLiteral("sk-KEY-A-ONLY"));
         s.setApiKeyForEndpoint(epB, QStringLiteral("sk-KEY-B-ONLY"));
         s.persistApiKeyEncrypted = true;
+#ifndef _WIN32
+        QVERIFY(!AiSettingsStore::save(s, cfgPath));
+        return;
+#endif
         QVERIFY(AiSettingsStore::save(s, cfgPath));
 
         const AiSettings loaded = AiSettingsStore::load(cfgPath);

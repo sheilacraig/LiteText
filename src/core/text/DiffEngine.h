@@ -12,8 +12,7 @@ struct DiffSegment {
     QString text;
 };
 
-// Pure data diff engine (grapheme-level LCS for short/medium CJK text, line-level fallback for large blocks).
-// Rendering (HTML/CSS/colors) intentionally lives in the UI layer (DiffHtmlRenderer).
+// 短文本按字素簇比较，长文本按行比较。返回内容片段，由界面层着色。
 class DiffEngine {
 public:
     // 若 stop 在计算期间被置为 true，会尽快中止并返回空列表 {}；调用方应自行检查 *stop 以区分“空输入”与“已取消”。

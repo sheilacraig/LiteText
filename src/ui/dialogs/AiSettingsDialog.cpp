@@ -1,4 +1,6 @@
 #include "AiSettingsDialog.h"
+#include "ai/AiSettings.h"
+#include "core/platform/CredentialProtector.h"
 #include "ui/icons/AppIcons.h"
 #include "ui/theme/ThemeManager.h"
 
@@ -49,7 +51,11 @@ AiSettingsDialog::AiSettingsDialog(const AiSettings& current, QWidget* parent)
     m_rememberKeyCheck = new QCheckBox(
         QStringLiteral("使用 Windows 加密记住各服务 API Key 到本机用户目录（不勾选则仅内存保留）"), srvBox);
     // Preserve prior user opt-in so reopening settings never silently wipes their stored DPAPI key (Bug #2 fix!)
-    m_rememberKeyCheck->setChecked(current.persistApiKeyEncrypted);
+    m_rememberKeyCheck->setChecked(current.persistApiKeyEncrypted && CredentialProtector::isSupported());
+    if (!CredentialProtector::isSupported()) {
+        m_rememberKeyCheck->setEnabled(false);
+        m_rememberKeyCheck->setText(tr("当前平台不支持加密保存，密钥仅在本次运行中使用"));
+    }
 
     m_modelEdit = new QLineEdit(current.model, srvBox);
     m_modelEdit->setPlaceholderText(QStringLiteral("例如：gpt-4o-mini / qwen2.5-7b-instruct"));
@@ -64,6 +70,14 @@ AiSettingsDialog::AiSettingsDialog(const AiSettings& current, QWidget* parent)
     m_alwaysPreviewCheck->setChecked(current.alwaysPreviewBeforeSend);
 
     form->addRow(QStringLiteral("服务地址："), m_endpointEdit);
+    auto* warning = new QLabel(tr("该 HTTP 服务会明文传输 API Key 和正文，建议改用 HTTPS。"), srvBox);
+    warning->setObjectName("remoteHttpWarning");
+    warning->setWordWrap(true);
+    form->addRow(QString(), warning);
+    warning->setVisible(usesRemoteHttp(current.endpointUrl));
+    connect(m_endpointEdit, &QLineEdit::textChanged, warning, [warning](const QString& url) {
+        warning->setVisible(usesRemoteHttp(url));
+    });
     form->addRow(QStringLiteral("API Key："), m_apiKeyEdit);
     form->addRow(QString(), m_rememberKeyCheck);
     form->addRow(QStringLiteral("模型名称："), m_modelEdit);
@@ -113,6 +127,13 @@ AiSettingsDialog::AiSettingsDialog(const AiSettings& current, QWidget* parent)
     root->addWidget(inlineBox);
 
     connect(m_endpointEdit, &QLineEdit::textChanged, this, &AiSettingsDialog::onEndpointTextChanged);
+    connect(m_endpointEdit, &QLineEdit::editingFinished, this, [this] {
+        if (m_pendingApiKey && !m_activeEndpointKey.isEmpty()) onApiKeyTextChanged(m_apiKeyEdit->text());
+    });
+    connect(m_modelEdit, &QLineEdit::textChanged, this, [this] {
+        m_inlineAuthCheck->setChecked(false);
+        updateInlineAuthHint();
+    });
     connect(m_apiKeyEdit, &QLineEdit::textChanged, this, &AiSettingsDialog::onApiKeyTextChanged);
     connect(m_beforeCharsSpin, qOverload<int>(&QSpinBox::valueChanged), this, &AiSettingsDialog::updateInlineAuthHint);
     connect(m_afterCharsSpin, qOverload<int>(&QSpinBox::valueChanged), this, &AiSettingsDialog::updateInlineAuthHint);
@@ -140,12 +161,17 @@ bool AiSettingsDialog::isInlineAuthChecked() const { return m_inlineAuthCheck->i
 void AiSettingsDialog::setInlineAuthChecked(bool checked) { m_inlineAuthCheck->setChecked(checked); }
 
 void AiSettingsDialog::onApiKeyTextChanged(const QString& text) {
-    if (m_updatingKeyField || m_activeEndpointKey.isEmpty()) return;
+    if (m_updatingKeyField) return;
     const QString trimmed = text.trimmed();
+    m_pendingApiKey = m_activeEndpointKey.isEmpty() && !trimmed.isEmpty();
+    if (m_activeEndpointKey.isEmpty()) return;
     if (trimmed.isEmpty()) {
         m_endpointKeys.remove(m_activeEndpointKey);
     } else {
         m_endpointKeys.insert(m_activeEndpointKey, trimmed);
+        m_initial.unavailableKeyEndpoints.removeAll(m_activeEndpointKey);
+        m_initial.unavailableProtectedKeys.remove(m_activeEndpointKey);
+        updateInlineAuthHint();
     }
 }
 
@@ -154,9 +180,12 @@ void AiSettingsDialog::onEndpointTextChanged() {
     if (newKey != m_activeEndpointKey) {
         // Isolate API key per service endpoint: NEVER carry old endpoint's key into a new endpoint!
         m_activeEndpointKey = newKey;
-        m_updatingKeyField = true;
-        m_apiKeyEdit->setText(m_endpointKeys.value(m_activeEndpointKey));
-        m_updatingKeyField = false;
+        // 地址尚未完整时输入的密钥，待地址编辑结束再绑定，避免落入中间拼写的域名。
+        if (!m_pendingApiKey) {
+            m_updatingKeyField = true;
+            m_apiKeyEdit->setText(m_endpointKeys.value(m_activeEndpointKey));
+            m_updatingKeyField = false;
+        }
 
         // Revoke cursor-context authorization automatically whenever endpoint changes;
         // user must explicitly re-check to authorize sending context to the new service.
@@ -170,13 +199,13 @@ void AiSettingsDialog::updateInlineAuthHint() {
         ? tr("原密钥无法验证服务地址，请重新输入密钥") : tr("密钥按服务地址独立保存"));
     const QString curNorm = AiSettings::normalizeEndpointKey(m_endpointEdit->text());
     const QString authNorm = AiSettings::normalizeEndpointKey(m_initial.inlineAuthorizedEndpoint);
-    const bool endpointChanged = (curNorm != authNorm);
+    const bool endpointChanged = curNorm != authNorm || m_modelEdit->text().trimmed() != m_initial.inlineAuthorizedModel;
     const bool rangeExpanded = m_beforeCharsSpin->value() > m_authorizedBefore ||
                                m_afterCharsSpin->value() > m_authorizedAfter;
     if (rangeExpanded) m_inlineAuthCheck->setChecked(false);
     if (!m_inlineAuthCheck->isChecked() && (endpointChanged || rangeExpanded) && m_initial.inlineContextAuthorized) {
         m_inlineAuthHint->setText(QStringLiteral(
-            "安全提示：服务地址已变更或上下文范围扩大，已自动取消原光标上下文授权；如需授权新服务，请手动重新勾选。"));
+            "服务地址或模型已变更，或上下文范围已扩大。原授权已取消，请确认后重新勾选。"));
     } else {
         m_inlineAuthHint->setText(QStringLiteral("提示：可改键避开中文输入法冲突。建议仅在按下快捷键时发送光标附近的有限文本。"));
     }
@@ -184,14 +213,19 @@ void AiSettingsDialog::updateInlineAuthHint() {
 
 void AiSettingsDialog::accept() {
     const auto endpoint = m_endpointEdit->text().trimmed();
-    const bool required = m_enabledCheck->isChecked() || m_inlineAuthCheck->isChecked();
+    if (!AiSettings::validApiKey(m_apiKeyEdit->text())) {
+        m_apiKeyEdit->setFocus();
+        QMessageBox::warning(this, tr("密钥无效"), tr("API Key 中不能包含换行或空字符。"));
+        return;
+    }
+    const bool required = m_enabledCheck->isChecked() || m_inlineAuthCheck->isChecked() || m_pendingApiKey;
     if (required || !endpoint.isEmpty()) {
         if (AiSettings::normalizeEndpointKey(endpoint).isEmpty()) {
             m_endpointEdit->setFocus();
             QMessageBox::warning(this, tr("服务地址无效"), tr("请填写完整的 HTTP 或 HTTPS 地址，不能包含用户信息或片段。"));
             return;
         }
-        if (required && m_modelEdit->text().trimmed().isEmpty()) {
+        if (m_modelEdit->text().trimmed().isEmpty()) {
             m_modelEdit->setFocus();
             QMessageBox::warning(this, tr("模型名称为空"), tr("请填写模型名称。"));
             return;
@@ -207,17 +241,17 @@ AiSettings AiSettingsDialog::resultSettings() const {
     s.endpointApiKeys = m_endpointKeys;
     const QString normEp = AiSettings::normalizeEndpointKey(s.endpointUrl);
     const QString curKey = m_apiKeyEdit->text().trimmed();
-    if (!normEp.isEmpty()) {
-        if (curKey.isEmpty()) {
-            s.endpointApiKeys.remove(normEp);
-        } else {
-            s.endpointApiKeys.insert(normEp, curKey);
-        }
-    }
-    s.apiKey = curKey;
+    s.apiKey.clear();
+    s.setApiKeyForEndpoint(s.endpointUrl, curKey);
     s.apiKeyBoundEndpoint = normEp;
     s.persistApiKeyEncrypted = m_rememberKeyCheck->isChecked();
+    if (!s.persistApiKeyEncrypted) {
+        s.unavailableKeyEndpoints.clear();
+        s.unavailableProtectedKeys.clear();
+    }
     s.model = m_modelEdit->text().trimmed();
+    if (s.model != m_initial.model.trimmed() || normEp != AiSettings::normalizeEndpointKey(m_initial.endpointUrl))
+        s.autoInline = false;
     s.timeoutMs = m_timeoutSpin->value();
     const QString seq = m_shortcutEdit->keySequence().toString(QKeySequence::PortableText);
     s.inlineShortcut = seq.isEmpty() ? QStringLiteral("Ctrl+Space") : seq;

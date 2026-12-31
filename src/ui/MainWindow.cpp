@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "core/io/FileIO.h"
 #include "WorkspaceController.h"
 #include "ui/ai/AiSidebar.h"
 #include "app/AiController.h"
@@ -46,6 +47,7 @@ MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent, DraftSession
     connectDocumentSignals();
     connectAiSignals();
     m_workspace = new WorkspaceController(this, loadPersistedSettings);
+    m_commands->syncAiSettingsState(m_ai->settings());
 
     int restored = 0;
     if (loadPersistedSettings && m_appSettings.draftAutoSaveEnabled) {
@@ -73,12 +75,25 @@ MainWindow::~MainWindow() {
     m_ai->cancelAllRequests();
     delete m_aiSidebar;
     m_aiSidebar = nullptr;
+    m_findBar->setTargetView(nullptr);
+    // 先在控制器仍存活时析构视图，末次标注写入可能同步发出状态信号。
+    while (m_tabs->count()) {
+        auto* page = m_tabs->widget(0);
+        m_tabs->removeTab(0);
+        delete page;
+    }
     delete m_fileOpen;
+    m_fileOpen = nullptr;
     delete m_workspace;
+    m_workspace = nullptr;
     delete m_tools;
+    m_tools = nullptr;
     delete m_ai;
+    m_ai = nullptr;
     delete m_drafts;
+    m_drafts = nullptr;
     delete m_docs;
+    m_docs = nullptr;
 }
 
 void MainWindow::buildWorkspace() {
@@ -141,7 +156,15 @@ void MainWindow::connectDocumentSignals() {
     });
     connect(m_extChangeBanner, &ExternalChangeBanner::reloadRequested, this, [this]() {
         m_findBar->cancelReplacement();
+        m_tools->cancelTextJob();
         m_docs->reloadCurrentFromDisk(true);
+    });
+    connect(m_extChangeBanner, &ExternalChangeBanner::ignoreRequested, this, [this]() {
+        if (const auto* active = currentView(); active && active->document()) {
+            auto* doc = active->document();
+            m_ignoredChanges.insert(doc->docId(), FileIO::queryDiskMeta(doc->filePath()));
+        }
+        m_extChangeBanner->hide();
     });
     connect(m_tabs, &QTabWidget::tabCloseRequested, this, [this](int idx) {
         closeTab(idx, true);
@@ -156,6 +179,9 @@ void MainWindow::connectDocumentSignals() {
         syncAllUiState();
     });
 
+    m_docs->setReloadHandler([this](const QString& path, const FileLimits& limits, uint64_t id, uint64_t version) {
+        m_fileOpen->enqueue(path, true, limits, id, version);
+    });
     m_docs->setDraftSaveDeferrer([this](std::function<void()> operation) {
         return m_drafts->deferUntilIdle(std::move(operation));
     });
@@ -185,6 +211,7 @@ void MainWindow::connectDocumentSignals() {
         m_drafts->onDocumentSaved(oldDraftId, savedPath);
     });
     connect(m_docs, &DocumentManager::documentClosed, this, [this](uint64_t docId, const QString& draftId) {
+        m_ignoredChanges.remove(docId);
         m_ai->onDocumentClosed(docId);
         m_drafts->onDocumentClosed(draftId);
     });
@@ -193,6 +220,12 @@ void MainWindow::connectDocumentSignals() {
     });
     connect(m_docs, &DocumentManager::uiSyncRequested, this, &MainWindow::syncAllUiState);
     connect(m_drafts, &DraftSessionController::draftsFlushed, this, &MainWindow::syncAllUiState);
+    connect(m_drafts, &DraftSessionController::cleanupFailed, this, [this] {
+        statusBar()->showMessage(tr("正式文件已保存，旧草稿清理失败，稍后将重试。"), 10000);
+    });
+    connect(m_drafts, &DraftSessionController::directorySwitchFinished, this, [this](bool ok) {
+        if (!ok) statusBar()->showMessage(tr("新草稿目录写入失败，继续使用原目录。"), 10000);
+    });
     connect(m_drafts, &DraftSessionController::manifestBackedUp, this, [this](const QString& path) {
         statusBar()->showMessage(tr("旧草稿清单损坏或版本不兼容，正文已保留。清单备份在 %1").arg(path), 15000);
     });
@@ -220,8 +253,6 @@ void MainWindow::setAppSettings(const AppSettings& settings, bool persist) {
 
     ThemeManager::instance().setThemeById(m_appSettings.themeId);
     m_commands->syncThemeState(m_appSettings.themeId);
-    m_docs->setAppSettings(m_appSettings);
-    if (auto* split = m_tools->secondView()) split->applyEditorPreferences(m_appSettings);
 
     if (m_mainToolBar) {
         m_mainToolBar->setToolButtonStyle(
@@ -229,10 +260,24 @@ void MainWindow::setAppSettings(const AppSettings& settings, bool persist) {
     }
     m_commands->syncToolbarLabelsState(m_appSettings.showToolbarLabels);
     m_drafts->reconfigure(previous, m_appSettings);
+    if (m_drafts->switchingDirectory()) {
+        const auto destination = m_appSettings.customDraftDir;
+        m_appSettings.customDraftDir = previous.customDraftDir;
+        m_drafts->setDirectoryCommitter([this, destination, persist] {
+            auto updated = m_appSettings;
+            updated.customDraftDir = destination;
+            if (persist && !AppSettingsStore::save(updated)) return false;
+            m_appSettings = updated;
+            m_docs->setAppSettings(updated);
+            return true;
+        });
+    }
+    m_docs->setAppSettings(m_appSettings);
+    if (auto* split = m_tools->secondView()) split->applyEditorPreferences(m_appSettings);
     m_workspace->schedule();
 
-    if (persist) {
-        AppSettingsStore::save(m_appSettings);
+    if (persist && !AppSettingsStore::save(m_appSettings)) {
+        statusBar()->showMessage(tr("设置已应用，但未能保存到磁盘。"), 5000);
     }
     syncAllUiState();
 }

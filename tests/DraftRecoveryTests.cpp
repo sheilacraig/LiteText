@@ -2,6 +2,7 @@
 #include "ui/MainWindow.h"
 #include "core/document/IEditorView.h"
 #include "app/DocumentManager.h"
+#include "app/DraftSessionController.h"
 #include "core/storage/DraftStore.h"
 #include <QFile>
 #include <QTemporaryDir>
@@ -238,9 +239,14 @@ void IntegrationTests::test_draft_save_as_own_path_survives_manifest_retry() {
     HANDLE lock = CreateFileW(store.sessionFilePath().toStdWString().c_str(), GENERIC_READ,
                               FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     QVERIFY(lock != INVALID_HANDLE_VALUE);
+    QSignalSpy failed(win.draftController(), &DraftSessionController::cleanupFailed);
     const bool saved = saveAndWait(win, [&]() { return win.saveDocumentAs(view, path, false); });
+    // 清单仍被占用时，关窗不能把未完成的清理当作成功。
+    const bool closed = saved && closeWindow(win);
     CloseHandle(lock);
     QVERIFY(saved);
+    QVERIFY(!failed.isEmpty());
+    QVERIFY(!closed);
     QVERIFY(flushDrafts(win));
     QVERIFY(store.loadSession().drafts.isEmpty());
     QFile file(path);

@@ -6,6 +6,7 @@
 #include <QTemporaryDir>
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <vector>
 #include <cmath>
@@ -16,10 +17,26 @@ using namespace largefile;
 
 namespace {
 
-bool readBinRecord(TempInput& f, QByteArray& out, bool& ioError) {
+// 行长上限为 64 MiB，临时记录长度的高两位可保存换行类型。
+enum class Ending : quint32 { None, Lf, Cr, CrLf };
+
+Ending endingOf(QByteArrayView eol) {
+    if (eol.isEmpty()) return Ending::None;
+    if (eol.size() == 2) return Ending::CrLf;
+    return eol[0] == '\r' ? Ending::Cr : Ending::Lf;
+}
+
+void appendEnding(QByteArray& buf, Ending eol) {
+    if (eol == Ending::Cr || eol == Ending::CrLf) buf += '\r';
+    if (eol == Ending::Lf || eol == Ending::CrLf) buf += '\n';
+}
+
+bool readBinRecord(TempInput& f, QByteArray& out, Ending& ending, bool& ioError) {
     quint32 len = 0;
     const qint64 gotLen = f.read(reinterpret_cast<char*>(&len), sizeof(len));
     if (gotLen == 0 && f.complete()) return false;
+    ending = Ending(len >> 30);
+    len &= 0x3fffffff;
     if (gotLen != sizeof(len) || qint64(len) > kMaxLineBytes) {
         ioError = true;
         return false;
@@ -33,21 +50,23 @@ bool readBinRecord(TempInput& f, QByteArray& out, bool& ioError) {
     return true;
 }
 
-bool writeBinRecord(QFile& f, QByteArrayView data) {
-    const quint32 len = quint32(data.size());
-    return f.write(reinterpret_cast<const char*>(&len), sizeof(len)) == sizeof(len) &&
-           (len == 0 || f.write(data.constData(), qint64(len)) == qint64(len));
+bool writeBinRecord(QFile& f, QByteArrayView data, Ending ending) {
+    const quint32 header = quint32(data.size()) | (quint32(ending) << 30);
+    return f.write(reinterpret_cast<const char*>(&header), sizeof(header)) == sizeof(header) &&
+           (data.isEmpty() || f.write(data.data(), data.size()) == data.size());
 }
 
 struct SortKey {
     QByteArray raw;
     double num = 0.0;
     bool numValid = false;
+    Ending ending = Ending::None;
     QString folded;
 };
 
-SortKey makeSortKey(QByteArray raw, const ExternalSortOptions& opts) {
+SortKey makeSortKey(QByteArray raw, Ending ending, const ExternalSortOptions& opts) {
     SortKey k;
+    k.ending = ending;
     k.raw = std::move(raw);
     if (opts.numeric) {
         bool ok = false;
@@ -102,8 +121,9 @@ bool mergeRuns(const QVector<TempChunk>& runFiles, int start, int end, const Ext
             return false;
         }
         QByteArray rec;
+        Ending ending;
         bool ioErr = false;
-        if (readBinRecord(*f, rec, ioErr)) heap.push({r - start, makeSortKey(std::move(rec), options)});
+        if (readBinRecord(*f, rec, ending, ioErr)) heap.push({r - start, makeSortKey(std::move(rec), ending, options)});
         if (ioErr) {
             res.error = QStringLiteral("临时排序分块数据损坏或读取失败。");
             return false;
@@ -117,16 +137,17 @@ bool mergeRuns(const QVector<TempChunk>& runFiles, int start, int end, const Ext
         HeapItem top = heap.top();
         heap.pop();
         if (!options.unique || !hasPrev || compareKeys(prevKey, top.key, options) != 0) {
-            if (!writeRecord(top.key.raw)) return false;
+            if (!writeRecord(top.key)) return false;
             if (options.unique) {
                 prevKey = std::move(top.key);
                 hasPrev = true;
             }
         }
         QByteArray nextRec;
+        Ending ending;
         bool ioErr = false;
-        if (readBinRecord(*inputs[size_t(top.idx)], nextRec, ioErr))
-            heap.push({top.idx, makeSortKey(std::move(nextRec), options)});
+        if (readBinRecord(*inputs[size_t(top.idx)], nextRec, ending, ioErr))
+            heap.push({top.idx, makeSortKey(std::move(nextRec), ending, options)});
         if (ioErr) {
             res.error = QStringLiteral("临时排序分块数据损坏或读取失败。");
             return false;
@@ -169,9 +190,9 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
     }
 
     QTemporaryDir tempDir(QDir(tempBase).filePath(QStringLiteral("litetext_sort_XXXXXX")));
-    QByteArray defaultEol = "\n";
-    bool seenEol = false;
+    std::optional<SortKey> lastKey;
     bool hadTrailingEol = false;
+    qint64 emptyRows = 0;
 
     std::vector<SortKey> run;
     qint64 largestRecord = 1;
@@ -193,6 +214,11 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
             }
             run.swap(deduped);
         }
+        if (!run.empty()) {
+            const int order = lastKey ? compareKeys(*lastKey, run.back(), options) : -1;
+            // 等价键去重时保留首次出现的行，否则最后一条才是最终输出的末行。
+            if (order < 0 || (order == 0 && !options.unique)) lastKey = run.back();
+        }
     };
 
     auto spillRun = [&]() -> bool {
@@ -210,7 +236,7 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
         }
         for (const auto& k : run) {
             if (stop) { res.error = QStringLiteral("已取消"); return false; }
-            if (!writeBinRecord(out, k.raw)) {
+            if (!writeBinRecord(out, k.raw, k.ending)) {
                 res.error = QStringLiteral("写入临时排序分块失败：%1").arg(out.errorString());
                 return false;
             }
@@ -227,12 +253,9 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
 
     const bool readOk = streamLines(file, stop, res.error, onProgress, [&](const LineView& lv) {
         ++res.inputLines;
-        if (!seenEol && !lv.eol.isEmpty()) {
-            defaultEol = lv.eol.toByteArray();
-            seenEol = true;
-        }
         hadTrailingEol = !lv.eol.isEmpty();
-        SortKey k = makeSortKey(lv.body.toByteArray(), options);
+        if (lv.body.isEmpty() && (!options.unique || emptyRows == 0)) ++emptyRows;
+        SortKey k = makeSortKey(lv.body.toByteArray(), endingOf(lv.eol), options);
         const qint64 recordBytes = k.raw.size() + k.folded.size() * 2 + qint64(sizeof(SortKey));
         largestRecord = std::max(largestRecord, recordBytes);
         runBytes += recordBytes;
@@ -241,6 +264,21 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
         return true;
     });
     if (!readOk) return res;
+
+    // 延后一行输出分隔符。原末行移到中间时借用新末行的换行，保持末尾无换行。
+    Ending pending = Ending::None;
+    auto appendRow = [&](QByteArray& buf, const SortKey& key) {
+        auto ending = key.ending == Ending::None ? lastKey->ending : key.ending;
+        // 仅当空行两侧分隔符都会写出时才交换，避免拼成单个 CRLF 或改写末行前的 CR。
+        if (key.raw.isEmpty()) {
+            const bool writeEnding = --emptyRows > 0 || hadTrailingEol || !lastKey->raw.isEmpty();
+            if (writeEnding && pending == Ending::Cr && ending == Ending::Lf) std::swap(ending, pending);
+        }
+        appendEnding(buf, pending);
+        buf.append(key.raw);
+        pending = ending;
+        ++res.outputLines;
+    };
 
     // 全部数据在单个内存批次内：零临时文件直接写出。
     if (runFiles.isEmpty()) {
@@ -256,12 +294,10 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
             };
             for (size_t i = 0; i < run.size(); ++i) {
                 if (stop) { res.error = QStringLiteral("已取消"); return false; }
-                if (i > 0) buf.append(defaultEol);
-                buf.append(run[i].raw);
-                ++res.outputLines;
+                appendRow(buf, run[i]);
                 if (buf.size() >= 256 * 1024 && !flush()) return false;
             }
-            if (!run.empty() && hadTrailingEol) buf.append(defaultEol);
+            if (hadTrailingEol) appendEnding(buf, pending);
             return flush();
         });
         if (saved.error != SaveError::None || !res.error.isEmpty()) {
@@ -291,8 +327,8 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
                 res.error = QStringLiteral("无法创建中间归并文件：%1").arg(merged.errorString());
                 return res;
             }
-            const bool ok = mergeRuns(runFiles, start, end, options, stop, res, [&](const QByteArray& raw) {
-                if (writeBinRecord(merged, raw)) return true;
+            const bool ok = mergeRuns(runFiles, start, end, options, stop, res, [&](const SortKey& key) {
+                if (writeBinRecord(merged, key.raw, key.ending)) return true;
                 res.error = QStringLiteral("写入中间归并文件失败。");
                 return false;
             });
@@ -320,10 +356,8 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
             outBuf.clear();
             return ok;
         };
-        const bool ok = mergeRuns(runFiles, 0, int(runFiles.size()), options, stop, res, [&](const QByteArray& raw) {
-            if (res.outputLines > 0) outBuf.append(defaultEol);
-            outBuf.append(raw);
-            ++res.outputLines;
+        const bool ok = mergeRuns(runFiles, 0, int(runFiles.size()), options, stop, res, [&](const SortKey& key) {
+            appendRow(outBuf, key);
             return outBuf.size() < 256 * 1024 || flush();
         });
         if (!ok) return false;
@@ -331,7 +365,7 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
             res.error = QStringLiteral("排序前后行数不一致，已取消输出。");
             return false;
         }
-        if (res.outputLines > 0 && hadTrailingEol) outBuf.append(defaultEol);
+        if (hadTrailingEol) appendEnding(outBuf, pending);
         return flush();
     });
     if (saved.error != SaveError::None || !res.error.isEmpty()) {

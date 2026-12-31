@@ -7,7 +7,7 @@
 
 namespace litetext {
 
-void ScintillaEditorView::hideLineScroll() {
+void ScintillaEditorView::hideLineScroll(bool preserveWidth) {
     if (m_lineStop) *m_lineStop=true;
     m_lineDelay.stop();
     m_lineProbe=m_lineStart=m_lineEnd=-1;
@@ -17,7 +17,7 @@ void ScintillaEditorView::hideLineScroll() {
     setViewportMargins(0,0,viewportMargins().right(),0);
     send(SCI_SETHSCROLLBAR,1);
     updateFileScroll();
-    send(SCI_SETSCROLLWIDTH,200);
+    if (!preserveWidth) send(SCI_SETSCROLLWIDTH,200);
 }
 
 void ScintillaEditorView::updateLineScroll() {
@@ -27,8 +27,9 @@ void ScintillaEditorView::updateLineScroll() {
     const auto first=send(SCI_GETFIRSTVISIBLELINE);
     const auto rows=std::max<qint64>(1,send(SCI_LINESONSCREEN));
     const auto count=m_doc->lineCount();
-    const bool head=first==0 && m_doc->startsMidLine();
     const bool tail=first+rows>=count && m_doc->endsMidLine();
+    const bool head=first==0 && m_doc->startsMidLine() &&
+        (!tail || count==1 || send(SCI_LINEFROMPOSITION,send(SCI_GETCURRENTPOS))!=count-1);
     if (!head && !tail) {
         // 离开超长行后恢复行首，避免普通行整体落在可见区域左侧。
         if (m_lineScroll && !m_lineScroll->isHidden() && m_doc->selection().isEmpty())
@@ -102,6 +103,8 @@ void ScintillaEditorView::updateLineScroll() {
 void ScintillaEditorView::scrollLongLine() {
     m_lineDelay.stop();
     if (!m_doc->isPaged() || m_doc->isBatchEditing() || m_lineStart<0 || !m_lineScroll->maximum()) return;
+    if (!hasFocus()) setFocus(Qt::MouseFocusReason);
+    m_doc->setActiveView(this);
     const auto target=m_lineStart+qRound64(double(m_lineScroll->value())*m_lineScrollSpan/m_lineScroll->maximum());
     const auto start=m_doc->pageStart(), end=start+m_doc->byteLength();
     if (target>=start && (target+4096<end || end>=m_lineEnd)) {
@@ -127,6 +130,8 @@ void ScintillaEditorView::alignLongLine(qint64 position) {
     const auto textWidth=std::max<qint64>(1,viewport()->width()-x0-send(SCI_GETXOFFSET)-8);
     send(SCI_SETSCROLLWIDTH,std::max<qint64>(200,width+8));
     send(SCI_SETXOFFSET,std::min<qint64>(x,std::max<qint64>(0,width-textWidth)));
+    // 同一行已完整装入新页。改回原生滚动条，但保留刚刚定位的横向位置。
+    if (m_lineStart>=base && m_lineEnd<=base+m_doc->byteLength()) hideLineScroll(true);
     viewport()->update();
 }
 } // namespace litetext

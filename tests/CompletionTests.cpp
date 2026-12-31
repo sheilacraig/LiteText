@@ -13,6 +13,7 @@
 #include <QPushButton>
 #include <QFile>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QtTest/QtTest>
 
 namespace litetext {
@@ -69,6 +70,7 @@ void PhaseTwoTests::completionAndHistory() {
     v->clearGhostSuggestion();
     s.autoInline=true;
     s.automaticEndpoint=s.inlineAuthorizedEndpoint;
+    s.automaticModel=s.inlineAuthorizedModel;
     s.automaticBefore=s.inlineContextBeforeChars;
     s.automaticAfter=s.inlineContextAfterChars;
     s.inlineSuffixes="*";
@@ -94,14 +96,25 @@ void PhaseTwoTests::completionAndHistory() {
     chat.setSettings(s);
     auto* manage=chat.findChild<QPushButton*>("manageChats");
     QVERIFY(manage);
-    QTimer::singleShot(30,&chat,[&] {
-        auto* dlg=chat.findChild<QDialog*>();
-        if (!dlg) return;
+    auto editChat = [&](auto edit) {
+        QTimer poll;
+        bool handled = false;
+        connect(&poll, &QTimer::timeout, &chat, [&] {
+            auto* dlg = chat.findChild<QDialog*>();
+            if (!dlg || !dlg->isVisible()) return;
+            poll.stop();
+            edit(dlg);
+            handled = true;
+            dlg->accept();
+        });
+        poll.start(10);
+        manage->click();
+        return handled;
+    };
+    QVERIFY(editChat([](QDialog* dlg) {
         dlg->findChild<QLineEdit*>("chatModel")->setText("special");
         dlg->findChild<QDoubleSpinBox*>("chatTemperature")->setValue(0.5);
-        dlg->accept();
-    });
-    manage->click();
+    }));
     chat.sendChatMessage("hello",false);
     QTRY_COMPARE(chat.chatHistory().size(),2);
     const auto payload=QJsonDocument::fromJson(server.capturedRequests().last().body).object();
@@ -109,13 +122,14 @@ void PhaseTwoTests::completionAndHistory() {
     QCOMPARE(payload.value("temperature").toDouble(),0.5);
     QVERIFY(QMetaObject::invokeMethod(&chat,"onNewChatClicked"));
     QVERIFY(chat.chatHistory().isEmpty());
-    QTimer::singleShot(30,&chat,[&] {
-        auto* dlg=chat.findChild<QDialog*>();
-        if (!dlg) return;
-        dlg->findChild<QListWidget*>()->setCurrentRow(1);
-        dlg->accept();
-    });
-    manage->click();
+    QVERIFY(editChat([](QDialog* dlg) {
+        auto* list = dlg->findChild<QListWidget*>();
+        list->setCurrentRow(1);
+        dlg->findChild<QLineEdit*>("chatModel")->setText("changed");
+        list->setCurrentRow(0);
+        list->setCurrentRow(1);
+    }));
+    QCOMPARE(chat.activeModel(), QString("changed"));
     QCOMPARE(chat.chatHistory().size(),2);
     s.endpointUrl="http://127.0.0.1:1";
     chat.setSettings(s);

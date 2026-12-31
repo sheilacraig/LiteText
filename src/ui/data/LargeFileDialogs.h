@@ -12,7 +12,7 @@ QString formatBytes(qint64 bytes);
 bool parseByteAmount(const QString& raw, qint64& out);
 std::shared_ptr<const PagedFile> resolveSourceFile(MainWindow* w, const QString& path, QString& err);
 bool confirmOutput(MainWindow* w, QWidget* dialog, const QString& path);
-bool runWithProgress(MainWindow* w,
+bool runWithProgress(QWidget* parent,
                      const QString& title,
                      const QString& label,
                      std::function<ExternalOpResult(const std::atomic<bool>&, const LargeFileOps::Progress&)> work,

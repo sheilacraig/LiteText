@@ -12,11 +12,17 @@
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QSet>
 #include <QUuid>
 #include <QVBoxLayout>
 #include <algorithm>
 
 namespace litetext {
+namespace {
+bool hasToolbarAction(const QString& id) {
+    return id == "proofread" || id == "rewrite" || id == "translate";
+}
+}
 
 TemplateManagerDialog::TemplateManagerDialog(const QVector<AiTemplate>& templates, QWidget* parent)
     : QDialog(parent), m_templates(templates) {
@@ -71,12 +77,23 @@ TemplateManagerDialog::TemplateManagerDialog(const QVector<AiTemplate>& template
     buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
     connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
         syncCurrentFields();
+        QSet<QString> names;
         for (int i = 0; i < m_templates.size(); ++i) {
-            if (!m_templates[i].name.trimmed().isEmpty()) continue;
-            m_list->setCurrentRow(i);
-            m_nameEdit->setFocus();
-            QMessageBox::warning(this, tr("模板名称为空"), tr("请为模板填写名称后再保存。"));
-            return;
+            const auto& tpl = m_templates.at(i);
+            const auto name = tpl.name.trimmed().toCaseFolded();
+            if (name.isEmpty() || names.contains(name)) {
+                m_list->setCurrentRow(i);
+                m_nameEdit->setFocus();
+                QMessageBox::warning(this, tr("模板名称无效"), tr("请填写非空且不重复的模板名称。"));
+                return;
+            }
+            if (tpl.userPromptTemplate.trimmed().isEmpty()) {
+                m_list->setCurrentRow(i);
+                m_userEdit->setFocus();
+                QMessageBox::warning(this, tr("用户模板为空"), tr("请填写用户提示词。"));
+                return;
+            }
+            names.insert(name);
         }
         accept();
     });
@@ -124,7 +141,7 @@ void TemplateManagerDialog::onSelectionChanged(int row) {
     m_nameEdit->setEnabled(valid);
     m_systemEdit->setEnabled(valid);
     m_userEdit->setEnabled(valid);
-    m_deleteBtn->setEnabled(valid && m_templates.size() > 1);
+    m_deleteBtn->setEnabled(valid && m_templates.size() > 1 && !hasToolbarAction(m_templates.at(row).id));
     if (!valid) return;
 
     const auto& t = m_templates[row];
@@ -136,7 +153,9 @@ void TemplateManagerDialog::onSelectionChanged(int row) {
 void TemplateManagerDialog::onAddClicked() {
     syncCurrentFields();
     AiTemplate t;
-    t.id = QStringLiteral("custom_") + QUuid::createUuid().toString(QUuid::Id128).left(8);
+    do {
+        t.id = QStringLiteral("custom_") + QUuid::createUuid().toString(QUuid::Id128);
+    } while (std::any_of(m_templates.cbegin(), m_templates.cend(), [&](const auto& item) { return item.id == t.id; }));
     t.name = QStringLiteral("自定义模板");
     t.systemPrompt = QStringLiteral("请按要求处理给定文本。");
     t.userPromptTemplate = QStringLiteral("请处理以下选区：\n{{selection}}");
@@ -146,12 +165,15 @@ void TemplateManagerDialog::onAddClicked() {
 }
 
 void TemplateManagerDialog::onDeleteClicked() {
-    if (m_currentRow < 0 || m_currentRow >= m_templates.size() || m_templates.size() <= 1) return;
+    if (m_currentRow < 0 || m_currentRow >= m_templates.size() || m_templates.size() <= 1 ||
+        hasToolbarAction(m_templates.at(m_currentRow).id)) return;
     m_templates.removeAt(m_currentRow);
     reloadList(std::max(0, m_currentRow - 1));
 }
 
 void TemplateManagerDialog::onResetDefaultsClicked() {
+    if (QMessageBox::question(this, tr("恢复预置模板"), tr("将清除自定义模板及预置模板的修改，是否继续？"),
+                              QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
     m_templates = AiTemplateStore::defaultTemplates();
     reloadList(0);
 }

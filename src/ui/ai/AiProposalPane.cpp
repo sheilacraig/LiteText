@@ -19,6 +19,17 @@
 #include <QVBoxLayout>
 
 namespace litetext {
+namespace {
+constexpr qsizetype kMaxPreviewChars = 64 * 1024;
+constexpr qsizetype kMaxBreaks = 4096;
+constexpr qsizetype kMaxHtml = 512 * 1024;
+
+QString plainPreview(const QString& text) {
+    if (text.size() <= kMaxPreviewChars) return text;
+    const auto end = kMaxPreviewChars - (text.at(kMaxPreviewChars - 1).isHighSurrogate() ? 1 : 0);
+    return text.left(end) + QStringLiteral("\n…（仅显示开头，应用时将使用全文）");
+}
+}
 
 AiProposalPane::AiProposalPane(AiService* service, QWidget* parent)
     : QWidget(parent), m_service(service) {
@@ -90,7 +101,11 @@ AiProposalPane::AiProposalPane(AiService* service, QWidget* parent)
         if (m_proposal && (m_proposal->complete || m_proposal->failed)) renderDiff();
     });
 
-    connect(m_togglePreviewBtn, &QPushButton::toggled, m_snapshotPreviewBox, &QWidget::setVisible);
+    connect(m_togglePreviewBtn, &QPushButton::toggled, this, [this](bool visible) {
+        if (visible && m_snapshotPreviewBox->document()->isEmpty())
+            m_snapshotPreviewBox->setPlainText(m_lastSnapshotPreview);
+        m_snapshotPreviewBox->setVisible(visible);
+    });
     connect(m_replaceSelBtn, &QPushButton::clicked, this, [this]() {
         if (!m_proposal || !m_proposal->complete || m_proposal->failed || m_proposal->suggestedText.isEmpty()) return;
         emit applyReplaceSelectionRequested(
@@ -131,7 +146,7 @@ AiProposalPane::AiProposalPane(AiService* service, QWidget* parent)
         if (m_dirty) {
             m_dirty = false;
             if (m_proposal) {
-                m_suggView->setPlainText(m_proposal->suggestedText);
+                m_suggView->setPlainText(plainPreview(m_proposal->suggestedText));
             }
         }
     });
@@ -213,7 +228,8 @@ void AiProposalPane::startProposal(const AiRequestSnapshot& snapshot, const AiSe
 
     m_lastSnapshot = snapshot;
     m_lastSnapshotPreview = snapshot.buildHumanPreview();
-    m_snapshotPreviewBox->setPlainText(m_lastSnapshotPreview);
+    m_snapshotPreviewBox->clear();
+    if (m_togglePreviewBtn->isChecked()) m_snapshotPreviewBox->setPlainText(m_lastSnapshotPreview);
     m_togglePreviewBtn->setEnabled(true);
 
     AiDiffProposal prop;
@@ -226,8 +242,7 @@ void AiProposalPane::startProposal(const AiRequestSnapshot& snapshot, const AiSe
     m_proposal = prop;
 
     m_titleLabel->setText(QStringLiteral("正在执行「%1」...").arg(snapshot.templateName));
-    // Show clean original text during streaming; full LCS diff renders upon completion
-    m_origView->setPlainText(m_proposal->originalText);
+    m_origView->setPlainText(plainPreview(m_proposal->originalText));
     m_suggView->clear();
 
     m_session = m_service->createSession(snapshot, settings, true, this);
@@ -250,7 +265,9 @@ void AiProposalPane::onRetryClicked() {
 
 void AiProposalPane::onDeltaReceived(uint64_t requestId, const QString& delta) {
     if (!m_session || m_session->requestId() != requestId || !m_proposal) return;
+    const auto previousLength = m_proposal->suggestedText.size();
     m_proposal->suggestedText += delta;
+    if (previousLength > kMaxPreviewChars) return;
     m_dirty = true;
     if (!m_streamRenderTimer.isActive()) m_streamRenderTimer.start();
 }
@@ -308,12 +325,17 @@ void AiProposalPane::renderDiff() {
         return;
     }
     QString leftHtml, rightHtml;
-    DiffHtmlRenderer::renderSideBySide(
-        m_proposal->originalText,
-        m_proposal->suggestedText,
-        ThemeManager::instance().palette(),
-        leftHtml,
-        rightHtml);
+    const auto& original = m_proposal->originalText;
+    const auto& suggested = m_proposal->suggestedText;
+    if (original.size() <= kMaxPreviewChars && suggested.size() <= kMaxPreviewChars &&
+        original.count('\n') + original.count('\r') + suggested.count('\n') + suggested.count('\r') <= kMaxBreaks) {
+        DiffHtmlRenderer::renderSideBySide(original, suggested, ThemeManager::instance().palette(), leftHtml, rightHtml);
+    }
+    if (leftHtml.isEmpty() || rightHtml.isEmpty() || leftHtml.size() + rightHtml.size() > kMaxHtml) {
+        m_origView->setPlainText(plainPreview(original));
+        m_suggView->setPlainText(plainPreview(suggested));
+        return;
+    }
     m_origView->setHtml(leftHtml);
     m_suggView->setHtml(rightHtml);
 }
@@ -361,7 +383,8 @@ void AiProposalPane::refreshTargetStaleness() {
 }
 
 void AiProposalPane::updateActionButtons() {
-    const bool hasSuggText = m_proposal.has_value() && !m_proposal->suggestedText.isEmpty();
+    const bool hasSuggText = m_proposal.has_value() && m_proposal->complete && !m_proposal->failed &&
+                             !m_proposal->suggestedText.isEmpty();
     const bool targetMatches = m_proposal.has_value() &&
                                m_proposal->complete &&
                                !m_proposal->failed &&

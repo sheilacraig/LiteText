@@ -59,6 +59,7 @@ struct AiSettings {
     QString apiKey;               // Active endpoint's API key (never written to project files, logs, or exports)
     QString apiKeyBoundEndpoint;  // Normalized endpointUrl that apiKey belongs to (prevents cross-service leakage)
     QStringList unavailableKeyEndpoints;
+    QMap<QString, QString> unavailableProtectedKeys;
     QMap<QString, QString> endpointApiKeys; // Per-endpoint isolated API key store (normalized endpoint -> key)
     bool persistApiKeyEncrypted = false; // Tracks user opt-in so toggling other settings never wipes saved DPAPI key
     QString model = QStringLiteral("gpt-4o-mini");
@@ -72,11 +73,12 @@ struct AiSettings {
     QString inlineSkip = QStringLiteral("。！？；");
     QString inlineSuffixes = QStringLiteral("txt,md");
     QString automaticEndpoint = QString();
+    QString automaticModel;
     int automaticBefore = 0;
     int automaticAfter = 0;
     bool automaticAllowed() const {
         return autoInline && enabled && isInlineContextAuthorizationValid() &&
-            normalizeEndpointKey(endpointUrl)==automaticEndpoint &&
+            normalizeEndpointKey(endpointUrl)==automaticEndpoint && model.trimmed()==automaticModel &&
             inlineContextBeforeChars<=automaticBefore && inlineContextAfterChars<=automaticAfter;
     }
     bool inlineContextAuthorized = false;
@@ -85,6 +87,7 @@ struct AiSettings {
 
     // Snapshot of parameters when inline context was last authorized
     QString inlineAuthorizedEndpoint;
+    QString inlineAuthorizedModel;
     int inlineAuthorizedBeforeChars = 0;
     int inlineAuthorizedAfterChars = 0;
 
@@ -123,6 +126,10 @@ struct AiSettings {
         return {};
     }
 
+    static bool validApiKey(const QString& key) {
+        return !key.contains('\r') && !key.contains('\n') && !key.contains(QChar::Null);
+    }
+
     void setApiKeyForEndpoint(const QString& rawUrl, const QString& keyVal) {
         const QString norm = normalizeEndpointKey(rawUrl);
         if (norm.isEmpty()) return;
@@ -131,6 +138,8 @@ struct AiSettings {
             endpointApiKeys.remove(norm);
         } else {
             endpointApiKeys.insert(norm, trimmedKey);
+            unavailableKeyEndpoints.removeAll(norm);
+            unavailableProtectedKeys.remove(norm);
         }
         if (norm == normalizeEndpointKey(endpointUrl)) {
             apiKey = trimmedKey;
@@ -139,7 +148,8 @@ struct AiSettings {
     }
 
     bool isInlineContextAuthorizationValid() const {
-        if (!inlineContextAuthorized) return false;
+        if (!inlineContextAuthorized || inlineAuthorizedModel.isEmpty() ||
+            model.trimmed() != inlineAuthorizedModel) return false;
         const QString normCur = normalizeEndpointKey(endpointUrl);
         const QString normAuth = normalizeEndpointKey(inlineAuthorizedEndpoint);
         if (normCur.isEmpty() || normCur != normAuth) return false;
@@ -151,6 +161,7 @@ struct AiSettings {
     void grantInlineContextAuthorization() {
         inlineContextAuthorized = true;
         inlineAuthorizedEndpoint = normalizeEndpointKey(endpointUrl);
+        inlineAuthorizedModel = model.trimmed();
         inlineAuthorizedBeforeChars = inlineContextBeforeChars;
         inlineAuthorizedAfterChars = inlineContextAfterChars;
     }
@@ -158,8 +169,10 @@ struct AiSettings {
     void revokeInlineContextAuthorization() {
         autoInline = false;
         automaticEndpoint.clear();
+        automaticModel.clear();
         inlineContextAuthorized = false;
         inlineAuthorizedEndpoint.clear();
+        inlineAuthorizedModel.clear();
         inlineAuthorizedBeforeChars = 0;
         inlineAuthorizedAfterChars = 0;
     }
@@ -167,6 +180,8 @@ struct AiSettings {
 
 struct AiRequestSnapshot {
     static constexpr int64_t maxSelectionBytes = 4 * 1024 * 1024;
+    static constexpr qsizetype maxChatMessages = 128;
+    static constexpr qsizetype maxChatBytes = 8 * 1024 * 1024;
     QString validationError;
     bool webSearch = false;
     QString attachmentName;
@@ -194,6 +209,7 @@ struct AiRequestSnapshot {
     ExtraFieldFlags authorizedExtras = ExtraField::None;
 
     QString currentLinePreview;
+    bool currentLineUnavailable = false;
     QString filenamePreview;       // Strictly filename + extension only (no directory)
     QString cursorContextPreview;
     int cursorContextBeforeChars = 0;

@@ -13,6 +13,47 @@
 
 namespace litetext {
 
+void PhaseFourTests::sortMixedEndingsAndSplitEmptyInput() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto path = dir.filePath("mixed.txt");
+    const auto out = dir.filePath("sorted.txt");
+    std::atomic<bool> stop{false};
+    ExternalSortOptions options;
+    options.runBudgetBytes = 65536;
+    for (int length : {0, 65536}) {
+        const QByteArray pad(length, 'x');
+        for (bool trailing : {false, true}) {
+            const QByteArray tail = trailing ? "\n" : "";
+            const auto original = "b" + pad + "\r\nc\ra" + tail;
+            QVERIFY(writeBytes(path, original));
+            const auto sorted = LargeFileOps::sortExternal(PagedFile::open(path), out, options, stop);
+            QVERIFY2(sorted.ok, qPrintable(sorted.error));
+            QCOMPARE(readAll(out), (trailing ? "a\nb" : "a\rb") + pad + "\r\nc" + (trailing ? "\r" : ""));
+            QCOMPARE(readAll(path), original);
+        }
+    }
+    options.descending = true;
+    for (bool unique : {false, true}) {
+        options.unique = unique;
+        QVERIFY(writeBytes(path, "\na\rb"));
+        const auto sorted = LargeFileOps::sortExternal(PagedFile::open(path), out, options, stop);
+        QVERIFY2(sorted.ok, qPrintable(sorted.error));
+        QCOMPARE(readAll(out), QByteArray("b\na\r"));
+    }
+    SplitOptions parts;
+    parts.outputDir = dir.path();
+    for (const auto& bytes : {QByteArray{}, QByteArray::fromHex("efbbbf")}) {
+        QVERIFY(writeBytes(path, bytes));
+        parts.baseName = bytes.isEmpty() ? "empty" : "bom";
+        const auto result = LargeFileOps::splitFile(PagedFile::open(path), parts, stop);
+        QVERIFY2(result.ok, qPrintable(result.error));
+        QCOMPARE(result.outputFiles.size(), 1);
+        QVERIFY(QFile::exists(result.outputFiles.first()));
+        QCOMPARE(readAll(result.outputFiles.first()), bytes);
+    }
+}
+
 void PhaseFourTests::externalSortRejectsTruncatedChunk() {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
@@ -211,6 +252,16 @@ void PhaseFourTests::externalOrderPreservingDedupe() {
     // 严格顺序完全一致（不是排序后的顺序！）
     QCOMPARE(QString::fromUtf8(readAll(extOut)).split('\n', Qt::SkipEmptyParts), expected);
     QVERIFY(QDir(tmpParent).entryList(QDir::NoDotAndDotDot | QDir::AllEntries).isEmpty());
+
+    // 单条记录就超预算时，再分桶不会缩小它。直接外排并保留首次出现的文本。
+    const auto oversized = QByteArray(64 * 1024, 'x') + '\n';
+    QVERIFY(writeBytes(srcPath, oversized + oversized));
+    const auto fallback = LargeFileOps::dedupeExternal(PagedFile::open(srcPath), extOut, extOpts, stop);
+    QVERIFY2(fallback.ok, qPrintable(fallback.error));
+    QVERIFY(fallback.usedExternalBucketFallback);
+    QCOMPARE(fallback.subBucketSplits, 0);
+    QCOMPARE(readAll(extOut), oversized);
+    QVERIFY(QDir(tmpParent).isEmpty());
 }
 
 } // namespace litetext

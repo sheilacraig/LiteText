@@ -2,6 +2,8 @@
 #include "ScintillaEditorView.h"
 #include "ui/MainWindow.h"
 #include "app/AiController.h"
+#include "ai/AiSettings.h"
+#include <algorithm>
 #include <QCheckBox>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -56,17 +58,19 @@ void EditorTools::installAi(QMenu* ai) {
         s.inlineDelayMs=delay.value();
         s.inlineConfidence=confidence.value();
         s.inlineSkip=skip.text();
-        s.inlineSuffixes=types.text().toLower().remove(' ').remove('.');
+        s.inlineSuffixes=inlineExtensions(types.text()).join(',');
         if (s.autoInline) {
             QMessageBox prompt(QMessageBox::Question,tr("授权自动发送编辑内容"),
                 tr("开启 AI 后，允许自动向 %1（%2）发送光标前 %3 字、后 %4 字吗？\n文件类型  %5")
-                .arg(s.endpointUrl,s.model).arg(s.inlineContextBeforeChars).arg(s.inlineContextAfterChars).arg(s.inlineSuffixes),
+                .arg(s.endpointUrl, s.model, QString::number(s.inlineContextBeforeChars),
+                     QString::number(s.inlineContextAfterChars), s.inlineSuffixes),
                 QMessageBox::Yes|QMessageBox::No,m_window);
             prompt.setTextFormat(Qt::PlainText);
             prompt.setDefaultButton(QMessageBox::No);
             if (prompt.exec()!=QMessageBox::Yes || revision!=controller->settingsRevision()) return;
             s.grantInlineContextAuthorization();
             s.automaticEndpoint=s.inlineAuthorizedEndpoint;
+            s.automaticModel=s.inlineAuthorizedModel;
             s.automaticBefore=s.inlineContextBeforeChars;
             s.automaticAfter=s.inlineContextAfterChars;
         }
@@ -81,9 +85,11 @@ void EditorTools::armCompletion(ScintillaEditorView* v) {
     auto d=v->scintillaDocument();
     const auto caret=d->selectionGeometry().caretByte;
     const auto version=d->viewVersion();
-    const auto allowed=settings.inlineSuffixes.split(',',Qt::SkipEmptyParts);
-    const auto ext=QFileInfo(d->filePath()).suffix().toLower();
-    if (!allowed.contains("*") && !allowed.contains(ext)) return;
+    const auto allowed = inlineExtensions(settings.inlineSuffixes);
+    const auto fileName = QFileInfo(d->filePath()).fileName().toLower();
+    if (std::none_of(allowed.cbegin(), allowed.cend(), [&](const QString& ext) {
+            return ext == "*" || fileName.endsWith('.' + ext);
+        })) return;
     const auto start=std::max<int64_t>(0,caret-4);
     auto prev=QString::fromUtf8(d->readRange(start,caret-start));
     if (prev.isEmpty()) return;

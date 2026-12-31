@@ -76,6 +76,76 @@ void PhaseTwoTests::pageBoundaries() {
     QVERIFY(!blockFile.page(0).error.isEmpty());
 }
 
+void PhaseTwoTests::pagedNoOpAndSharedScroll() {
+    QTemporaryDir dir;
+    const auto previous=AppPaths::portableBaseDir();
+    AppPaths::setPortableBaseDir(dir.path());
+    const auto cleanup=qScopeGuard([&]{ AppPaths::setPortableBaseDir(previous); });
+    QFile file(dir.filePath("split.txt"));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    const auto source=QByteArray("line\n").repeated(120000);
+    QCOMPARE(file.write(source),source.size());
+    file.close();
+    FileLimits limits;
+    limits.forcePaged=true;
+    ScintillaEditorView left;
+    auto d=left.scintillaDocument();
+    bool ready=false;
+    connect(d.get(),&ScintillaDocument::backingDocumentReset,&left,[&] {
+        ready=d->isPaged() && d->filePath()==file.fileName() && d->totalBytes()==source.size();
+    });
+    QCOMPARE(left.loadFromFile(file.fileName(),limits).error,OpenError::None);
+    QVERIFY(ready);
+    d->setByteSelection(0,4);
+    d->applyMark(TextMarks::Bold);
+    const auto original=d->marks();
+    const auto diff=dir.filePath("empty.ltdiff");
+    QVERIFY(d->saveDiff(diff));
+    QVERIFY(d->loadDiff(diff));
+    QVERIFY(d->marks()==original);
+    d->setByteSelection(0,0);
+    d->insertUtf8AtCaret("x");
+    QVERIFY(d->replaceRange(0,1,"",d->contentVersion()));
+    ScintillaEditorView right(d);
+    left.show();
+    right.show();
+    QTRY_COMPARE(d->indexedLines(),120001);
+    auto* bar=right.findChild<QScrollBar*>("fileScroll");
+    QVERIFY(bar);
+    QTRY_VERIFY(bar->maximum()>=70000);
+    bar->setValue(70000);
+    QTRY_VERIFY(!d->pageMoving() && d->pageStart()>0);
+    QCOMPARE(right.send(SCI_GETFIRSTVISIBLELINE)+d->lineOffset(),70000);
+    QCOMPARE(left.send(SCI_GETFIRSTVISIBLELINE),right.send(SCI_GETFIRSTVISIBLELINE));
+    QCOMPARE(left.send(SCI_GETENDATLASTLINE),right.send(SCI_GETENDATLASTLINE));
+    QVERIFY(!d->isModified());
+    QVERIFY(d->marks()==original);
+    QVERIFY(!d->canUndo());
+}
+
+void PhaseTwoTests::horizontalScrollToWholeLine() {
+    QTemporaryDir dir;
+    QFile file(dir.filePath("horizontal.txt"));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    const auto source=QByteArray(200000,'x')+'\n'+QByteArray(100000,'y')+'\n';
+    QCOMPARE(file.write(source),source.size());
+    file.close();
+    FileLimits limits;
+    limits.forcePaged=true;
+    ScintillaEditorView view;
+    view.resize(900,500);
+    view.show();
+    QCOMPARE(view.loadFromFile(file.fileName(),limits).error,OpenError::None);
+    auto d=view.scintillaDocument();
+    QTRY_VERIFY(view.findChild<QScrollBar*>("lineScroll"));
+    auto* bar=view.findChild<QScrollBar*>("lineScroll");
+    QTRY_VERIFY(bar->maximum()>90000);
+    bar->setValue(80000);
+    QTRY_VERIFY(!d->pageMoving() && d->pageStart()==200001 && bar->isHidden());
+    QVERIFY(view.send(SCI_GETXOFFSET)>0);
+    QVERIFY(view.send(SCI_GETSCROLLWIDTH)>view.width());
+}
+
 void PhaseTwoTests::pagedLifecycle() {
     QTemporaryDir dir;
     const auto previous=AppPaths::portableBaseDir();

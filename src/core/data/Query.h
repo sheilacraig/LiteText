@@ -42,7 +42,10 @@ struct FilterCondition {
 };
 using CompiledFilter = QVector<QVector<FilterCondition>>;
 Source loadText(const QString& path, const std::atomic<bool>& stop);
+Source loadMatchingLines(const QString& path, const QString& literal, qsizetype maxBytes, const std::atomic<bool>& stop);
 QString expandReplacement(const QString& value, const QRegularExpressionMatch& match, QString& error);
+bool streamReplacement(const QString& value, const QRegularExpressionMatch& match, QString& error,
+                       const std::function<bool(QStringView)>& write);
 bool compileFilter(const Query& query, CompiledFilter& out, QString& error);
 bool matchFilter(QStringView line, const CompiledFilter& levels, bool any, QString& error);
 void indexHitOffsets(const QString& text, QVector<Hit>& hits, const std::atomic<bool>& stop);

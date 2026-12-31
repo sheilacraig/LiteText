@@ -42,6 +42,7 @@ private:
         QJsonObject state;
     };
     void installMenu();
+    void listIsolatedCopy(const QJsonObject& state);
     void recordRecent(const QString& path);
     void reopen();
     void setPinned(int index, bool value);
@@ -83,5 +84,6 @@ private:
     QAction* m_reopen = nullptr;
     QAction* m_pin = nullptr;
     QMenu* m_recentMenu = nullptr;
+    QMenu* m_isolatedMenu = nullptr;
 };
 } // namespace litetext

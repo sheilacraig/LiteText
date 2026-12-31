@@ -6,11 +6,15 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QRandomGenerator>
+#include <QScopeGuard>
+#include <QTemporaryFile>
+#include <QThread>
 
 #ifdef _WIN32
 #include <windows.h>
 #include <io.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #include <cstdio>
 #endif
@@ -70,8 +74,24 @@ SaveResult AtomicFileWriter::writeStream(const QString& targetPath,
         res.errorMessage = QStringLiteral("无法解析链接目标，已保留原链接。");
         return res;
     }
+#else
+    const QFileInfo original(targetPath);
+    const bool linked = original.isSymLink();
+    if (linked) {
+        destination = original.canonicalFilePath();
+        if (destination.isEmpty()) {
+            res.error = SaveError::WriteFailed;
+            res.errorMessage = QStringLiteral("无法解析链接目标，已保留原链接。");
+            return res;
+        }
+    }
 #endif
     const QFileInfo targetInfo(destination);
+    if (targetInfo.isDir()) {
+        res.error = SaveError::WriteFailed;
+        res.errorMessage = QStringLiteral("保存目标为目录，请指定文件名。");
+        return res;
+    }
     const QDir parentDir = targetInfo.dir();
     if (!parentDir.exists()) {
         if (createParentDirs) {
@@ -90,36 +110,40 @@ SaveResult AtomicFileWriter::writeStream(const QString& targetPath,
 #ifdef _WIN32
     const std::wstring targetW = windowsFilePath(destination);
     const DWORD attrs = linked ? targetData.dwFileAttributes : initialAttrs;
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        res.error = SaveError::WriteFailed;
+        res.errorMessage = QStringLiteral("保存目标为目录，请指定文件名。");
+        return res;
+    }
     if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY)) {
         res.error = SaveError::ReadOnlyTarget;
         res.errorMessage = QStringLiteral(
             "目标文件为只读状态，无法直接覆盖。原文件和当前未保存内容均已保留，可选择「另存为」。");
         return res;
     }
-#endif
-
-    const quint32 randVal = QRandomGenerator::global()->generate();
-    const QString tmpName = QStringLiteral(".litetext_tmp_%1_%2")
-        .arg(QCoreApplication::applicationPid())
-        .arg(randVal, 8, 16, QLatin1Char('0'));
-    const QString tmpPath = parentDir.filePath(tmpName);
-
-#ifdef _WIN32
-    const std::wstring tmpW = windowsFilePath(tmpPath);
-    HANDLE hFile = CreateFileW(
-        tmpW.c_str(),
-        GENERIC_WRITE,
-        0,
-        nullptr,
-        CREATE_NEW,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
+    QString tmpPath;
+    std::wstring tmpW;
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    DWORD createError = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        tmpPath = parentDir.absoluteFilePath(QStringLiteral(".litetext_tmp_%1_%2")
+            .arg(QCoreApplication::applicationPid())
+            .arg(QRandomGenerator::system()->generate64(), 16, 16, QLatin1Char('0')));
+        tmpW = windowsFilePath(tmpPath);
+        hFile = CreateFileW(tmpW.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hFile != INVALID_HANDLE_VALUE) break;
+        createError = GetLastError();
+        if (createError != ERROR_FILE_EXISTS && createError != ERROR_ALREADY_EXISTS) break;
+    }
     if (hFile == INVALID_HANDLE_VALUE) {
-        const DWORD err = GetLastError();
         res.error = SaveError::TempFileFailed;
-        res.errorMessage = QStringLiteral("无法在同目录创建临时文件：%1").arg(formatWin32Error(err));
+        res.errorMessage = QStringLiteral("无法在同目录创建临时文件：%1").arg(formatWin32Error(createError));
         return res;
     }
+    auto cleanup = qScopeGuard([&] {
+        if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
+        DeleteFileW(tmpW.c_str());
+    });
 
     auto writeAll = [&](const char* data, int len) -> bool {
         if (len < 0) return false;
@@ -153,9 +177,9 @@ SaveResult AtomicFileWriter::writeStream(const QString& targetPath,
     }
 
     CloseHandle(hFile);
+    hFile = INVALID_HANDLE_VALUE;
 
     if (!ok) {
-        DeleteFileW(tmpW.c_str());
         if (res.error == SaveError::None) {
             res.error = SaveError::Aborted;
             if (res.errorMessage.isEmpty()) res.errorMessage = QStringLiteral("写入已中止。");
@@ -163,57 +187,54 @@ SaveResult AtomicFileWriter::writeStream(const QString& targetPath,
         return res;
     }
 
-    // Re-validate external state right before atomic replace to close the streaming write window
-    if (preReplaceCheck && !preReplaceCheck(res)) {
-        DeleteFileW(tmpW.c_str());
-        return res;
-    }
-
-    const DWORD currentAttrs = GetFileAttributesW(targetW.c_str());
-    QString currentTarget;
-    if ((linked && (!readWindowsTarget(original, targetData, &currentTarget) || currentTarget != destination)) ||
-        redirectsWindowsPath(targetW, currentAttrs)) {
-        DeleteFileW(tmpW.c_str());
-        res.error = SaveError::ExternallyModified;
-        res.errorMessage = QStringLiteral("链接目标已变化或无法确认，已中止保存。");
-        return res;
-    }
-    if (currentAttrs != INVALID_FILE_ATTRIBUTES && (currentAttrs & FILE_ATTRIBUTE_READONLY)) {
-        DeleteFileW(tmpW.c_str());
-        res.error = SaveError::ReadOnlyTarget;
-        res.errorMessage = QStringLiteral(
-            "目标文件在写入期间变为只读状态，已中止覆盖并保留原文件。");
-        return res;
-    }
-
-    bool replaced = false;
-    DWORD replaceError = ERROR_SUCCESS;
-    if (currentAttrs != INVALID_FILE_ATTRIBUTES) {
-        replaced = ReplaceFileW(targetW.c_str(), tmpW.c_str(), nullptr,
-                                0, nullptr, nullptr) != 0;
-        if (!replaced) replaceError = GetLastError();
-        if (replaceError == ERROR_INVALID_FUNCTION || replaceError == ERROR_NOT_SUPPORTED ||
-            replaceError == ERROR_CALL_NOT_IMPLEMENTED) {
-            replaced = MoveFileExW(tmpW.c_str(), targetW.c_str(),
-                                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-            if (!replaced) replaceError = GetLastError();
+    for (unsigned attempt = 0; ; ++attempt) {
+        if (preReplaceCheck && !preReplaceCheck(res)) return res;
+        const DWORD currentAttrs = GetFileAttributesW(targetW.c_str());
+        QString currentTarget;
+        if ((linked && (!readWindowsTarget(original, targetData, &currentTarget) || currentTarget != destination)) ||
+            redirectsWindowsPath(targetW, currentAttrs) ||
+            (currentAttrs != INVALID_FILE_ATTRIBUTES && (currentAttrs & FILE_ATTRIBUTE_DIRECTORY))) {
+            res.error = SaveError::ExternallyModified;
+            res.errorMessage = QStringLiteral("目标已变为目录或链接目标已变化，已中止保存。");
+            return res;
         }
-    } else {
-        // 目标不存在时仅允许新建，避免覆盖校验后才出现的文件或链接。
-        replaced = MoveFileExW(tmpW.c_str(), targetW.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
-    }
-
-    if (!replaced) {
-        const DWORD err = replaceError == ERROR_SUCCESS ? GetLastError() : replaceError;
-        DeleteFileW(tmpW.c_str());
-        res.error = (err == ERROR_ACCESS_DENIED) ? SaveError::ReadOnlyTarget : SaveError::ReplaceFailed;
-        res.errorMessage = QStringLiteral("替换目标文件失败（原文件与未保存内容均已保留）：%1")
-            .arg(formatWin32Error(err));
+        if (currentAttrs != INVALID_FILE_ATTRIBUTES && (currentAttrs & FILE_ATTRIBUTE_READONLY)) {
+            res.error = SaveError::ReadOnlyTarget;
+            res.errorMessage = QStringLiteral("目标文件在写入期间变为只读状态，已中止覆盖。");
+            return res;
+        }
+        // ReplaceFileW 不支持写透标志，已在上方刷盘。不能忽略 ACL 合并错误。
+        if (currentAttrs == INVALID_FILE_ATTRIBUTES) {
+            if (MoveFileExW(tmpW.c_str(), targetW.c_str(), MOVEFILE_WRITE_THROUGH)) break;
+        } else if (ReplaceFileW(targetW.c_str(), tmpW.c_str(), nullptr, 0, nullptr, nullptr)) {
+            break;
+        }
+        DWORD err = GetLastError();
+        if (currentAttrs != INVALID_FILE_ATTRIBUTES &&
+            (err == ERROR_INVALID_FUNCTION || err == ERROR_NOT_SUPPORTED || err == ERROR_CALL_NOT_IMPLEMENTED)) {
+            if (MoveFileExW(tmpW.c_str(), targetW.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) break;
+            err = GetLastError();
+        }
+        if (err == ERROR_SHARING_VIOLATION && attempt < 3) {
+            QThread::msleep(10u << attempt);
+            continue;
+        }
+        res.error = SaveError::ReplaceFailed;
+        if (err == ERROR_UNABLE_TO_MOVE_REPLACEMENT || err == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) {
+            // 无备份模式下，原件可能已被删除或改名。不得覆盖后来出现的文件。
+            cleanup.dismiss();
+            if (MoveFileExW(tmpW.c_str(), targetW.c_str(), MOVEFILE_WRITE_THROUGH)) break;
+            res.errorMessage = QStringLiteral("替换文件失败，原路径可能已失效。请从以下临时文件恢复新内容：%1")
+                .arg(tmpPath);
+        } else {
+            res.errorMessage = QStringLiteral("替换目标文件失败：%1").arg(formatWin32Error(err));
+        }
         return res;
     }
+    cleanup.dismiss();
 #else
-    QFile tmpFile(tmpPath);
-    if (!tmpFile.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
+    QTemporaryFile tmpFile(parentDir.filePath(QStringLiteral(".litetext_tmp_XXXXXX")));
+    if (!tmpFile.open()) {
         res.error = SaveError::TempFileFailed;
         res.errorMessage = tmpFile.errorString();
         return res;
@@ -226,25 +247,39 @@ SaveResult AtomicFileWriter::writeStream(const QString& targetPath,
         }
         return true;
     };
+    const QString tmpPath = tmpFile.fileName();
     bool ok = provideChunks(writeAll);
     if (ok) ok = syncToDisk(tmpFile);
     tmpFile.close();
     if (!ok) {
-        QFile::remove(tmpPath);
         if (res.error == SaveError::None) {
             res.error = SaveError::Aborted;
             if (res.errorMessage.isEmpty()) res.errorMessage = QStringLiteral("写入已中止。");
         }
         return res;
     }
-    if (preReplaceCheck && !preReplaceCheck(res)) {
-        QFile::remove(tmpPath);
+    if (preReplaceCheck && !preReplaceCheck(res)) return res;
+    if ((linked && QFileInfo(targetPath).canonicalFilePath() != destination) || QFileInfo(destination).isSymLink()) {
+        res.error = SaveError::ExternallyModified;
+        res.errorMessage = QStringLiteral("链接目标已变化，已中止保存。");
         return res;
     }
+    const int dirFd = ::open(QFile::encodeName(parentDir.absolutePath()).constData(), O_RDONLY | O_DIRECTORY);
+    if (dirFd < 0) {
+        res.error = SaveError::ReplaceFailed;
+        res.errorMessage = QStringLiteral("无法打开目标目录进行同步。");
+        return res;
+    }
+    const auto closeDir = qScopeGuard([dirFd] { ::close(dirFd); });
     if (::rename(QFile::encodeName(tmpPath).constData(), QFile::encodeName(destination).constData()) != 0) {
-        QFile::remove(tmpPath);
         res.error = SaveError::ReplaceFailed;
         res.errorMessage = QStringLiteral("重命名临时文件失败。");
+        return res;
+    }
+    tmpFile.setAutoRemove(false);
+    if (::fsync(dirFd) != 0) {
+        res.error = SaveError::WriteFailed;
+        res.errorMessage = QStringLiteral("已替换文件，但同步目录失败，请检查磁盘。");
         return res;
     }
 #endif

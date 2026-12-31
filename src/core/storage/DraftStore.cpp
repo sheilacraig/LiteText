@@ -68,7 +68,14 @@ QString DraftStore::legacyDraftFilePath(const QString& draftId) const {
     return QDir(m_baseDir).filePath(draftId + QStringLiteral(".txt"));
 }
 
+bool DraftStore::validInstanceId(const QString& id) {
+    return id.size() == 16 && std::all_of(id.cbegin(), id.cend(), [](QChar c) {
+        return (c >= u'0' && c <= u'9') || (c >= u'a' && c <= u'f');
+    });
+}
+
 QString DraftStore::instanceLockPath(const QString& instId) const {
+    if (!validInstanceId(instId)) return {};
     return QDir(m_baseDir).filePath(QStringLiteral("litetext_inst_%1.lock").arg(instId));
 }
 
@@ -124,7 +131,8 @@ void DraftStore::releaseInstanceLockLocked() {
 }
 
 bool DraftStore::isInstanceActiveElsewhere(const QString& otherInstanceId) const {
-    if (otherInstanceId.isEmpty() || otherInstanceId == m_instanceId) {
+    if (!validInstanceId(otherInstanceId)) return true;
+    if (otherInstanceId == m_instanceId) {
         return false;
     }
 #ifdef _WIN32
@@ -153,6 +161,9 @@ bool DraftStore::isInstanceActiveElsewhere(const QString& otherInstanceId) const
 }
 
 bool DraftStore::isLiteTextV2Manifest(const QJsonObject& root) {
+    const auto instances = root.value(QStringLiteral("instances")).toObject();
+    for (auto it = instances.constBegin(); it != instances.constEnd(); ++it)
+        if (!validInstanceId(it.key())) return false;
     return root.value(QStringLiteral("app")).toString() == QStringLiteral("LiteText") &&
            root.value(QStringLiteral("schemaVersion")).toInt(-1) == 2 &&
            root.value(QStringLiteral("instances")).isObject();
@@ -312,6 +323,9 @@ bool DraftStore::releaseDraftOwnership(const QString& draftId, bool removeMarksI
     if (draftId.isEmpty()) return true;
     if (!validDraftId(draftId)) return false;
     std::lock_guard<std::mutex> lock(m_mutex);
+    // 初次暂存就失败时可能连目录都不存在，没有旧版正文或清单需要回收。
+    if (removeFileIfUnshared && !m_managedDraftIds.contains(draftId) && !QFileInfo::exists(sessionFilePath()))
+        return true;
     // 即使本次更新失败，下次刷新清单时也不能删除已转为正式文件的草稿。
     if (!removeFileIfUnshared) m_preservedFiles.insert(draftId);
 #ifdef _WIN32

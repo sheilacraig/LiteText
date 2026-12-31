@@ -12,7 +12,9 @@ namespace litetext::data {
 
 void SearchPanel::collectPaged() {
     if (!pagedTruncated && plan.mode != Mode::Regex) {
-        w->createNewTab("提取结果", output.toUtf8(), false);
+        const auto bytes = output.toUtf8();
+        if (bytes.size() > FileLimits::regularBytes) return status->setText("提取结果超出普通文档容量");
+        w->createNewTab("提取结果", bytes, false);
         return;
     }
     auto snap = pagedFile;
@@ -58,7 +60,9 @@ void SearchPanel::collectPaged() {
 void SearchPanel::collect() {
     if (!folder && pagedMode) return collectPaged();
     if (!folder && plan.mode != Mode::Regex) {
-        w->createNewTab("提取结果", output.toUtf8(), false);
+        const auto bytes = output.toUtf8();
+        if (bytes.size() > FileLimits::regularBytes) return status->setText("提取结果超出普通文档容量");
+        w->createNewTab("提取结果", bytes, false);
         return;
     }
     auto text = std::make_shared<QByteArray>();

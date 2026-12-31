@@ -1,6 +1,7 @@
 #include "PhaseThreeTests.h"
 #include "core/data/Query.h"
 #include "core/io/FileIO.h"
+#include "core/io/TextCodec.h"
 #include <QDir>
 #include <QFile>
 #include <QTemporaryDir>
@@ -70,7 +71,7 @@ void PhaseThreeTests::editSortFilterFill() {
     spec.columns = {1, 0};
     QCOMPARE(output(t, spec), QByteArray("b\ta\n9-2\t2\n8-5\t5"));
     QCOMPARE(Table::infer("one", "prefix-one"), "prefix-{value}");
-    for (const QString sample : {QStringLiteral("😀"), QStringLiteral("e\u0301"), QStringLiteral("👩‍💻")}) {
+    for (const auto& sample : {QStringLiteral("😀"), QStringLiteral("e\u0301"), QStringLiteral("👩‍💻")}) {
         for (const auto& src : {sample + "abc", "abc" + sample}) {
             Table unicode;
             QVERIFY(unicode.parse("value\n" + src.toUtf8(), ',', stop));
@@ -81,6 +82,14 @@ void PhaseThreeTests::editSortFilterFill() {
     }
     t.resetRows();
     QCOMPARE(t.cell(1, 1), "one");
+    QVERIFY(t.parse("id\n9007199254740993\n9007199254740992\n-9007199254740992\n-9007199254740993", ',', stop));
+    QVERIFY(t.sort(0, Sort::Numeric, false, "", stop));
+    QCOMPARE(t.order, (QVector<int>{4, 3, 2, 1}));
+    QVERIFY(t.parse("value\naaa\n" + QByteArray(100, 'a') + "!", ',', stop));
+    const auto before = t.order;
+    QVERIFY(!t.filter(0, QRegularExpression("(*LIMIT_MATCH=100)^(a+)+$"), false, stop));
+    QVERIFY(!t.error.isEmpty());
+    QCOMPARE(t.order, before);
 }
 
 void PhaseThreeTests::transformations() {
@@ -107,6 +116,50 @@ void PhaseThreeTests::transformations() {
     QVERIFY(t.parse("k,b\n01|x,2", ',', stop));
     s.transform = Transform::Split;
     QCOMPARE(output(t, s), QByteArray("k1,k2,b\n01,x,2"));
+    QVERIFY(t.parse("k,b\naaa,2", ',', stop));
+    s.argument = "aa";
+    QCOMPARE(output(t, s), QByteArray("k1,k2,b\n,a,2"));
+    s.transform = Transform::Transpose;
+    QVERIFY(t.parse("k,b\n,2", ',', stop));
+    QCOMPARE(output(t, s), QByteArray("k,\nb,2"));
+    t.order.fill(1, Table::maxFields);
+    QVERIFY(output(t, s).isEmpty());
+    s.transform = Transform::Split;
+    s.argument = "x";
+    QVERIFY(t.parse("k,b\n" + QByteArray(Table::maxFields - 1, 'x') + ",2", ',', stop));
+    QVERIFY(output(t, s).isEmpty());
+}
+
+void PhaseThreeTests::matchingLinesStream() {
+    QTemporaryDir dir;
+    const auto path = dir.filePath("filter.txt");
+    constexpr int chunk = FileIO::kStreamChunkSize;
+    constexpr int limit = 4 * 1024 * 1024;
+    const auto needle = QStringLiteral("[中].");
+    const auto hit = needle.toUtf8();
+    // 让 CRLF 和中文字符分别跨过读取边界，再跳过一条超过发送上限的未命中行。
+    QByteArray input = QByteArray(chunk - hit.size() - 2, 'a') + '\n' + hit + "\r\n";
+    input += QByteArray(chunk - 4, 'b') + '\n' + hit + '\r';
+    input += QByteArray(limit + chunk, 'c') + "\n中!\n" + hit;
+    QVERIFY(writeFile(path, input));
+    auto result = loadMatchingLines(path, needle, limit, stop);
+    QVERIFY2(result.error.isEmpty(), qPrintable(result.error));
+    QCOMPARE(result.text, needle + "\r\n" + needle + '\r' + needle);
+    QVERIFY(!loadMatchingLines(path, "aaa", 12, stop).error.isEmpty());
+    QVERIFY(!loadMatchingLines(path, needle, 2 * hit.size(), stop).error.isEmpty());
+    QVERIFY(!loadMatchingLines(path, "absent", limit, stop).error.isEmpty());
+    Stop cancelled{true};
+    QVERIFY(!loadMatchingLines(path, needle, limit, cancelled).error.isEmpty());
+    for (const auto& name : {"UTF-16LE", "GB18030"}) {
+        bool valid = false;
+        auto encoded = TextCodec::encode("skip\r\n" + needle + "\r结束", name, &valid);
+        QVERIFY(valid);
+        if (QString(name) == "UTF-16LE") encoded.prepend(QByteArray::fromHex("fffe"));
+        QVERIFY(writeFile(path, encoded));
+        result = loadMatchingLines(path, needle, limit, stop);
+        QVERIFY2(result.error.isEmpty(), qPrintable(result.error));
+        QCOMPARE(result.text, needle + '\r');
+    }
 }
 
 void PhaseThreeTests::queries() {
@@ -121,6 +174,10 @@ void PhaseThreeTests::queries() {
     QCOMPARE(plan.edits.first().start, 4);
     QCOMPARE(plan.edits.last().start, 11);
     QCOMPARE(plan.edits.last().bytes, QByteArray("34-词"));
+    std::atomic<bool> cancel{false};
+    plan.first = [&](Hit) { cancel = true; };
+    QVERIFY(!analyze("词12词34", q, cancel, 100, {}, &plan).error.isEmpty());
+    QVERIFY(plan.edits.isEmpty());
     QCOMPARE(r.count, 2);
     QCOMPARE(r.hits[1].line, 2);
     QCOMPARE(r.output, QStringLiteral("𠀀12-词\r\n词34"));
@@ -139,10 +196,13 @@ void PhaseThreeTests::queries() {
     q.pattern = "(";
     QVERIFY(!analyze("abc", q, stop).error.isEmpty());
     q.mode = Mode::Rules;
-    q.pattern = "a=>b\nb=>c";
+    q.pattern = "a=>b\r\nb=>c";
     QCOMPARE(analyze("a", q, stop).output, "c");
+    QVERIFY(!analyze("a", q, stop, 10, {0}).error.isEmpty());
+    q.pattern = "\r\n\r\n";
+    QVERIFY(!analyze("a", q, stop).error.isEmpty());
     q.mode = Mode::Filter;
-    q.pattern = "a\nb\n\n1";
+    q.pattern = "a\r\nb\r\n\r\n1";
     q.any = true;
     QCOMPARE(analyze("a1\nb2\nb1", q, stop).output, "a1\nb1");
     q.exclude = true;
@@ -151,6 +211,10 @@ void PhaseThreeTests::queries() {
     q.mode = Mode::Fuzzy;
     q.pattern = "world";
     QCOMPARE(analyze("hello worle\nother\n", q, stop).output, "hello worle\n");
+    q.pattern = "abc😀";
+    QCOMPARE(analyze("abc\nother\n", q, stop).output, "abc\n");
+    q.pattern = QString(257, 'a');
+    QVERIFY(!analyze("a", q, stop).error.isEmpty());
     q.mode = Mode::Frequency;
     q.pattern = "\\w+";
     QCOMPARE(analyze("x y x", q, stop).output, "2\tx\n1\ty\n");
@@ -175,6 +239,7 @@ void PhaseThreeTests::batchFiles() {
     scan();
     QCOMPARE(files.size(), 1);
     QCOMPARE(files.first().count, 2);
+    QCOMPARE(applyFile(files.first(), q, {0, 1}, stop), "无变更，跳过");
     QVERIFY(applyFile(files.first(), q, {0}, stop).isEmpty());
     QCOMPARE(loadText(path, stop).text, "id1\nnew2");
     scan();
@@ -202,6 +267,8 @@ void PhaseThreeTests::structured() {
     formatText("<a></b>", true, error);
     QVERIFY(!error.isEmpty());
     QCOMPARE(formatText("<a><b/>tail</a>", true, error), "<a><b/>tail</a>");
+    QCOMPARE(formatText("<a><!--说明--><b/></a>", true, error), "<a>\n  <!--说明-->\n  <b/>\n</a>");
+    QCOMPARE(formatText("<a><!--说明-->text</a>", true, error), "<a><!--说明-->text</a>");
     QCOMPARE(Table::encode({""}, ','), QByteArray("\"\""));
 }
 

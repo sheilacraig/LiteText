@@ -61,15 +61,19 @@ void ReplaceOrchestrator::start(IDocument* document, ISearchableDocument* search
         if (self && generation == m_generation) acceptPlan(*prepared);
         return;
     }
-    m_snapshot.haystack.reserve(std::max<int64_t>(0, scopeEnd - m_snapshot.scopeStartOffset));
     setPhase(Phase::Snapshotting);
     if (!self || generation != m_generation) return;
+    try {
+        m_snapshot.haystack.reserve(std::max<int64_t>(0, scopeEnd - m_snapshot.scopeStartOffset));
+    } catch (const std::bad_alloc&) {
+        return finish(false, tr("内存不足，无法读取完整选区。"));
+    }
     if (m_replacement) emit statusChanged(tr("正在查找替换位置…"));
     if (self && generation == m_generation) m_timer.start(0);
 }
 
 void ReplaceOrchestrator::requestCancellation() {
-    if (m_phase == Phase::RollingBack) return;
+    if (m_finishing || m_phase == Phase::RollingBack) return;
     if (m_phase == Phase::Applying) {
         QPointer<ReplaceOrchestrator> self(this);
         setPhase(Phase::RollingBack);
@@ -87,6 +91,8 @@ void ReplaceOrchestrator::cancel() {
 }
 
 void ReplaceOrchestrator::finish(bool commit, const QString& message, bool noMatches) {
+    if (m_finishing) return;
+    m_finishing = true;
     const bool replacing = isReplacing();
     const bool counting = m_phase != Phase::Idle && !replacing;
     const auto docId = m_docId;
@@ -108,13 +114,16 @@ void ReplaceOrchestrator::finish(bool commit, const QString& message, bool noMat
     m_searchable = nullptr;
     m_shift = 0;
     m_nextBlock = 0;
-    m_phase = Phase::Idle;
-    m_replacement = false;
+    // 恢复选区时会同步发出文档通知。保持应用状态，避免在回调中丢失原选区或再次结束替换。
     if (target) target->finishReplacement(commit, scope);
-    if (self && generation == m_generation) emit phaseChanged(Phase::Idle);
-    if (self && replacing) {
+    if (!self || generation != m_generation) return;
+    m_finishing = false;
+    m_replacement = false;
+    setPhase(Phase::Idle);
+    if (!self || generation != m_generation) return;
+    if (replacing) {
         emit replacementFinished(commit, count, growth, message, noMatches);
-    } else if (self && counting && !message.isEmpty()) {
+    } else if (counting && !message.isEmpty()) {
         MatchCountResult aborted;
         aborted.docId = docId;
         aborted.docVersion = version;
@@ -196,7 +205,8 @@ void ReplaceOrchestrator::advanceTask() {
 }
 
 void ReplaceOrchestrator::acceptPlan(const MatchCountResult& result) {
-    if (m_phase != Phase::Planning || result.cancelled || result.jobId != m_jobId) return;
+    if (m_phase != Phase::Planning || result.jobId != m_jobId) return;
+    if (result.cancelled) return finish(false, isReplacing() ? tr("已取消替换，正文未改动") : tr("已取消计数"));
     if (!targetIsCurrent()) {
         finish(false, isReplacing() ? tr("已取消替换，正文未改动") : tr("文档已变化，操作已停止"));
         return;
@@ -205,7 +215,7 @@ void ReplaceOrchestrator::acceptPlan(const MatchCountResult& result) {
     const auto generation = m_generation;
     if (!isReplacing()) {
         finish(false, {});
-        if (self) emit countFinished(result);
+        if (self && m_generation == generation + 1) emit countFinished(result);
         return;
     }
     if (!result.error.isEmpty()) {

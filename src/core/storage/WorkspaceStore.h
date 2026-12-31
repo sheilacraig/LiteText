@@ -1,16 +1,18 @@
 #pragma once
 
 #include <QJsonArray>
-#include <QLockFile>
+#include <memory>
 #include <QStringList>
 
 namespace litetext {
+class WorkspaceLock;
 
 // 窗口锁持续到后台写入结束。短期目录锁只保护清单的读改写。
 class WorkspaceStore {
 public:
     WorkspaceStore();
-    bool claim(QJsonArray& tabs, bool restore);
+    ~WorkspaceStore();
+    bool claim(QJsonArray& tabs, bool restore, QJsonArray* isolated = nullptr);
     bool commit(const QJsonArray& tabs, const QJsonArray& newlyQuarantined = {});
     QString directory() const { return m_dir; }
     QString recoveryPath(const QString& name) const;
@@ -22,7 +24,7 @@ public:
 private:
     const QString m_dir;
     const QString m_id;
-    QLockFile m_lease;
+    std::unique_ptr<WorkspaceLock> m_lease;
     bool m_claimed = false;
 };
 

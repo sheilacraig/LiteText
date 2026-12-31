@@ -6,6 +6,9 @@
 
 namespace litetext {
 
+bool usesRemoteHttp(const QString& url);
+QStringList inlineExtensions(const QString& patterns);
+
 class AiSettingsStore {
 public:
     static QString configFilePath();

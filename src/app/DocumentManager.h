@@ -27,6 +27,8 @@ public:
     void setUserInteraction(IUserInteraction* ui) { m_ui = ui; }
     using DraftSaveDeferrer = std::function<bool(std::function<void()>)>;
     void setDraftSaveDeferrer(DraftSaveDeferrer deferrer) { m_draftSaveDeferrer = std::move(deferrer); }
+    using ReloadHandler = std::function<void(const QString&, const FileLimits&, uint64_t, uint64_t)>;
+    void setReloadHandler(ReloadHandler handler) { m_reloadHandler = std::move(handler); }
     void setAppSettings(const AppSettings& settings);
     const AppSettings& appSettings() const { return m_appSettings; }
 
@@ -46,7 +48,9 @@ public:
                         bool interactive = true);
     bool isSaving() const { return m_saver.busy() || m_deferredSaveDocId != 0; }
     bool setSaveWriter(SaveController::Writer writer) { return m_saver.setWriter(std::move(writer)); }
-    void beginCloseAll() { m_closeDiscardedDocs.clear(); }
+    void beginCloseAll() { ++m_closeGeneration; m_closeAfterSave.reset(); m_closeDiscardedDocs.clear(); }
+    QStringList discardedDrafts() const;
+    void recordDraftWrite(uint64_t docId, const QString& path, const FileDiskMeta& meta);
     void cancelCloseAll() { m_closeDiscardedDocs.clear(); }
     bool closeTab(int index, bool interactive = true, bool draftAutoSaveActive = false);
     bool reloadCurrentFromDisk(bool interactive = true);
@@ -79,10 +83,13 @@ private slots:
 
 private:
     IUserInteraction* interaction(bool interactive) const;
+    void notifyReloaded(IEditorView* view);
     void watchFilePath(const QString& path);
     void unwatchFilePathIfUnused(const QString& path);
     bool savingDocument(uint64_t id) const { return m_savingDocId == id || m_deferredSaveDocId == id; }
     IEditorView* unchangedView(uint64_t id, uint64_t version) const;
+    bool isCurrentDocument(uint64_t id) const;
+    bool targetInUse(uint64_t id, const QString& path) const;
     bool saveView(IEditorView* view, bool interactive);
     bool requestSave(IEditorView* view, const QString& path, bool interactive, bool saveAs,
                      std::optional<FileDiskMeta> expectedMeta);
@@ -97,9 +104,13 @@ private:
     QFileSystemWatcher m_fileWatcher;
     int m_untitledCounter = 1;
     DraftSaveDeferrer m_draftSaveDeferrer;
+    ReloadHandler m_reloadHandler;
     SaveController m_saver;
     uint64_t m_savingDocId = 0;
     uint64_t m_deferredSaveDocId = 0;
+    QString m_saveTargetKey;
+    FileDiskMeta m_deferredExpected;
+    uint64_t m_closeGeneration = 0;
     struct PendingClose {
         uint64_t docId;
         bool interactive;

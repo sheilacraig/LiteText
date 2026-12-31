@@ -66,8 +66,51 @@ chinese_tw.TextDocument=LiteText 文本文档
 chinese_tw.TextDescription=使用 LiteText 打开和编辑纯文本文件。
 chinese_tw.SetDefault=打开 Windows 设置，将 LiteText 选为 .txt 文件的默认应用
 
+english.ScopeConflict=LiteText is already installed for a different user scope. Uninstall it before switching the installation scope.
+english.NewerVersion=A newer version of LiteText is already installed.
+chinese.ScopeConflict=已有其他安装范围的 LiteText，请先卸载旧版本再切换安装范围。
+chinese.NewerVersion=已安装更高版本的 LiteText，已阻止降级。
+chinese_tw.ScopeConflict=已有其他安装范围的 LiteText，请先卸载旧版本再切换安装范围。
+chinese_tw.NewerVersion=已安装更高版本的 LiteText，已阻止降级。
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[InstallDelete]
+; 仅同目录升级时清理旧版分发过且新包已移除的插件，保留其他文件。
+#if !FileExists(SourceDir + "\generic\qtuiotouchplugin.dll")
+Type: files; Name: "{app}\generic\qtuiotouchplugin.dll"; Check: IsUpgrade
+#endif
+#if !FileExists(SourceDir + "\iconengines\qsvgicon.dll")
+Type: files; Name: "{app}\iconengines\qsvgicon.dll"; Check: IsUpgrade
+#endif
+#if !FileExists(SourceDir + "\imageformats\qgif.dll")
+Type: files; Name: "{app}\imageformats\qgif.dll"; Check: IsUpgrade
+#endif
+#if !FileExists(SourceDir + "\imageformats\qico.dll")
+Type: files; Name: "{app}\imageformats\qico.dll"; Check: IsUpgrade
+#endif
+#if !FileExists(SourceDir + "\imageformats\qjpeg.dll")
+Type: files; Name: "{app}\imageformats\qjpeg.dll"; Check: IsUpgrade
+#endif
+#if !FileExists(SourceDir + "\imageformats\qsvg.dll")
+Type: files; Name: "{app}\imageformats\qsvg.dll"; Check: IsUpgrade
+#endif
+#if !FileExists(SourceDir + "\networkinformation\qnetworklistmanager.dll")
+Type: files; Name: "{app}\networkinformation\qnetworklistmanager.dll"; Check: IsUpgrade
+#endif
+#if !FileExists(SourceDir + "\platforms\qwindows.dll")
+Type: files; Name: "{app}\platforms\qwindows.dll"; Check: IsUpgrade
+#endif
+#if !FileExists(SourceDir + "\styles\qmodernwindowsstyle.dll")
+Type: files; Name: "{app}\styles\qmodernwindowsstyle.dll"; Check: IsUpgrade
+#endif
+#if !FileExists(SourceDir + "\tls\qcertonlybackend.dll")
+Type: files; Name: "{app}\tls\qcertonlybackend.dll"; Check: IsUpgrade
+#endif
+#if !FileExists(SourceDir + "\tls\qschannelbackend.dll")
+Type: files; Name: "{app}\tls\qschannelbackend.dll"; Check: IsUpgrade
+#endif
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -97,6 +140,43 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 Filename: "{code:DefaultAppsUri}"; Description: "{cm:SetDefault}"; Flags: nowait postinstall shellexec skipifsilent unchecked
 
 [Code]
+const
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E6B9C42-4F3A-4B61-9C2D-7A1E5F308D14}_is1';
+
+function IsUpgrade: Boolean;
+var
+  Location: String;
+begin
+  Result := RegQueryStringValue(HKA, UninstallKey, 'InstallLocation', Location) and
+    (CompareText(AddBackslash(Location), AddBackslash(ExpandConstant('{app}'))) = 0);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Existing, Incoming: Int64;
+  Location, IncomingText: String;
+begin
+  Result := '';
+  if (IsAdminInstallMode and RegKeyExists(HKCU, UninstallKey)) or
+     ((not IsAdminInstallMode) and RegKeyExists(HKLM, UninstallKey)) then
+  begin
+    Result := CustomMessage('ScopeConflict');
+    Exit;
+  end;
+  IncomingText := '{#MyAppVersion}';
+  if Pos('-', IncomingText) > 0 then
+    IncomingText := Copy(IncomingText, 1, Pos('-', IncomingText) - 1);
+  if not StrToVersion(IncomingText, Incoming) then
+    RaiseException('Invalid LiteText version');
+  if RegQueryStringValue(HKA, UninstallKey, 'InstallLocation', Location) and
+     GetPackedVersion(AddBackslash(Location) + '{#MyAppExeName}', Existing) and
+     (ComparePackedVersion(Existing, Incoming) > 0) then
+    Result := CustomMessage('NewerVersion');
+  if GetPackedVersion(ExpandConstant('{app}\{#MyAppExeName}'), Existing) and
+     (ComparePackedVersion(Existing, Incoming) > 0) then
+    Result := CustomMessage('NewerVersion');
+end;
+
 function DefaultAppsUri(Param: String): String;
 var
   Version: TWindowsVersion;

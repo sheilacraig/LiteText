@@ -148,6 +148,7 @@ bool ScintillaDocument::beginReplacement(uint64_t expectedVersion) {
         reinterpret_cast<Scintilla::IDocumentEditable*>(nativeDocPointer()));
     if (!native || native->TentativeActive()) return false;
     emit beforeContentMutated();
+    beginMarkBatch();
     m_replacing = m_batchEditing = true;
     m_hasReplacement = false;
     m_previousAnchor = m_view->send(SCI_GETANCHOR);
@@ -202,6 +203,8 @@ void ScintillaDocument::finishReplacement(bool commit, const SearchScope& scope)
 void ScintillaDocument::finishTextChange(bool commit, const SearchScope& scope, const EncodingInfo* format) {
     if (!m_view || !m_replacing) return;
     m_view->send(SCI_SETREADONLY, 0);
+    // 格式容器动作不产生正文插删通知，先记录正文结束的撤销编号。
+    if (commit) finishMarkBatch(true);
     if (m_hasReplacement) {
         if (commit && format) recordFormat(*format);
         if (commit && m_pages) m_pages->redo.clear();
@@ -223,6 +226,7 @@ void ScintillaDocument::finishTextChange(bool commit, const SearchScope& scope, 
             }
         }
     }
+    if (!commit) finishMarkBatch(false);
     refreshLongLineMode();
     m_replacing = m_batchEditing = false;
     if (m_markDirty) m_markTimer.start(0);
@@ -265,6 +269,7 @@ ReplaceAllResult ScintillaDocument::replaceAll(const QString& query, const QStri
         if (hitEnd > rangeEnd) break;
 
         if (!undoStarted) {
+            beginMarkBatch();
             beginUndoAction();
             undoStarted = true;
         }
@@ -285,6 +290,7 @@ ReplaceAllResult ScintillaDocument::replaceAll(const QString& query, const QStri
     }
 
     if (undoStarted) {
+        finishMarkBatch(true);
         endUndoAction();
         if (m_pages) m_pages->redo.clear();
         ++m_contentVersion;

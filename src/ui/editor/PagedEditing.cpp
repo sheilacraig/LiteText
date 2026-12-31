@@ -47,6 +47,12 @@ qint64 ScintillaDocument::indexedLines() const {
 }
 
 std::shared_ptr<const PagedFile> ScintillaDocument::pagedSnapshot() const {
+    bool changed=false;
+    return snapshotPage(changed);
+}
+
+std::shared_ptr<const PagedFile> ScintillaDocument::snapshotPage(bool& changed) const {
+    changed=false;
     if (!m_view || !m_pages) return {};
     auto snapshot = std::make_shared<PagedFile>(m_pages->file);
     if (m_view->send(SCI_GETMODIFY)) {
@@ -60,7 +66,8 @@ std::shared_ptr<const PagedFile> ScintillaDocument::pagedSnapshot() const {
         // 共同前后缀可能恰好停在多字节字符内部，差异段本身也必须是完整 UTF-8。
         while (first>0 && first<a.size() && (a.at(first)&0xc0)==0x80) --first;
         while (tail>0 && (a.at(a.size()-tail)&0xc0)==0x80) --tail;
-        if (first != a.size() || first != b.size())
+        changed = first != a.size() || first != b.size();
+        if (changed)
             snapshot->replace(m_pages->start + first, a.size()-first-tail, b.mid(first, b.size()-first-tail));
     }
     return snapshot;
@@ -134,9 +141,7 @@ void ScintillaDocument::showPage(const PagedFile::Page& page, bool navigation) {
     updatePageLineOffset();
     m_view->send(SCI_SETREADONLY, ro);
     // 超长行占满剩余窗口时，不能把当前窗口误作文件末尾，强制向前回滚一屏。
-    m_view->send(SCI_SETENDATLASTLINE,page.start+page.bytes.size()==totalBytes());
-    m_view->send(SCI_SETXOFFSET, 0);
-    m_view->send(SCI_SETFIRSTVISIBLELINE, 0);
+    emit pageLayoutChanged();
     if (!navigation) {
         emit stateChanged();
         emit selectionChanged();
@@ -145,10 +150,10 @@ void ScintillaDocument::showPage(const PagedFile::Page& page, bool navigation) {
 
 void ScintillaDocument::navigate(PageAction action, qint64 target, const QByteArray& needle,
                                   bool matchCase, qint64 lineStart, PagedFile::Match knownMatch) {
-    if (!m_pages || m_pages->saving || m_batchEditing || !m_view) return;
+    if (!m_pages || m_pages->saving || m_batchEditing || !m_view || isImeComposing()) return;
     cancelPageTask();
-    const auto snapshot = pagedSnapshot();
-    const bool changed = m_view->send(SCI_GETMODIFY);
+    bool changed=false;
+    const auto snapshot = snapshotPage(changed);
     const auto idx = changed ? PagedFile::Index{} : m_pages->index;
     const auto version = contentVersion();
     auto page = std::make_shared<PagedFile::Page>();
@@ -215,7 +220,7 @@ void ScintillaDocument::navigate(PageAction action, qint64 target, const QByteAr
         m_pages->moving=false;
         m_pages->searching=false;
         if (!ok || !page->error.isEmpty()) { emit stateChanged(); emit pageStatus(ok ? page->error : tr("无法读取该区间。")); return; }
-        if (version != contentVersion() || m_batchEditing || m_pages->saving || !snapshot->unchanged()) {
+        if (version != contentVersion() || m_batchEditing || isImeComposing() || m_pages->saving || !snapshot->unchanged()) {
             emit stateChanged();
             emit pageStatus(tr("正文发生变化，已取消跳转。"));
             return;
@@ -239,9 +244,7 @@ void ScintillaDocument::navigate(PageAction action, qint64 target, const QByteAr
         showPage(*page, true);
         if (action==PageAction::Scroll) {
             const auto row=target-1-page->lineOffset;
-            m_view->send(SCI_GOTOLINE,row);
-            m_view->send(SCI_SETFIRSTVISIBLELINE,row);
-            m_view->send(SCI_SETXOFFSET,x);
+            emit pageScrollRequested(row,x);
         } else if (searching) {
             setByteSelection(match->start-page->start,match->end-page->start);
         } else if (action==PageAction::Horizontal) {
@@ -251,8 +254,7 @@ void ScintillaDocument::navigate(PageAction action, qint64 target, const QByteAr
             if (page->start + pos < totalBytes() && lineCount() > 1 &&
                 m_view->send(SCI_POSITIONFROMLINE, lineCount() - 1) == pos)
                 pos = m_view->send(SCI_GETLINEENDPOSITION, lineCount() - 2);
-            m_view->send(SCI_GOTOPOS, pos);
-            m_view->send(SCI_SCROLLCARET);
+            emit pageEndRequested(pos);
         }
         m_pages->moving=false;
         emit stateChanged();
@@ -311,6 +313,7 @@ bool ScintillaDocument::loadDiff(const QString& path) {
     if (!m_pages || m_pages->saving || m_batchEditing || isModified() || isReadOnly()) return false;
     auto next = m_pages->file;
     if (!next.readDiff(path)) return false;
+    if (next.matchesOriginalDisk()) return true;
     cancelPageTask();
     const auto first = next.page(0);
     if (!first.error.isEmpty()) return false;
@@ -334,10 +337,11 @@ bool ScintillaDocument::applyPagedFileEdit(PagedFile next) {
         emit pageStatus(page.error);
         return false;
     }
-    const auto before = pagedSnapshot();
+    bool changed=false;
+    const auto before = snapshotPage(changed);
     if (!before) return false;
     // 切换页面将清空控件的撤销栈。先把尚未换页的手工编辑作为一组，再记录全文操作。
-    if (m_view->send(SCI_GETMODIFY)) {
+    if (changed) {
         m_pages->undo.append({m_pages->file, m_pages->capturedMarks ? m_pages->previousMarks : m_marks.spans()});
     }
     m_pages->undo.append({*before, m_marks.spans()});

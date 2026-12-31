@@ -117,7 +117,7 @@ private:
     void finishTabBatch(const QString& error = {});
     void replacePaged(ScintillaDocument* doc);
     void cancelTabSearch();
-    void navigateTabs(bool forward, bool writableOnly, int step = 0);
+    void navigateTabs(bool forward, bool writableOnly, int step = 0, int64_t resume = -1);
     void showTabMatch(int index, int64_t start, int64_t end);
 
     void applyTheme();

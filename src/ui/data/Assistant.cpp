@@ -1,6 +1,8 @@
 #include "DataTools.h"
 #include "ui/MainWindow.h"
+#include "app/AiController.h"
 #include "ai/client/AiService.h"
+#include "ai/AiSettings.h"
 #include "ai/client/AiRequestSession.h"
 #include "core/async/SerialTaskQueue.h"
 #include "core/data/Query.h"
@@ -179,6 +181,7 @@ class Assistant final : public QDialog {
         if (running)
             return;
         const auto settings = w->aiSettings();
+        const auto revision = w->aiController()->settingsRevision();
         if (!settings.enabled || prompt->toPlainText().trimmed().isEmpty()) {
             warn("请启用 AI 并输入问题");
             return;
@@ -187,6 +190,7 @@ class Assistant final : public QDialog {
         if (!view)
             return;
         auto* doc = view->document();
+        if (!doc) return warn("没有可用文档");
         if ((selection->isChecked() || tools->isChecked()) && (doc->isPaged() || doc->isApplyingReplacement())) {
             warn("分页大文件或正在替换的文档暂不支持选区与工具操作");
             return;
@@ -212,16 +216,18 @@ class Assistant final : public QDialog {
                 R"(如需操作当前选区，只输出一个 JSON 对象。允许 {"tool":"selection"}、{"tool":"find","query":"字面文本"}、{"tool":"filter","query":"字面文本"}、{"tool":"replace","text":"完整选区建议"}。工具由用户审阅后在本地执行。)"});
         QString details;
         const int count = dual->isChecked() ? 2 : 1;
+        QString urls[2], models[2];
         for (int i = 0; i < count; ++i) {
             const auto url = targets[i].endpoint->text().trimmed();
             const auto modelName = targets[i].model->text().trimmed();
-            QUrl parsed(url);
-            if (parsed.host().isEmpty() || !parsed.userInfo().isEmpty() || !parsed.fragment().isEmpty() ||
-                (parsed.scheme() != "https" && parsed.scheme() != "http") || modelName.isEmpty()) {
+            if (AiSettings::normalizeEndpointKey(url).isEmpty() || modelName.isEmpty()) {
                 warn("请输入目标服务完整地址及模型名");
                 return;
             }
+            urls[i] = url;
+            models[i] = modelName;
             details += QString("%1 · %2  %3\n").arg(i ? "B" : "A", modelName, url);
+            if (usesRemoteHttp(url)) details += "该服务使用 HTTP，密钥与正文会明文传输。\n";
         }
         if (file->isChecked()) {
             const auto filePath = path->text().trimmed();
@@ -230,7 +236,7 @@ class Assistant final : public QDialog {
                 return;
             }
             const auto filterNeedle = lookup->text();
-            constexpr qint64 kMaxAiFileBytes = 4 * 1024 * 1024;
+            constexpr auto kMaxAiFileBytes = AiRequestSnapshot::maxSelectionBytes;
             if (filterNeedle.isEmpty()) {
                 const QFileInfo fi(filePath);
                 if (fi.exists() && fi.size() > kMaxAiFileBytes) {
@@ -238,36 +244,14 @@ class Assistant final : public QDialog {
                     return;
                 }
             }
-            struct FileLoadResult {
-                QString error, text;
-            };
-            auto loaded = std::make_shared<FileLoadResult>();
+            auto loaded = std::make_shared<Source>();
             auto stop = std::make_shared<std::atomic<bool>>(false);
             TaskProgress progress("正在读取文件…", 0, this, *stop);
             SerialTaskQueue loader;
             loader.submit(
                 [=] {
-                    auto source = loadText(filePath, *stop);
-                    if (!source.error.isEmpty()) {
-                        loaded->error = source.error;
-                        return;
-                    }
-                    if (!filterNeedle.isEmpty()) {
-                        Query q;
-                        q.mode = Mode::Filter;
-                        q.pattern = QRegularExpression::escape(filterNeedle);
-                        auto r = analyze(source.text, q, *stop, 0);
-                        if (!r.error.isEmpty()) {
-                            loaded->error = r.error;
-                            return;
-                        }
-                        source.text = std::move(r.output);
-                        if (source.text.isEmpty()) {
-                            loaded->error = "没有匹配的文件内容";
-                            return;
-                        }
-                    }
-                    loaded->text = std::move(source.text);
+                    *loaded = filterNeedle.isEmpty() ? loadText(filePath, *stop)
+                        : loadMatchingLines(filePath, filterNeedle, kMaxAiFileBytes, *stop);
                 },
                 [&](bool ok) {
                     if (!ok && loaded->error.isEmpty())
@@ -305,7 +289,8 @@ class Assistant final : public QDialog {
         details += "各目标可能分别计费。联网和附件需要服务支持，失败不会切换服务。";
         if (!review(this, "核对发送内容", details, body, true))
             return;
-        if (!w->aiSettings().enabled || ((selection->isChecked() || tools->isChecked()) && !current())) {
+        if (!w->aiSettings().enabled || revision != w->aiController()->settingsRevision() ||
+            ((selection->isChecked() || tools->isChecked()) && !current())) {
             warn("授权范围或文档已变化");
             return;
         }
@@ -321,8 +306,8 @@ class Assistant final : public QDialog {
         const bool allowed = tools->isChecked();
         for (int i = 0; i < count; ++i) {
             auto& target = targets[i];
-            request.endpointUrl = target.endpoint->text().trimmed();
-            request.model = target.model->text().trimmed();
+            request.endpointUrl = urls[i];
+            request.model = models[i];
             AiSettings config = settings;
             config.apiKey = settings.apiKeyForEndpoint(request.endpointUrl);
             config.apiKeyBoundEndpoint = AiSettings::normalizeEndpointKey(request.endpointUrl);
@@ -404,7 +389,9 @@ class Assistant final : public QDialog {
         pathRow->addWidget(attach);
         layout->addLayout(pathRow);
         connect(browse, &QPushButton::clicked, this, [this] {
-            path->setText(QFileDialog::getOpenFileName(this, "选择文本文件"));
+            const auto selectedPath = QFileDialog::getOpenFileName(this, "选择文本文件");
+            if (selectedPath.isEmpty()) return;
+            path->setText(selectedPath);
             file->setChecked(false);
         });
         auto* options = new QHBoxLayout;

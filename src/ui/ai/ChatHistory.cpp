@@ -14,6 +14,7 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSaveFile>
+#include <QSignalBlocker>
 #include <QVBoxLayout>
 
 namespace litetext {
@@ -21,9 +22,23 @@ AiChatPane::Conversation AiChatPane::conversation() const {
     return {m_chatHistory,m_chatModel,m_temperature};
 }
 
+bool AiChatPane::fitsArchive(const QList<Conversation>& chats) {
+    constexpr qsizetype maxChats = 32;
+    constexpr qsizetype maxChars = 32 * 1024 * 1024;
+    if (chats.size() > maxChats) return false;
+    qsizetype remaining = maxChars;
+    for (const auto& chat : chats) {
+        for (const auto& message : chat.messages) {
+            remaining -= message.content.size();
+            if (remaining < 0) return false;
+        }
+    }
+    return true;
+}
+
 AiSettings AiChatPane::chatSettings() const {
     auto settings=m_settings;
-    if (!m_chatModel.isEmpty()) settings.model=m_chatModel;
+    settings.model=activeModel();
     return settings;
 }
 
@@ -37,6 +52,7 @@ void AiChatPane::restoreConversation(const Conversation& chat) {
     m_sentInput.clear();
     m_lastError.clear();
     m_streamingReply.clear();
+    emit chatModelChanged();
 }
 
 void AiChatPane::manageChats() {
@@ -87,10 +103,21 @@ void AiChatPane::manageChats() {
         list.setCurrentRow(0);
     };
     connect(&list,&QListWidget::currentRowChanged,&dlg,[&](int i){
+        model.setEnabled(i >= 0);
+        temperature.setEnabled(i >= 0);
         if (i<0) return;
+        const QSignalBlocker modelBlock(model), temperatureBlock(temperature);
         model.setText(chats.at(i).model);
         temperature.setValue(chats.at(i).temperature);
     });
+    auto rememberOptions = [&] {
+        const int row = list.currentRow();
+        if (row < 0 || row >= chats.size()) return;
+        chats[row].model = model.text().trimmed();
+        chats[row].temperature = temperature.value() < 0 ? -1 : temperature.value();
+    };
+    connect(&model, &QLineEdit::textChanged, &dlg, rememberOptions);
+    connect(&temperature, &QDoubleSpinBox::valueChanged, &dlg, rememberOptions);
     connect(&filter,&QLineEdit::textChanged,&dlg,search);
     refresh();
     QDialogButtonBox box(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
@@ -129,7 +156,7 @@ void AiChatPane::manageChats() {
     });
     action(tr("导入"),[&] {
         const auto path=QFileDialog::getOpenFileName(&dlg,tr("导入对话正文"),{},"JSON (*.json)");
-        if (path.isEmpty()) return;
+        if (path.isEmpty() || revision != m_endpointRevision) return;
         QFile f(path);
         constexpr qint64 limit = 16*1024*1024;
         if (!f.open(QIODevice::ReadOnly) || f.size()>limit) {
@@ -142,24 +169,33 @@ void AiChatPane::manageChats() {
             return;
         }
         const auto rows=QJsonDocument::fromJson(bytes).array();
+        if (rows.size() > AiRequestSnapshot::maxChatMessages) {
+            QMessageBox::warning(&dlg,tr("导入失败"),tr("每个会话最多导入 128 条消息。"));
+            return;
+        }
         Conversation c;
         for (auto item:rows) {
             auto o=item.toObject();
             auto role=o.value("role").toString();
-            if ((role!="user" && role!="assistant") || !o.value("content").isString()) break;
+            if ((role!="user" && role!="assistant") || !o.value("content").isString() ||
+                o.value("content").toString().contains(QChar::Null)) break;
             c.messages.append({role,o.value("content").toString()});
         }
         if (rows.isEmpty() || rows.size()!=c.messages.size()) {
-            QMessageBox::warning(&dlg,tr("导入失败"),tr("仅接受包含 user 或 assistant 正文的 JSON 数组。"));
+            QMessageBox::warning(&dlg,tr("导入失败"),tr("仅接受包含 user 或 assistant 正文的 JSON 数组，正文不能包含空字符。"));
             return;
         }
         chats.prepend(c);
+        if (!fitsArchive(chats)) {
+            chats.removeFirst();
+            QMessageBox::warning(&dlg, tr("导入失败"), tr("当前服务的会话总量超过 32 个或正文内存超过 64 MiB。请先清理旧会话。"));
+            return;
+        }
         refresh();
     });
     if (dlg.exec()!=QDialog::Accepted || list.currentRow()<0 || revision!=m_endpointRevision || isBusy()) return;
+    rememberOptions();
     auto active=chats.takeAt(list.currentRow());
-    active.model=model.text().trimmed();
-    active.temperature=temperature.value()<0?-1:temperature.value();
     chats.removeIf([](const Conversation& c){ return c.messages.isEmpty(); });
     m_archive[endpoint]=chats;
     restoreConversation(active);

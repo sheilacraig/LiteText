@@ -9,6 +9,8 @@
 """
 
 import argparse
+import codecs
+import io
 import sys
 
 CHUNK = 64 << 20
@@ -17,7 +19,7 @@ CJK_HI = 0x9FFF
 
 
 class Scanner:
-    def __init__(self, huge_threshold):
+    def __init__(self, huge_threshold: int) -> None:
         self.huge_threshold = huge_threshold
         self.size = 0
         self.lines = 0
@@ -29,7 +31,7 @@ class Scanner:
         self.crlf = 0
         self.lf = 0
 
-    def _end_line(self):
+    def _end_line(self) -> None:
         n = self.cur - (1 if self.prev_cr else 0)
         line_no = self.end_line + 1
         if n > self.max_line:
@@ -38,60 +40,53 @@ class Scanner:
             self.huge.append((line_no, n))
         self.end_line = line_no
         self.cur = 0
+        self.prev_cr = False
 
-    def feed(self, block):
+    def feed(self, block: bytes) -> None:
+        if not block:
+            return
         self.size += len(block)
-        self.lines += block.count(b"\n")
-        self.crlf += block.count(b"\r\n")
-        self.lf += block.count(b"\n")
+        breaks = block.count(b"\n")
+        pairs = block.count(b"\r\n") + int(self.prev_cr and block.startswith(b"\n"))
+        self.lines += breaks
+        self.crlf += pairs
+        self.lf += breaks - pairs
         parts = block.split(b"\n")
         last = parts.pop()
         for seg in parts:
             self.cur += len(seg)
-            self.prev_cr = seg.endswith(b"\r")
+            if seg:
+                self.prev_cr = seg.endswith(b"\r")
             self._end_line()
         self.cur += len(last)
         self.prev_cr = last.endswith(b"\r")
 
-    def finish(self):
+    def finish(self) -> "Scanner":
         if self.cur:
+            self.lines += 1
             self._end_line()
         return self
 
 
-def scan_safe(path, huge_threshold):
-    """UTF-8 解码以行边界对齐，避免块边界截断多字节字符。"""
+def scan_safe(path: str, huge_threshold: int) -> tuple[Scanner, int]:
+    """按块增量解码 UTF-8，末行没有换行符时也校验所有字符。"""
     sc = Scanner(huge_threshold)
-    bad = 0
-    carry = b""
-    with open(path, "rb") as f:
+    bad: set[str] = set()
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    with io.FileIO(path, "rb") as f:
         while True:
             block = f.read(CHUNK)
+            sc.feed(block)
+            for char in set(decoder.decode(block, final=not block)):
+                if not CJK_LO <= ord(char) <= CJK_HI and char not in "\r\n\t \u3000，、。；：？！…—“”‘’（）《》「」":
+                    bad.add(char)
             if not block:
                 break
-            sc.feed(block)
-            data = carry + block
-            cut = data.rfind(b"\n")
-            if cut < 0:
-                carry = data
-                continue
-            raw, carry = data[: cut + 1], data[cut + 1 :]
-            try:
-                text = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                bad += 1
-                text = raw.decode("utf-8", "replace")
-            for o in set(map(ord, text)):
-                if (CJK_LO <= o <= CJK_HI) or chr(o) in "\r\n\t \u3000" or chr(o) in "，、。；：？！…—“”‘’（）《》「」":
-                    continue
-                bad += 1
-    if carry:
-        bad += 1
-    sc.finish()
-    return sc, bad
+    return sc.finish(), len(bad)
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
+    sys.stdout.reconfigure(encoding='utf-8')
     ap = argparse.ArgumentParser()
     ap.add_argument("path")
     ap.add_argument("--min-lines", type=int, default=10_000_000)
@@ -100,7 +95,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     sc, bad = scan_safe(args.path, args.huge_threshold)
     ok = True
-    print("文件          : %s" % args.path)
+    print("📄 文件 %s" % args.path)
     print("大小          : %.2f MB (%d 字节)" % (sc.size / 1048576.0, sc.size))
     print("行数          : %d  [%s] 门槛 %d" % (sc.lines, "OK" if sc.lines >= args.min_lines else "FAIL", args.min_lines))
     ok &= sc.lines >= args.min_lines
@@ -115,6 +110,7 @@ def main(argv=None):
     if args.min_bytes:
         print("字节门槛      : %d  [%s]" % (args.min_bytes, "OK" if sc.size >= args.min_bytes else "FAIL"))
         ok &= sc.size >= args.min_bytes
+    print('✅ 校验通过' if ok else '🔴 校验失败')
     return 0 if ok else 1
 
 

@@ -33,11 +33,12 @@ $start.Environment['QT_QPA_PLATFORM_PLUGIN_PATH'] = Join-Path $root 'platforms'
 $start.Environment['QT_PLUGIN_PATH'] = $root
 $process = [Diagnostics.Process]::Start($start)
 try {
+    $output = $process.StandardOutput.ReadToEndAsync()
     if (-not $process.WaitForExit(20000)) {
         $process.Kill()
         throw "发布包启动超时 $root"
     }
-    $result = $process.StandardOutput.ReadToEnd() | ConvertFrom-Json
+    $result = $output.GetAwaiter().GetResult() | ConvertFrom-Json
     if ($process.ExitCode -ne 0 -or $result.startupMs -le 0) { throw "发布包首屏校验失败 $root" }
     Write-Output "发布包首屏校验通过 $root ($($result.startupMs) ms)"
 } finally {

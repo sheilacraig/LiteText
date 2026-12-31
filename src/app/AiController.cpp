@@ -53,7 +53,13 @@ QString AiController::formattedStatusText() const {
 void AiController::setSettings(const AiSettings& settings, bool persist) {
     const QString oldEp = AiSettings::normalizeEndpointKey(m_settings.endpointUrl);
     const QString newEp = AiSettings::normalizeEndpointKey(settings.endpointUrl);
-    const bool endpointChanged = (!oldEp.isEmpty() && newEp != oldEp);
+    const bool endpointChanged = newEp != oldEp;
+    const bool modelChanged = settings.model.trimmed() != m_settings.model.trimmed();
+    if (settings.enabled && (newEp.isEmpty() || settings.model.trimmed().isEmpty())) {
+        emit settingsChanged(m_settings);
+        interaction(true)->showWarning(tr("无法启用 AI"), tr("请先在 AI 设置中填写有效的服务地址和模型名称。"));
+        return;
+    }
 
     AiSettings next = settings;
     // 清空服务地址时保留对话框提交的完整密钥表，不能把用户删除的条目合并回来。
@@ -68,9 +74,8 @@ void AiController::setSettings(const AiSettings& settings, bool persist) {
 
     if (endpointChanged) {
         const QString incomingBound = AiSettings::normalizeEndpointKey(next.apiKeyBoundEndpoint);
-        const bool callerProvidedKeyForNewEndpoint =
-            (!incomingBound.isEmpty() && incomingBound == newEp) ||
-            (next.apiKey.trimmed() != m_settings.apiKey.trimmed());
+        const bool callerProvidedKeyForNewEndpoint = !next.apiKey.trimmed().isEmpty() &&
+            (incomingBound == newEp || next.apiKey.trimmed() != m_settings.apiKey.trimmed());
         if (callerProvidedKeyForNewEndpoint) {
             next.setApiKeyForEndpoint(next.endpointUrl, next.apiKey);
         } else {
@@ -78,17 +83,12 @@ void AiController::setSettings(const AiSettings& settings, bool persist) {
             next.apiKey = next.endpointApiKeys.value(newEp);
             next.apiKeyBoundEndpoint = newEp;
         }
-
-        // Revoke prior service's inline cursor-context authorization unless explicitly bound to the new endpoint
-        if (next.inlineContextAuthorized &&
-            AiSettings::normalizeEndpointKey(next.inlineAuthorizedEndpoint) != newEp) {
-            next.revokeInlineContextAuthorization();
-        }
     } else {
         next.setApiKeyForEndpoint(next.endpointUrl, next.apiKey);
     }
 
-    if (endpointChanged || !next.isInlineContextAuthorizationValid() ||
+    if (!next.isInlineContextAuthorizationValid()) next.revokeInlineContextAuthorization();
+    if (endpointChanged || modelChanged || next.automaticModel != next.model.trimmed() ||
         next.inlineContextBeforeChars>next.automaticBefore || next.inlineContextAfterChars>next.automaticAfter)
         next.autoInline=false;
     cancelInlineCompletion();
@@ -131,6 +131,7 @@ bool AiController::invokeTemplateById(const QString& tplId, bool interactive) {
     if (const auto* tpl = findTemplateById(tplId)) {
         return invokeSelectionTemplate(*tpl, interactive);
     }
+    if (interactive) interaction(true)->showWarning(tr("模板不存在"), tr("请在模板管理中恢复预置模板。"));
     return false;
 }
 
@@ -139,10 +140,11 @@ bool AiController::invokeSelectionTemplate(const AiTemplate& tpl,
                                            ExtraFieldFlags preAuthorizedExtras,
                                            const AiRequestSnapshot* prebuiltSnapshot) {
     if (!m_settings.enabled) {
+        QPointer<AiController> self(this);
         if (interactive && interaction(true)->askEnableAiSettings(
                 QStringLiteral("AI 功能已关闭"),
                 QStringLiteral("当前 AI 功能处于关闭状态。是否打开 AI 设置以启用并配置模型？"))) {
-            interaction(true)->openAiSettings();
+            if (self) interaction(true)->openAiSettings();
         }
         return false;
     }
@@ -201,6 +203,10 @@ bool AiController::invokeSelectionTemplate(const AiTemplate& tpl,
         }
     }
 
+    if (!snap.validationError.isEmpty()) {
+        interaction(interactive)->showWarning(tr("无法发送"), snap.validationError);
+        return false;
+    }
     emit selectionProposalReady(snap, m_settings);
     return true;
 }
@@ -222,6 +228,7 @@ bool AiController::triggerManualInlineCompletion(bool interactive, bool retry) {
     const auto id = doc->docId();
     const auto version = doc->viewVersion();
     const auto originalSelection = doc->selection();
+    if (!originalSelection.isEmpty() || doc->isApplyingReplacement()) return false;
     auto revision = m_settingsRevision;
     QPointer<AiController> self(this);
     auto refreshTarget = [&]() {
@@ -243,10 +250,9 @@ bool AiController::triggerManualInlineCompletion(bool interactive, bool retry) {
                 "• 目标服务：%1\n"
                 "• 模型名称：%2\n"
                 "• 截取范围：光标前 %3 字 / 光标后 %4 字\n\n"
-                "该权限独立于选区命令；变更服务或扩大范围时需重新确认。是否授权？")
-                .arg(m_settings.endpointUrl, m_settings.model)
-                .arg(m_settings.inlineContextBeforeChars)
-                .arg(m_settings.inlineContextAfterChars),
+                "该权限独立于选区命令。变更服务、模型或扩大范围时需重新确认。是否授权？")
+                .arg(m_settings.endpointUrl, m_settings.model, QString::number(m_settings.inlineContextBeforeChars),
+                     QString::number(m_settings.inlineContextAfterChars)),
             false);
         if (!approved || !refreshTarget()) return false;
 
@@ -257,6 +263,7 @@ bool AiController::triggerManualInlineCompletion(bool interactive, bool retry) {
                 tr("授权仅在本次运行中生效。下次启动时需要重新确认。"));
     }
 
+    if (!refreshTarget()) return false;
     cancelInlineCompletion();
     if (!refreshTarget()) return false;
     const SelectionRange sel = doc->selection();
@@ -350,7 +357,7 @@ void AiController::onInlineFinished(uint64_t reqId, const QString& fullText) {
         emit transientMessage(QStringLiteral("候选置信度不足，或服务未返回词元概率"),3000);
         return;
     }
-    if (!fullText.trimmed().isEmpty()) {
+    if (!fullText.contains(QChar::Null) && !fullText.trimmed().isEmpty()) {
         active->setGhostSuggestion(fullText, m_inlineDocVersion, m_inlineCaretByte);
     }
 }
@@ -373,7 +380,8 @@ bool AiController::applyReplaceSelection(uint64_t docId, uint64_t expectedVersio
                                          int64_t startByte, int64_t endByte, const QString& newText) {
     auto* active = m_host ? m_host->currentView() : nullptr;
     auto* doc = active ? active->document() : nullptr;
-    if (!doc || doc->docId() != docId || doc->viewVersion() != expectedVersion || doc->isApplyingReplacement()) {
+    if (!doc || doc->docId() != docId || doc->viewVersion() != expectedVersion || doc->isApplyingReplacement() ||
+        doc->isReadOnly() || newText.contains(QChar::Null)) {
         return false;
     }
     return doc->replaceRange(startByte, endByte, newText.toUtf8(), doc->contentVersion());

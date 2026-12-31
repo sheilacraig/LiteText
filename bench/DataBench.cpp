@@ -7,6 +7,7 @@
 #include "core/async/SerialTaskQueue.h"
 #include <QScopeGuard>
 #include <QApplication>
+#include "core/storage/AppPaths.h"
 #include <QDialog>
 #include <QDockWidget>
 #include <QLineEdit>
@@ -176,6 +177,9 @@ static int measureDirectory(const QString& root, int files, QTextStream& out) {
 
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
+    QTemporaryDir profile;
+    if (!profile.isValid()) return 1;
+    litetext::AppPaths::setPortableBaseDir(profile.path());
     const auto shutdown = qScopeGuard(&litetext::SerialTaskQueue::waitForRetiredWorkers);
     const bool quick = app.arguments().contains("--quick");
     const int count = quick ? 10000 : 1000000;

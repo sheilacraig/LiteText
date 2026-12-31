@@ -212,6 +212,17 @@ struct ReplacementPass {
 
     bool replaceRegex(const QRegularExpression& re, const QString& replacement) {
         qint64 lastOrig = 0;
+        auto writeText = [&](QStringView part) {
+            while (!part.isEmpty()) {
+                if (stop) { res.error = QStringLiteral("已取消"); return false; }
+                auto n = std::min<qsizetype>(part.size(), 64 * 1024);
+                if (n < part.size() && part[n - 1].isHighSurrogate()) --n;
+                const auto bytes = part.left(n).toUtf8();
+                if (!writeOut(bytes.constData(), bytes.size())) return false;
+                part = part.sliced(n);
+            }
+            return true;
+        };
         const bool ok = streamLines(file, stop, res.error, onProgress, [&](const LineView& lv) {
             const QString lineStr = decodeBody(lv.body);
             auto it = re.globalMatch(lineStr);
@@ -228,18 +239,17 @@ struct ReplacementPass {
             }
             qsizetype lastChar = 0;
             qint64 bytePos = lv.byteStart;
-            QString replacedLine;
             while (it.hasNext()) {
                 if (stop) { res.error = QStringLiteral("已取消"); return false; }
                 const auto m = it.next();
                 const auto begin = m.capturedStart(), end = m.capturedEnd();
-                const QString repl = data::expandReplacement(replacement, m, res.error);
-                if (!res.error.isEmpty()) return false;
                 if (!recordMatch()) return false;
                 if (sink) {
-                    replacedLine += QStringView(lineStr).sliced(lastChar, begin - lastChar);
-                    replacedLine += repl;
+                    if (!writeText(QStringView(lineStr).sliced(lastChar, begin - lastChar)) ||
+                        !data::streamReplacement(replacement, m, res.error, writeText)) return false;
                 } else {
+                    const QString repl = data::expandReplacement(replacement, m, res.error);
+                    if (!res.error.isEmpty()) return false;
                     const qint64 gapBytes = QStringView(lineStr).sliced(lastChar, begin - lastChar).toUtf8().size();
                     const qint64 matchBytes = m.capturedView().toUtf8().size();
                     const qint64 mStart = bytePos + gapBytes;
@@ -256,9 +266,7 @@ struct ReplacementPass {
                 return false;
             }
             if (sink) {
-                replacedLine += QStringView(lineStr).mid(lastChar);
-                const QByteArray bytes = replacedLine.toUtf8();
-                if (!writeOut(bytes.constData(), bytes.size())) return false;
+                if (!writeText(QStringView(lineStr).mid(lastChar))) return false;
                 if (!writeOut(lv.eol.constData(), lv.eol.size())) return false;
             }
             return true;

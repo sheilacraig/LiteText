@@ -2,6 +2,7 @@
 
 #ifdef _WIN32
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QThread>
 #include <algorithm>
@@ -14,21 +15,22 @@ namespace litetext {
 
 class DraftFileLock {
 public:
-    DraftFileLock(const QString& lockPath, int maxWaitMs = 3000) {
+    DraftFileLock(const QString& lockPath, int maxWaitMs = 3000, bool deleteOnClose = false) {
         const QFileInfo fi(lockPath);
         if (!QDir().mkpath(fi.absolutePath())) {
             return;
         }
         const auto wPath = windowsFilePath(lockPath);
-        const int maxAttempts = std::max(1, maxWaitMs / 2);
-        for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+        QElapsedTimer elapsed;
+        elapsed.start();
+        for (int attempt = 0; ; ++attempt) {
             HANDLE h = CreateFileW(
                 wPath.c_str(),
                 GENERIC_READ | GENERIC_WRITE,
                 0, // Exclusive across both processes AND handles in the same process
                 nullptr,
                 OPEN_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | (deleteOnClose ? FILE_FLAG_DELETE_ON_CLOSE : 0),
                 nullptr);
             if (h != INVALID_HANDLE_VALUE) {
                 m_handle = h;
@@ -39,6 +41,7 @@ public:
                 !(err == ERROR_ACCESS_DENIED && attempt < 8)) {
                 return;
             }
+            if (elapsed.elapsed() >= maxWaitMs) return;
             QThread::msleep(2);
         }
     }

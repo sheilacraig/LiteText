@@ -106,7 +106,8 @@ void FileOpenQueue::startNext() {
                 pre.error = OpenError::CannotOpen;
                 pre.errorMessage = QStringLiteral("读取文件失败，未修改当前文档。");
             }
-            QMetaObject::invokeMethod(this, [this, req, loader, pre, sample]() {
+            if (!pre.paged) pre.initialUtf8=QByteArray();
+            QMetaObject::invokeMethod(this, [this, req, loader=std::move(loader), pre=std::move(pre), sample=std::move(sample)]() {
                 QPointer<FileOpenQueue> guard(this);
                 m_worker.join();
                 bool opened = false;

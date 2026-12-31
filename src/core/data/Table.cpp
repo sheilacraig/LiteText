@@ -20,7 +20,12 @@ bool Table::open(const QString& path, char sep, const Stop& stop, std::function<
     separator = sep;
     bom = disk.bom;
     length = disk.size;
-    return scan(stop, 256 * 1024, preview);
+    try {
+        return scan(stop, 256 * 1024, preview);
+    } catch (const std::runtime_error& e) {
+        error = QString::fromUtf8(e.what());
+        return false;
+    }
 }
 bool Table::parse(QByteArray bytes, char sep, const Stop& stop, int chunkSize) {
     *this = Table{};
@@ -247,8 +252,14 @@ bool Table::filter(int col, const QRegularExpression& re, bool exclude, const St
     for (int id = 1; id < rows(); ++id) {
         if (stop)
             return false;
-        if (selected[id])
-            selected[id] = re.match(cell(id, col)).hasMatch() != exclude;
+        if (selected[id]) {
+            const auto match = re.match(cell(id, col));
+            if (!match.isValid()) {
+                error = QStringLiteral("正则匹配中止，请简化筛选表达式");
+                return false;
+            }
+            selected[id] = match.hasMatch() != exclude;
+        }
     }
     order.removeIf([&](int id) { return !selected[id]; });
     return true;
@@ -270,8 +281,29 @@ static double ipKey(const QString& text) {
     }
     return n;
 }
+// 浮点数在 2^53 及以上已无法区分相邻整数。同值时用十进制数量级及有效位消除舍入误差。
+using DecimalKey = QPair<qsizetype, QString>;
+static DecimalKey decimalKey(QString value) {
+    value = value.trimmed();
+    if (value.startsWith('-') || value.startsWith('+')) value.remove(0, 1);
+    qsizetype exponent = 0;
+    const auto e = value.indexOf('e', 0, Qt::CaseInsensitive);
+    if (e >= 0) {
+        exponent = value.mid(e + 1).toInt();
+        value.truncate(e);
+    }
+    const auto point = value.indexOf('.');
+    exponent += point < 0 ? value.size() : point;
+    value.remove('.');
+    qsizetype first = 0;
+    while (first < value.size() && value.at(first) == '0') ++first;
+    while (value.endsWith('0')) value.chop(1);
+    return {exponent - first, value.mid(first)};
+}
+
 bool Table::sort(int col, Sort mode, bool desc, const QString& format, const Stop& stop) {
     QVector<double> key(rows());
+    QHash<int, DecimalKey> exact;
     QVector<QString> labels;
     QHash<QString, int> frequency;
     if (mode == Sort::Frequency || mode == Sort::Text)
@@ -301,6 +333,7 @@ bool Table::sort(int col, Sort mode, bool desc, const QString& format, const Sto
             auto n = value.toDouble(&ok);
             if (ok && std::isfinite(n)) {
                 key[id] = n;
+                if (std::abs(n) >= 0x1p53) exact.insert(id, decimalKey(value));
             } else {
                 ++lastSortInvalid;
                 key[id] = -INFINITY;
@@ -338,6 +371,10 @@ bool Table::sort(int col, Sort mode, bool desc, const QString& format, const Sto
                 throw Cancelled{};
             if (desc)
                 std::swap(i, j);
+            if (mode == Sort::Numeric && key[i] == key[j] && exact.contains(i)) {
+                if (key[i] < 0) std::swap(i, j);
+                return exact.value(i) < exact.value(j);
+            }
             return mode == Sort::Text ? labels[i] < labels[j] : key[i] < key[j];
         });
     } catch (Cancelled&) {

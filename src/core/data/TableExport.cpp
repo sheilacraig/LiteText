@@ -28,7 +28,7 @@ bool Table::write(const Export& spec, const PagedFile::Sink& sink, const Stop& s
     };
     bool first = true;
     auto put = [&](const Row& fields) {
-        if (stop)
+        if (stop || fields.isEmpty() || fields.size() > maxFields)
             return false;
         if (!first)
             buffer += eol;
@@ -36,26 +36,31 @@ bool Table::write(const Export& spec, const PagedFile::Sink& sink, const Stop& s
         qsizetype remaining = maxRowChars;
         for (const auto& field : fields)
             if ((remaining -= field.size() + 1) < 0) return false;
-        buffer += encode(fields, spec.separator, spec.escapeFormulas);
+        const auto encoded = encode(fields, spec.separator, spec.escapeFormulas);
+        if (encoded.size() + eol.size() > maxRecordBytes || encoded.contains('\0')) return false;
+        buffer += encoded;
         return buffer.size() < 256 * 1024 || flush();
     };
     const int a = spec.key, b = spec.other, v = spec.value;
     const auto op = spec.transform;
     auto valid = [&](int i) { return i >= 0 && i < header.size(); };
-    if (!valid(a))
+    if (!valid(a) || spec.columns.size() > maxFields)
         return false;
     for (int c : spec.columns)
         if (!valid(c))
             return false;
     if (op == Transform::Transpose) {
+        if (order.size() >= maxFields) return false;
         for (int c = 0; c < header.size(); ++c) {
-            if (!put({header[c]})) return false;
+            Row fields{header[c]};
+            qsizetype remaining = maxRowChars - header[c].size() - 1;
             for (int id : order) {
                 if (stop) return false;
-                buffer += spec.separator;
-                buffer += encode({cell(id, c)}, spec.separator, spec.escapeFormulas);
-                if (buffer.size() >= 256 * 1024 && !flush()) return false;
+                const auto value = cell(id, c);
+                if ((remaining -= value.size() + 1) < 0) return false;
+                fields.append(value);
             }
+            if (!put(fields)) return false;
         }
     } else if (op == Transform::Unpivot) {
         if (!put({header[a], "字段", "值"}))
@@ -86,7 +91,7 @@ bool Table::write(const Export& spec, const PagedFile::Sink& sink, const Stop& s
             }
             groups[key][attr] << r.value(v);
         }
-        if (cols.size() > maxFields || keys.size() > 50'000'000 / std::max<qsizetype>(1, cols.size())) return false;
+        if (cols.size() >= maxFields || keys.size() > 50'000'000 / std::max<qsizetype>(1, cols.size())) return false;
         if (!put(Row{header[a]} + cols))
             return false;
         for (auto& key : keys) {
@@ -130,7 +135,7 @@ bool Table::write(const Export& spec, const PagedFile::Sink& sink, const Stop& s
             if (!put(groups[key]))
                 return false;
     } else if (op == Transform::Join) {
-        if (!right || b < 0 || b >= right->header.size())
+        if (!right || b < 0 || b >= right->header.size() || header.size() + right->header.size() > maxFields)
             return false;
         QHash<QString, QVector<int>> lookup;
         for (int id : right->order) {
@@ -159,9 +164,14 @@ bool Table::write(const Export& spec, const PagedFile::Sink& sink, const Stop& s
             for (int id : order) {
                 if (stop)
                     return false;
-                const auto parts = cell(id, a).count(spec.argument) + 1;
-            if (parts > maxFields || parts > maxRowChars / (header[a].size() + 6)) return false;
-            width = std::max(width, int(parts));
+                const auto value = cell(id, a);
+                int parts = 1;
+                for (qsizetype pos = 0; (pos = value.indexOf(spec.argument, pos)) >= 0; pos += spec.argument.size()) {
+                    ++parts;
+                    if (stop || parts > maxFields - header.size() + 1 ||
+                        parts > maxRowChars / (header[a].size() + 6)) return false;
+                }
+                width = std::max(width, parts);
             }
         }
         if (op == Transform::Merge && (!valid(b) || b == a))
@@ -172,9 +182,13 @@ bool Table::write(const Export& spec, const PagedFile::Sink& sink, const Stop& s
                 r.removeAt(b);
             } else if (op == Transform::Split) {
                 auto parts = heading ? QStringList{} : r[a].split(spec.argument);
-                r.removeAt(a);
+                Row split;
+                split.reserve(r.size() - 1 + width);
+                for (int i = 0; i < a; ++i) split.append(r.at(i));
                 for (int i = 0; i < width; ++i)
-                    r.insert(a + i, heading ? header[a] + QString::number(i + 1) : parts.value(i));
+                    split.append(heading ? header[a] + QString::number(i + 1) : parts.value(i));
+                for (int i = a + 1; i < r.size(); ++i) split.append(r.at(i));
+                r = std::move(split);
             } else if (!spec.columns.isEmpty()) {
                 Row picked;
                 for (int c : spec.columns)

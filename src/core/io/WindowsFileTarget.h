@@ -48,14 +48,20 @@ inline bool readWindowsTarget(const std::wstring& path, WIN32_FILE_ATTRIBUTE_DAT
     data.ftLastWriteTime = info.ftLastWriteTime;
     if (!resolved) return true;
 
-    const auto capacity = GetFinalPathNameByHandleW(handle, nullptr, 0, FILE_NAME_NORMALIZED);
+    DWORD flags = FILE_NAME_NORMALIZED;
+    auto capacity = GetFinalPathNameByHandleW(handle, nullptr, 0, flags);
+    if (!capacity && GetLastError() == ERROR_PATH_NOT_FOUND) {
+        flags |= VOLUME_NAME_GUID;
+        capacity = GetFinalPathNameByHandleW(handle, nullptr, 0, flags);
+    }
     if (!capacity) return false;
     std::wstring name(capacity, L'\0');
-    const auto size = GetFinalPathNameByHandleW(handle, name.data(), capacity, FILE_NAME_NORMALIZED);
+    const auto size = GetFinalPathNameByHandleW(handle, name.data(), capacity, flags);
     if (!size || size >= capacity) return false;
     auto result = QDir::fromNativeSeparators(QString::fromWCharArray(name.data(), size));
     if (result.startsWith("//?/UNC/", Qt::CaseInsensitive)) result = "//" + result.mid(8);
-    else if (result.startsWith("//?/")) result.remove(0, 4);
+    else if (result.startsWith("//?/") && result.size() >= 7 && result.at(4).isLetter()
+             && result.mid(5, 2) == ":/") result.remove(0, 4);
     if (!QDir::isAbsolutePath(result)) return false;
     *resolved = result;
     return true;

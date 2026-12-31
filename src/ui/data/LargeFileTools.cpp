@@ -85,7 +85,10 @@ void addDocumentMode(QDialog& dlg, QVBoxLayout* root, MainWindow* w,
     refreshInfo();
 
     QObject::connect(switchModeBtn, &QPushButton::clicked, &dlg, [=, &dlg]() {
-        if (!doc || doc->isUntitled() || w->documentManager()->isSaving() || doc->isApplyingReplacement()) return;
+        if (!doc || doc->isUntitled() || w->documentManager()->isSaving() || doc->isApplyingReplacement()) {
+            statusLbl->setText(QStringLiteral("文档已变化或正在写入，请稍后重试。"));
+            return;
+        }
         const auto id = doc->docId();
         const auto version = doc->contentVersion();
         if (doc->isModified() &&
@@ -94,8 +97,8 @@ void addDocumentMode(QDialog& dlg, QVBoxLayout* root, MainWindow* w,
                                   QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
             return;
         }
-        w->requestModeChange(id, version, !doc->isPaged());
-        dlg.accept();
+        if (doc && w->requestModeChange(id, version, !doc->isPaged())) dlg.accept();
+        else statusLbl->setText(QStringLiteral("文档已变化或正在写入，未切换模式。"));
     });
 }
 

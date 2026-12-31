@@ -68,6 +68,8 @@ void ScintillaEditorView::updateFileScroll() {
 void ScintillaEditorView::scrollFile() {
     m_scrollDelay.stop();
     if (!m_doc->isPaged() || m_doc->isBatchEditing()) return;
+    if (!hasFocus()) setFocus(Qt::MouseFocusReason);
+    m_doc->setActiveView(this);
     using Action=ScintillaDocument::PageAction;
     const auto value=m_fileScroll->value();
     const auto max=m_fileScroll->maximum();
@@ -109,6 +111,8 @@ void ScintillaEditorView::wheelEvent(QWheelEvent* event) {
     }
     if (m_doc->isPaged() && event->modifiers()==Qt::NoModifier && !m_doc->isBatchEditing()
         && m_fileScroll && event->angleDelta().y()!=0) {
+        if (!hasFocus()) setFocus(Qt::MouseFocusReason);
+        m_doc->setActiveView(this);
         if (m_scrollLines) {
             // Qt 原生滚动条处理系统滚轮行数、触控板小步增量及方向设置。
             QApplication::sendEvent(m_fileScroll,event);

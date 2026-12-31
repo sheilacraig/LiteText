@@ -44,6 +44,7 @@ FilesPrefsPage::FilesPrefsPage(QWidget* parent)
     m_defaultEolCombo = new QComboBox(saveBox);
     m_defaultEolCombo->addItem(QStringLiteral("Windows (CRLF)"), static_cast<int>(EolStyle::CRLF));
     m_defaultEolCombo->addItem(QStringLiteral("Unix / macOS (LF)"), static_cast<int>(EolStyle::LF));
+    m_defaultEolCombo->addItem(QStringLiteral("经典 Mac (CR)"), static_cast<int>(EolStyle::CR));
 
     saveForm->addRow(QStringLiteral("默认保存路径："), saveDirRow);
     saveForm->addRow(QString(), m_defaultSaveHint);

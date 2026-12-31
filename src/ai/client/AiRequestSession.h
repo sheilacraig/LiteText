@@ -61,6 +61,7 @@ private slots:
 private:
     void responseTooLarge();
     void processSseBuffer(bool flushTail);
+    QString safeErrorText(QString text) const;
     void cleanupReply();
 
     uint64_t m_requestId = 0;
@@ -81,11 +82,13 @@ private:
     bool m_finishPending = false;
     bool m_active = false;
     bool m_checkedBom = false;
+    bool m_trailingCr = false;
     qsizetype m_scanFrom = 0;
     bool m_sawSseData = false;
     bool m_sawDoneMarker = false;
     QString m_finishReason;
     QByteArray m_rawBuffer;
+    QByteArray m_eventData;
     QString m_accumulatedText;
 };
 

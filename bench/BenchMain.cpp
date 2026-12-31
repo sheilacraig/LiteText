@@ -4,6 +4,7 @@
 #include "core/async/SerialTaskQueue.h"
 #include <QScopeGuard>
 #include <QApplication>
+#include "core/storage/AppPaths.h"
 #include <QDir>
 #include <QSysInfo>
 #include <cstdio>
@@ -24,6 +25,10 @@ struct GateCheck {
 
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
+    const auto args = app.arguments();
+    QTemporaryDir profile;
+    if (!profile.isValid()) return 1;
+    litetext::AppPaths::setPortableBaseDir(profile.path());
     const auto shutdown = qScopeGuard(&litetext::SerialTaskQueue::waitForRetiredWorkers);
     if (app.arguments().contains(QStringLiteral("--scroll-file"))) return runScrollBenchmark(app.arguments());
 
@@ -35,8 +40,8 @@ int main(int argc, char* argv[]) {
     bool quickMode = false;
     bool coldStartupAttested = false;
 
-    for (int i = 1; i < argc; ++i) {
-        const QString arg = QString::fromLocal8Bit(argv[i]);
+    for (int i = 1; i < args.size(); ++i) {
+        const QString arg = args.at(i);
         if (arg == QStringLiteral("--quick")) {
             quickMode = true;
             idleSeconds = 5;
@@ -51,7 +56,7 @@ int main(int argc, char* argv[]) {
             coldStartupAttested = true;
         } else if (arg == "--idle-seconds" || arg == "--cycles" || arg == "--cycle-wait-ms") {
             bool ok = false;
-            const int value = i + 1 < argc ? QString::fromLocal8Bit(argv[++i]).toInt(&ok) : 0;
+            const int value = i + 1 < args.size() ? args.at(++i).toInt(&ok) : 0;
             const int min = arg == "--cycle-wait-ms" ? 0 : 1;
             const int max = arg == "--idle-seconds" ? std::numeric_limits<int>::max() / 1000 - 30
                                                    : std::numeric_limits<int>::max() - 1;

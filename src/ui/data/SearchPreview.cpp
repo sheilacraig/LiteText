@@ -74,6 +74,8 @@ void SearchPanel::drain() {
             if (choices)
                 item->setCheckState(0, Qt::Unchecked);
         }
+        if (plan.mode == Mode::Rules && file.changed && file.error.isEmpty())
+            parent->setText(3, "规则依次执行，仅支持按文件勾选");
         if (!complete && plan.mode != Mode::Convert && plan.mode != Mode::Frequency)
             parent->setText(3, QString("仅展示前 %1 条，勾选将应用整份文件").arg(file.hits.size()));
         if (files.isEmpty())
@@ -261,7 +263,7 @@ void SearchPanel::locate(QTreeWidgetItem* item) {
     qint64 a = base + hit.byteStart, b = base + hit.byteEnd;
     if (!folder && pagedMode) {
         const int index = parent->indexOfChild(item);
-        if (index < 0 || index >= pagedHits.size()) return;
+        if (index < 0 || index >= pagedHits.size()) return status->setText("结果已失效，请重新预览");
         a = pagedHits[index].byteStart;
         b = pagedHits[index].byteEnd;
     } else if (hit.byteStart < 0 || hit.byteEnd < hit.byteStart) {
@@ -269,18 +271,23 @@ void SearchPanel::locate(QTreeWidgetItem* item) {
         return;
     }
     if (!doc->isPaged() || (!folder && !pagedMode)) {
-        if (b > doc->byteLength()) return;
+        if (b > doc->byteLength()) return status->setText("位置已超出文档范围，请重新预览");
         view->setByteSelection(a, b);
         view->focusEditor();
         return;
     }
     auto* scView = w->currentScintillaView();
     auto scDoc = scView ? scView->scintillaDocument() : nullptr;
-    if (!scDoc || scDoc.get() != doc || scDoc->pageMoving()) return;
+    if (!scDoc || scDoc.get() != doc) return status->setText("文档已切换，请重新预览");
+    if (scDoc->pageMoving()) return status->setText("正在切换分段，请稍后重试");
     QPointer<ScintillaDocument> target(scDoc.get());
     QPointer<ScintillaEditorView> editor(scView);
     auto select = [this, target, editor, a, b, expected = doc->contentVersion()] {
-        if (!target || target->pageMoving()) return;
+        if (!target) {
+            stopLocating();
+            return status->setText("文档已关闭，请重新预览");
+        }
+        if (target->pageMoving()) return status->setText("正在定位匹配项…");
         stopLocating();
         if (!editor || w->currentScintillaView() != editor || target->contentVersion() != expected ||
             a < target->pageStart() || b > target->pageStart() + target->byteLength()) {
@@ -288,13 +295,21 @@ void SearchPanel::locate(QTreeWidgetItem* item) {
             return;
         }
         target->setByteSelection(a - target->pageStart(), b - target->pageStart());
+        status->setText("已定位到匹配项");
         editor->focusEditor();
     };
     if (a >= scDoc->pageStart() && b <= scDoc->pageStart() + scDoc->byteLength()) return select();
-    cancelLocateConn = connect(scDoc.get(), &ScintillaDocument::pageNavigationCancelled, this, &SearchPanel::stopLocating);
+    status->setText("正在定位匹配项…");
+    cancelLocateConn = connect(scDoc.get(), &ScintillaDocument::pageNavigationCancelled, this, [this] {
+        stopLocating();
+        status->setText("已取消定位，可重新选择结果");
+    });
     locateConn = connect(scDoc.get(), &ScintillaDocument::stateChanged, this, select);
     scDoc->navigate(ScintillaDocument::PageAction::Jump, std::max<qint64>(0, a - 4096));
-    if (!scDoc->pageMoving()) stopLocating();
+    if (!scDoc->pageMoving() && locateConn) {
+        stopLocating();
+        status->setText("无法切换分段，请稍后重试");
+    }
 }
 
 } // namespace litetext::data

@@ -139,7 +139,9 @@ AiRequestSnapshot AiRequestBuilder::buildSelectionSnapshot(
     snap.requestedExtras = AiTemplateStore::detectExtraFields(tpl);
 
     if (snap.requestedExtras.testFlag(ExtraField::CurrentLine)) {
-        snap.currentLinePreview = QString::fromUtf8(doc.lineBytes(sel.line));
+        const auto line = doc.boundedLineBytes(sel.line, AiRequestSnapshot::maxSelectionBytes);
+        snap.currentLineUnavailable = !line;
+        if (line) snap.currentLinePreview = QString::fromUtf8(*line);
     }
     if (snap.requestedExtras.testFlag(ExtraField::Filename)) {
         snap.filenamePreview = safeFileNameOnly(doc.filePath());
@@ -159,6 +161,13 @@ void AiRequestBuilder::setSelectionExtras(AiRequestSnapshot& snap, const AiTempl
                                            ExtraFieldFlags authorizedExtras) {
     snap.authorizedExtras = snap.requestedExtras & authorizedExtras;
     snap.messages.clear();
+    if (snap.currentLineUnavailable) {
+        if (snap.authorizedExtras.testFlag(ExtraField::CurrentLine)) {
+            snap.validationError = QStringLiteral("当前行超过 4 MiB 或无法完整读取，无法授权发送。");
+            return;
+        }
+        snap.validationError.clear();
+    }
     const QString sysText = applyTemplateText(
         tpl.systemPrompt,
         snap.originalSelectionText,
@@ -211,6 +220,18 @@ AiRequestSnapshot AiRequestBuilder::buildChatSnapshot(
         }
     }
 
+    // 必须给本轮问题和回复留出空间，超过限制时不静默删减已确认的历史。
+    qsizetype remaining = AiRequestSnapshot::maxChatBytes;
+    auto fits = [&](const QString& content) {
+        if (content.size() > remaining) return false;
+        remaining -= content.toUtf8().size();
+        return remaining >= 0;
+    };
+    if (history.size() > AiRequestSnapshot::maxChatMessages - 2 || !fits(finalUserMsg) ||
+        std::any_of(history.cbegin(), history.cend(), [&](const ChatMessage& m) { return !fits(m.content); })) {
+        snap.validationError = QStringLiteral("会话超过 128 条消息或发送正文超过 8 MiB，请缩短内容或新建会话。");
+        return snap;
+    }
     snap.messages = history;
     snap.messages.push_back({QStringLiteral("user"), finalUserMsg});
     return snap;

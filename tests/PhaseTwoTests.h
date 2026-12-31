@@ -19,6 +19,10 @@ private slots:
     void textStylesToolBar();
     void localStyles();
     void styleEditing();
+    void preserveBatchMarks();
+    void splitImeAndMarkers();
+    void pagedNoOpAndSharedScroll();
+    void horizontalScrollToWholeLine();
     void styleRendering();
     void pageBoundaries();
     void pagedLifecycle();

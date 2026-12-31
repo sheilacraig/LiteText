@@ -10,7 +10,7 @@
 namespace litetext {
 
 void GhostOverlayRenderer::set(const QString& text, uint64_t version, int64_t caretPos) {
-    m_text = text;
+    m_text = QString(text).replace("\r\n", "\n").replace('\r', '\n');
     m_version = version;
     m_caretPos = caretPos;
 }
@@ -44,7 +44,9 @@ void GhostOverlayRenderer::paint(QPainter& painter,
     const QStringList lines = m_text.split(QLatin1Char('\n'));
     const QString& firstLine = lines.first();
 
-    if (atLineEnd && lines.size() == 1) {
+    const QRect visible = painter.clipBoundingRect().toAlignedRect();
+    if (atLineEnd && lines.size() == 1 && caretX + fm.horizontalAdvance(firstLine) + 2 <= viewportWidth &&
+        caretY + lineHeight <= visible.bottom() + 1) {
         painter.setPen(palette.editorGhostFg);
         painter.drawText(caretX + 2, caretY + fm.ascent() + 1, firstLine);
         return;
@@ -55,11 +57,13 @@ void GhostOverlayRenderer::paint(QPainter& painter,
     for (int i = 0; i < maxLines; ++i) {
         maxW = std::max(maxW, fm.horizontalAdvance(lines[i]));
     }
-    const int boxW = std::min(viewportWidth - caretX - 16, std::max(60, maxW + 16));
+    const int boxW = std::min(visible.width() - 4, std::max(60, maxW + 16));
     const int boxH = maxLines * lineHeight + 10;
-    const int boxY = atLineEnd ? caretY : (caretY + lineHeight + 2);
     if (boxW <= 16) return;
-    const QRect boxRect(std::max(4, caretX), boxY, boxW, boxH);
+    int boxY = caretY + lineHeight + 2;
+    if (boxY + boxH > visible.bottom()) boxY = std::max(visible.top(), caretY - boxH - 2);
+    const int boxX = std::clamp(caretX, visible.left(), visible.right() - boxW - 1);
+    const QRect boxRect(boxX, boxY, boxW, boxH);
 
     painter.fillRect(boxRect, palette.editorGhostBoxBg);
     painter.setPen(palette.border);
@@ -68,7 +72,8 @@ void GhostOverlayRenderer::paint(QPainter& painter,
     painter.setClipRect(boxRect.adjusted(4, 1, -4, -1), Qt::IntersectClip);
     painter.setPen(palette.editorGhostBoxFg);
     for (int i = 0; i < maxLines; ++i) {
-        painter.drawText(boxRect.left() + 8, boxRect.top() + 4 + i * lineHeight + fm.ascent(), lines[i]);
+        painter.drawText(boxRect.left() + 8, boxRect.top() + 4 + i * lineHeight + fm.ascent(),
+                         fm.elidedText(lines[i], Qt::ElideRight, boxW - 16));
     }
 }
 

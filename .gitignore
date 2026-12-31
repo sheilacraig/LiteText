@@ -8,3 +8,5 @@ third_party/
 .vs/
 CMakeUserPresets.json
 sample_bigfiles/
+/.tmp/
+/6000

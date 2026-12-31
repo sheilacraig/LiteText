@@ -45,6 +45,8 @@ AiSidebar::AiSidebar(AiService* service, QWidget* parent)
 
     m_tabs->addTab(m_proposalPane, AppIcons::get(IconId::AiProofread), QStringLiteral("选区建议"));
     m_tabs->addTab(m_chatPane, AppIcons::get(IconId::AiChat), QStringLiteral("AI 对话"));
+    connect(m_tabs, &QTabWidget::currentChanged, this, &AiSidebar::updateServiceLabel);
+    connect(m_chatPane, &AiChatPane::chatModelChanged, this, &AiSidebar::updateServiceLabel);
     root->addWidget(m_tabs, 1);
 
     applyTheme();
@@ -80,14 +82,16 @@ void AiSidebar::applyTheme() {
 
 void AiSidebar::updateSettingsSummary(const AiSettings& settings) {
     m_settings = settings;
-    if (!settings.enabled) {
-        m_serviceLabel->setText(QStringLiteral("AI 已关闭"));
-    } else {
-        m_serviceLabel->setText(QStringLiteral("模型：%1\n服务：%2").arg(settings.model, settings.endpointUrl));
-    }
     m_proposalPane->setSettings(settings);
     m_chatPane->setSettings(settings);
+    updateServiceLabel();
     m_stopBtn->setEnabled(isBusy());
+}
+
+void AiSidebar::updateServiceLabel() {
+    const auto model = m_tabs->currentWidget() == m_chatPane ? m_chatPane->activeModel() : m_settings.model;
+    m_serviceLabel->setText(m_settings.enabled ? QStringLiteral("模型：%1\n服务：%2").arg(model, m_settings.endpointUrl)
+                                               : QStringLiteral("AI 已关闭"));
 }
 
 void AiSidebar::setActiveDocument(const IDocument* doc) {
@@ -160,8 +164,13 @@ QString AiSidebar::lastRequestPreviewText() const {
     return m_proposalPane->lastSnapshotPreview();
 }
 
-void AiSidebar::onPaneBusyChanged(bool /*busy*/, const QString& status) {
+void AiSidebar::onPaneBusyChanged(bool busy, const QString& message) {
     const bool anyBusy = isBusy();
+    auto status = message;
+    if (m_chatPane->isBusy() && m_proposalPane->isBusy())
+        status = tr("正在生成选区建议和对话回复…");
+    else if (anyBusy && !busy)
+        status = m_chatPane->isBusy() ? tr("正在生成对话回复…") : tr("正在生成选区建议…");
     m_stopBtn->setEnabled(anyBusy);
     m_statusLabel->setText(QStringLiteral("状态：%1").arg(status));
     emit statusTextChanged(

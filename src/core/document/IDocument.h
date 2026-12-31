@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <optional>
 
 namespace litetext {
 
@@ -53,6 +54,11 @@ public:
 
     virtual QByteArray readRange(int64_t startByte, int64_t lengthBytes) const = 0;
     virtual QByteArray lineBytes(int64_t lineIndex) const = 0;
+    // 不支持快速测量行长的文档仅在全文不超过限额时读取。
+    virtual std::optional<QByteArray> boundedLineBytes(int64_t lineIndex, int64_t maxBytes) const {
+        if (byteLength() > maxBytes) return std::nullopt;
+        return lineBytes(lineIndex);
+    }
     virtual QByteArray allBytes() const { return readRange(0, byteLength()); }
     // Chunked streaming accessor avoiding full-document memory copies on large documents
     virtual bool streamAllBytes(const std::function<bool(const char* data, int len)>& writeChunk) const {

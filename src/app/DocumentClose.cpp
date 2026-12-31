@@ -1,4 +1,5 @@
 #include "DocumentManager.h"
+#include <QPointer>
 
 namespace litetext {
 
@@ -18,7 +19,9 @@ bool DocumentManager::closeTab(int index, bool interactive, bool draftAutoSaveAc
     const bool draft = doc->isUntitled() && draftAutoSaveActive;
     if (interactive && (draft ? doc->byteLength() > 0 : doc->isModified())) {
         const auto version = doc->contentVersion();
+        QPointer<DocumentManager> self(this);
         const auto choice = interaction(true)->askSaveBeforeClose(doc->displayName(), draft);
+        if (!self) return false;
         if (choice == SavePromptChoice::Cancel) return false;
 
         // 确认框内可能完成其他标签的异步保存和关闭，原来的下标与指针都可能失效。
@@ -31,7 +34,7 @@ bool DocumentManager::closeTab(int index, bool interactive, bool draftAutoSaveAc
             }
             if (!draft) m_host->setCurrentTabIndex(m_host->indexOfView(view));
             saveView(unchangedView(closedDocId, version), true);
-            if (savingDocument(closedDocId)) m_closeAfterSave = pending;
+            if (self && savingDocument(closedDocId)) m_closeAfterSave = pending;
             return false;
         }
     }
@@ -53,8 +56,18 @@ bool DocumentManager::closeTab(int index, bool interactive, bool draftAutoSaveAc
     return true;
 }
 
+QStringList DocumentManager::discardedDrafts() const {
+    QStringList ids;
+    for (auto it = m_closeDiscardedDocs.cbegin(); it != m_closeDiscardedDocs.cend(); ++it) {
+        auto* view = unchangedView(it.key(), it.value());
+        if (view && view->document()->isUntitled() && !view->draftId().isEmpty()) ids.append(view->draftId());
+    }
+    return ids;
+}
+
 bool DocumentManager::confirmCloseAllDocuments(bool draftAutoSaveActive, bool draftsFlushedOk) {
     if (!m_host) return true;
+    QPointer<DocumentManager> self(this);
     bool warnedDraftFailure = false;
     // 每次弹框后重新检查现有标签。放弃决定仅对提示时的正文版本有效。
     while (!isSaving()) {
@@ -83,8 +96,9 @@ bool DocumentManager::confirmCloseAllDocuments(bool draftAutoSaveActive, bool dr
                     QStringLiteral("无法将未命名草稿「%1」写入临时目录（目录可能只读、不可访问或磁盘空间不足）。\n请先另存为正式文件，或确认放弃后再退出。")
                         .arg(name));
             }
-            if (!unchangedView(id, version) || isSaving()) return false;
+            if (!self || !unchangedView(id, version) || isSaving()) return false;
             const auto choice = interaction(true)->askSaveBeforeClose(name, draft);
+            if (!self) return false;
             view = unchangedView(id, version);
             if (!view || isSaving() || choice == SavePromptChoice::Cancel) return false;
             if (choice == SavePromptChoice::Save) {

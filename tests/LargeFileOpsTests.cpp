@@ -329,6 +329,14 @@ void PhaseFourTests::fullFileReplaceAllAndDiffRoundTrip() {
     QCOMPARE(rxOk.replacedCount, qint64(2));
     QCOMPARE(rxOk.patched.read(0, rxOk.patched.size), QByteArrayLiteral("[10:alice]\r\n[20:bob]\r\n"));
 
+    // 捕获组的代理对恰好跨越分块边界，按片段导出也应完整保留。
+    const QByteArray capture = QByteArray(65535, 'a') + "😀";
+    QVERIFY(writeBytes(rxSrc, capture + "\r\n"));
+    const auto expanded = LargeFileOps::replaceAll(PagedFile::open(rxSrc), "^(.+)$", "$1$1$1$1",
+                                                   true, true, outPath, stop);
+    QVERIFY2(expanded.error.isEmpty(), qPrintable(expanded.error));
+    QCOMPARE(readAll(outPath), capture.repeated(4) + "\r\n");
+
     // 内存替换超出编辑条数上限时必须保持原文完整，两种匹配方式都可以继续流式导出。
     const QString densePath = dir.filePath("dense.txt");
     constexpr int hits = 200'001;

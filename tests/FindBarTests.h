@@ -34,6 +34,37 @@ private:
     }
 
 private slots:
+    void test_regular_tab_search_yields_and_cancels() {
+        MainWindow window(false);
+        auto* first = window.currentView();
+        auto* large = window.createNewTab({}, QByteArray(4 * 1024 * 1024, 'a') + "needle", true);
+        window.setCurrentTabIndex(0);
+        auto* bar = window.findReplaceBar();
+        bar->openFind("needle");
+        bar->setAllTabs(true);
+        bar->findNextAction();
+        QCOMPARE(window.currentView(), first);
+        bar->setQueryText("missing");
+        bar->findNextAction();
+        QTRY_VERIFY_WITH_TIMEOUT(bar->matchStatusText().contains("未找到"), 5000);
+        QCOMPARE(window.currentView(), first);
+        bar->setQueryText("needle");
+        bar->findNextAction();
+        QTRY_COMPARE_WITH_TIMEOUT(window.currentView(), large, 5000);
+        QCOMPARE(large->document()->selection().startByte, 4 * 1024 * 1024);
+        large->setInitialContent(QByteArray(256 * 1024 - 1, 'a') + QStringLiteral("K中").toUtf8() +
+                                 QByteArray(300000, 'a'), true);
+        bar->setQueryText(QStringLiteral("k中"));
+        bar->setMatchCase(false);
+        large->setByteSelection(0, 0);
+        bar->findNextAction();
+        QTRY_COMPARE(large->document()->selection().selectedBytes(), 6);
+        large->setByteSelection(large->document()->byteLength(), large->document()->byteLength());
+        bar->findPreviousAction();
+        QTRY_COMPARE(large->document()->selection().startByte, 256 * 1024 - 1);
+        QCOMPARE(large->document()->selection().selectedBytes(), 6);
+    }
+
     void test_all_tabs_scope_navigation_and_count() {
         MainWindow window(false);
         window.show();
@@ -441,6 +472,8 @@ private slots:
     }
 
     void test_highlights_remain_visible_with_find_focus_and_both_themes() {
+        QTemporaryDir screenshots;
+        QVERIFY(screenshots.isValid());
         auto& theme = ThemeManager::instance();
         const auto originalTheme = theme.selectedThemeId();
         const auto restoreTheme = qScopeGuard([&]() { theme.setThemeById(originalTheme); });
@@ -473,7 +506,7 @@ private slots:
             bar->countMatchesAction();
             QTRY_COMPARE_WITH_TIMEOUT(bar->cachedMatchCount(), 3LL, 2000);
             QTest::qWait(30);
-            QVERIFY(window.grab().save(QCoreApplication::applicationDirPath() +
+            QVERIFY(window.grab().save(screenshots.path() +
                 QStringLiteral("/find-highlight-%1.png").arg(name)));
         }
         QCOMPARE(view->document()->allBytes(), text);
@@ -531,6 +564,32 @@ private slots:
         QTest::qWait(80);
         QCOMPARE(bar->cachedMatchCount(), -1LL);
         QCOMPARE(button->text(), QStringLiteral("计数"));
+    }
+
+    void test_async_selection_stays_inside_original_range() {
+        for (const QByteArray& replacement : {QByteArray("xyz"), QByteArray("xy"), QByteArray("x")}) {
+            MainWindow window(false);
+            auto* view = window.currentScintillaView();
+            QByteArray prefix("xy:prefix:");
+            QByteArray middle(70000, 'a');
+            middle += "xy";
+            view->setInitialContent(prefix + middle + ":xy", true);
+            view->setByteSelection(prefix.size(), prefix.size() + middle.size());
+            auto* bar = window.findReplaceBar();
+            bar->openReplace("xy");
+            bar->setSelectionOnly(true);
+            bar->setReplaceText(QString::fromUtf8(replacement));
+            bar->replaceAllAction();
+            QVERIFY(bar->isReplacing());
+            bar->openFind("must not interrupt");
+            QTRY_VERIFY_WITH_TIMEOUT(!bar->isReplacing(), 5000);
+            QCOMPARE(view->document()->allBytes(), prefix + QByteArray(70000, 'a') + replacement + ":xy");
+            bar->setQueryText(QString::fromUtf8(replacement));
+            bar->setReplaceText("done");
+            bar->replaceAllAction();
+            QTRY_VERIFY_WITH_TIMEOUT(!bar->isReplacing(), 5000);
+            QCOMPARE(view->document()->allBytes(), prefix + QByteArray(70000, 'a') + "done:xy");
+        }
     }
 
     void test_unicode_folding_and_locked_selection_highlights_agree_with_count() {
@@ -598,8 +657,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(highlighted(first, 4), 2000);
         bar->countMatchesAction();
         QVERIFY(window.closeTab(0, false));
-        QTest::qWait(100);
-        QCOMPARE(window.currentView(), second);
+        QTRY_COMPARE(window.currentView(), second);
         QTRY_VERIFY_WITH_TIMEOUT(highlighted(second, 0), 2000);
     }
 

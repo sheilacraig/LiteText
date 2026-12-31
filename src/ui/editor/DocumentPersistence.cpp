@@ -8,7 +8,7 @@
 
 namespace litetext {
 
-PreflightResult ScintillaDocument::loadFromFile(const QString& path, const FileLimits& limits) {
+PreflightResult ScintillaDocument::loadFromFile(const QString& path, const FileLimits& limits) try {
     PreflightResult pre = TextCodec::inspect(path, limits, nullptr);
     if (pre.error != OpenError::None || !m_view) {
         return pre;
@@ -20,15 +20,25 @@ PreflightResult ScintillaDocument::loadFromFile(const QString& path, const FileL
         return pre;
     }
     auto loader = createLoader(pre.payloadBytes + 64);
-    const auto feed = [&](const char* data, int len) { return loader->AddData(data, len) == SC_STATUS_OK; };
+    int64_t received=0;
+    const auto feed = [&](const char* data, int len) {
+        received+=len;
+        return received<=pre.payloadBytes && loader->AddData(data, len)==SC_STATUS_OK;
+    };
     const bool ok = pre.prepared ? (pre.initialUtf8.isEmpty() || feed(pre.initialUtf8.constData(), int(pre.initialUtf8.size())))
         : FileIO::streamReadPayload(path, pre.encoding.hasBom, feed, &pre.errorMessage);
-    if (!ok || FileIO::queryDiskMeta(path) != pre.diskMeta) {
+    if (!pre.paged) pre.initialUtf8=QByteArray();
+    if (!ok || received!=pre.payloadBytes || FileIO::queryDiskMeta(path) != pre.diskMeta) {
         pre.error = OpenError::CannotOpen;
         if (pre.errorMessage.isEmpty()) pre.errorMessage = tr("文件已变化，未替换当前文档。");
         return pre;
     }
     return attachLoadedFile(path, pre, reinterpret_cast<intptr_t>(loader->ConvertToDocument()));
+} catch (const std::bad_alloc&) {
+    PreflightResult failed;
+    failed.error=OpenError::CannotOpen;
+    failed.errorMessage=tr("打开文件时内存不足。");
+    return failed;
 }
 
 PreflightResult ScintillaDocument::attachLoadedFile(const QString& path, const PreflightResult& pre,
@@ -42,27 +52,26 @@ PreflightResult ScintillaDocument::attachLoadedFile(const QString& path, const P
         failed.errorMessage=tr("文件在加载期间发生变化，已取消打开。");
         return failed;
     }
-    m_pages.reset();
-    m_formats.clear();
+    std::unique_ptr<Pages> pages;
     if (pre.paged) {
-        m_pages = std::make_unique<Pages>();
-        m_pages->file = std::move(source);
-        m_pages->loaded = pre.initialUtf8;
-        buildIndex();
+        pages=std::make_unique<Pages>();
+        pages->file=std::move(source);
+        pages->loaded=pre.initialUtf8;
     }
-    setLongLineMode(pre.paged || pre.maxLineBytes > kLongLineThreshold);
+    const bool wasLong=m_longLineMode;
     const bool wasReadOnly = isReadOnly();
-    if (docPointer) {
-        emit beforeContentMutated();
-        m_batchEditing = true;
-        m_encoding = pre.encoding;
-        m_view = m_primaryView;
-        m_view->send(SCI_SETDOCPOINTER, 0, docPointer);
-        m_view->send(SCI_SETCODEPAGE, SC_CP_UTF8);
-        emit backingDocumentReset();
-    }
+    emit beforeContentMutated();
+    m_batchEditing = true;
+    m_pages=std::move(pages);
+    m_formats.clear();
+    m_longLineMode=pre.paged || pre.maxLineBytes>kLongLineThreshold;
+    m_encoding = pre.encoding;
+    m_view = m_primaryView;
+    if (m_longLineMode) m_view->send(SCI_SETWRAPMODE, SC_WRAP_NONE);
+    m_view->send(SCI_SETDOCPOINTER, 0, docPointer);
+    m_view->send(SCI_SETCODEPAGE, SC_CP_UTF8);
     if (m_pages) m_pages->loadedLines=lineCount();
-    m_view->send(SCI_SETENDATLASTLINE,!m_pages);
+    m_view->send(SCI_SETENDATLASTLINE,!m_pages || byteLength()==totalBytes());
     applyEolModeToView(pre.encoding.eol);
     m_view->send(SCI_EMPTYUNDOBUFFER);
     m_view->send(SCI_SETUNDOCOLLECTION, 1);
@@ -75,6 +84,7 @@ PreflightResult ScintillaDocument::attachLoadedFile(const QString& path, const P
         m_detectedLanguage = TextLanguage::PlainText;
         m_detectionVersion = 0;
         m_filePath.clear();
+        m_diskEncoding.clear();
         m_untitledName = tr("%1 [切片 %2]").arg(QFileInfo(path).fileName()).arg(pre.sliceStart);
         clearDraftIdentity();
         m_diskMeta = {};
@@ -90,20 +100,24 @@ PreflightResult ScintillaDocument::attachLoadedFile(const QString& path, const P
         m_diskEncoding = pre.encoding.name;
     }
     ++m_contentVersion;
+    loadMarks();
     m_batchEditing = false;
 
+    // 文档身份、磁盘元数据、页面与正文全部就绪后再通知分屏和状态栏。
+    emit backingDocumentReset();
+    if (m_longLineMode!=wasLong) emit longLineModeChanged();
     emit languageChanged();
-    loadMarks();
+    if (m_pages) buildIndex();
     emit stateChanged();
     emit selectionChanged();
     return pre;
 }
 
 SaveResult ScintillaDocument::saveToFile(const QString& targetPath, bool checkExternalModification) {
-    if (m_replacing) {
+    if (m_replacing || isImeComposing()) {
         SaveResult r;
         r.error = SaveError::WriteFailed;
-        r.errorMessage = QStringLiteral("正在应用替换，请等待完成或取消后再保存。");
+        r.errorMessage = QStringLiteral("请先完成或取消替换、输入法组词，再保存。");
         return r;
     }
     if (!m_view) {
@@ -157,7 +171,9 @@ bool ScintillaDocument::acceptSavedSnapshot(const QString& path, const FileDiskM
     }
     if (path != m_filePath) m_markDirty = true;
     m_filePath = path;
-    m_diskEncoding = m_encoding.name;
+    m_diskEncoding = savedVersion != m_contentVersion && !m_savingEncoding.isEmpty()
+        ? m_savingEncoding : m_encoding.name;
+    m_savingEncoding.clear();
     clearDraftIdentity();
     m_diskMeta = meta;
     if (m_pages) {
@@ -170,7 +186,11 @@ bool ScintillaDocument::acceptSavedSnapshot(const QString& path, const FileDiskM
         m_pages->redo.clear();
         buildIndex();
     }
-    if (savedVersion == m_contentVersion) {
+    if (savedVersion == m_contentVersion && m_markBatch) {
+        // 写盘期间开始的临时替换还未推进版本，磁盘对应的仍是批次开始时的正文和标注。
+        m_view->send(SCI_SETUNDOSAVEPOINT,static_cast<uptr_t>(m_markBatch->first));
+        writeMarks(m_markBatch->original.spans(),false);
+    } else if (savedVersion == m_contentVersion) {
         m_view->send(SCI_SETSAVEPOINT);
         writeMarks(m_marks.spans(), true);
     } else {

@@ -40,6 +40,7 @@ private:
     QMap<QString, QString> m_endpointKeys;
     QString m_activeEndpointKey;
     bool m_updatingKeyField = false;
+    bool m_pendingApiKey = false;
 
     QCheckBox* m_enabledCheck = nullptr;
     QLineEdit* m_endpointEdit = nullptr;

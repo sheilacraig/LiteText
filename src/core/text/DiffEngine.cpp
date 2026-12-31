@@ -1,159 +1,154 @@
 #include "DiffEngine.h"
-#include "GraphemeUtils.h"
 
+#include <QHash>
+#include <QTextBoundaryFinder>
 #include <algorithm>
 #include <cstdint>
-#include <functional>
-#include <vector>
+#include <cstdlib>
+#include <iterator>
+#include <optional>
+#include <span>
+#include <utility>
 
 namespace litetext {
-
 namespace {
 
-bool isStopped(const std::atomic<bool>* stop, qsizetype step) {
-    return (step & 4095) == 0 && stop && stop->load(std::memory_order_relaxed);
+struct Token {
+    QStringView text;
+    uint32_t id;
+};
+using Tokens = std::span<const Token>;
+using Split = std::pair<qsizetype, qsizetype>;
+
+bool stopped(const std::atomic<bool>* stop) {
+    return stop && stop->load(std::memory_order_relaxed);
 }
 
-template <typename Token>
-QVector<DiffSegment> lcsDiffTokens(const QVector<Token>& a,
-                                   const QVector<Token>& b,
-                                   const std::function<QString(const Token&)>& toStr,
-                                   const std::atomic<bool>* stop) {
-    const qsizetype n = a.size();
-    const qsizetype m = b.size();
-
-    qsizetype prefix = 0;
-    while (prefix < n && prefix < m && a[prefix] == b[prefix]) {
-        if (isStopped(stop, prefix)) return {};
-        ++prefix;
-    }
-    qsizetype suffix = 0;
-    while (suffix < (n - prefix) && suffix < (m - prefix) &&
-           a[n - 1 - suffix] == b[m - 1 - suffix]) {
-        if (isStopped(stop, suffix)) return {};
-        ++suffix;
-    }
-
-    QVector<DiffSegment> out;
-    auto pushSeg = [&](DiffSegment::Kind kind, const QString& text) {
-        if (text.isEmpty()) return;
-        if (!out.isEmpty() && out.last().kind == kind) {
-            out.last().text += text;
-        } else {
-            out.push_back({kind, text});
-        }
+// 两侧共用字典，哈希碰撞由 QHash 校验原文，搜索内层只需比较整数。
+QVector<Token> tokenize(const QString& text, bool byGrapheme, QHash<QStringView, uint32_t>& ids,
+                        const std::atomic<bool>* stop) {
+    QVector<Token> tokens;
+    qsizetype start = 0;
+    auto add = [&](qsizetype end) {
+        const auto view = QStringView(text).sliced(start, end - start);
+        auto& id = ids[view];
+        if (!id) id = static_cast<uint32_t>(ids.size());
+        tokens.append({view, id});
+        start = end;
     };
-
-    for (qsizetype i = 0; i < prefix; ++i) {
-        if (isStopped(stop, i)) return {};
-        pushSeg(DiffSegment::Kind::Equal, toStr(a[i]));
-    }
-
-    const qsizetype midN = n - prefix - suffix;
-    const qsizetype midM = m - prefix - suffix;
-
-    if (midN == 0) {
-        for (qsizetype j = 0; j < midM; ++j) {
-            if (isStopped(stop, j)) return {};
-            pushSeg(DiffSegment::Kind::Insert, toStr(b[prefix + j]));
-        }
-    } else if (midM == 0) {
-        for (qsizetype i = 0; i < midN; ++i) {
-            if (isStopped(stop, i)) return {};
-            pushSeg(DiffSegment::Kind::Delete, toStr(a[prefix + i]));
-        }
-    } else if (midN > 9'000'000 / midM || midN > 65535 || midM > 65535) {
-        for (qsizetype i = 0; i < midN; ++i) {
-            if (isStopped(stop, i)) return {};
-            pushSeg(DiffSegment::Kind::Delete, toStr(a[prefix + i]));
-        }
-        for (qsizetype j = 0; j < midM; ++j) {
-            if (isStopped(stop, j)) return {};
-            pushSeg(DiffSegment::Kind::Insert, toStr(b[prefix + j]));
-        }
+    if (byGrapheme) {
+        QTextBoundaryFinder finder(QTextBoundaryFinder::Grapheme, text);
+        for (auto end = finder.toNextBoundary(); end >= 0; end = finder.toNextBoundary()) add(end);
     } else {
-        std::vector<uint16_t> dp(static_cast<size_t>(midN + 1) * static_cast<size_t>(midM + 1), 0);
-        auto at = [&](qsizetype i, qsizetype j) -> uint16_t& {
-            return dp[static_cast<size_t>(i) * static_cast<size_t>(midM + 1) + static_cast<size_t>(j)];
-        };
+        for (qsizetype i = 0; i < text.size(); ++i) {
+            if (!(i & 4095) && stopped(stop)) return {};
+            if (text[i] == '\r' && i + 1 < text.size() && text[i + 1] == '\n') ++i;
+            if (text[i] == '\n' || text[i] == '\r') add(i + 1);
+        }
+        if (start < text.size()) add(text.size());
+    }
+    return tokens;
+}
 
-        for (qsizetype i = midN - 1; i >= 0; --i) {
-            if (stop && stop->load(std::memory_order_relaxed)) return {};
-            for (qsizetype j = midM - 1; j >= 0; --j) {
-                if (a[prefix + i] == b[prefix + j]) {
-                    at(i, j) = at(i + 1, j + 1) + 1;
-                } else {
-                    at(i, j) = std::max(at(i + 1, j), at(i, j + 1));
+// 双向 Myers 只保留当前两条搜索前沿。递归前释放前沿，差异过大时按整段显示。
+std::optional<Split> bisect(Tokens a, Tokens b, const std::atomic<bool>* stop) {
+    const auto n = std::ssize(a), m = std::ssize(b);
+    const auto delta = n - m;
+    constexpr qsizetype maxDistance = 2048;
+    if (std::abs(delta) > maxDistance) return std::nullopt;
+    const auto limit = std::min<qsizetype>(maxDistance / 2, (n + m + 1) / 2);
+    const auto center = limit + 1;
+    QVector<qsizetype> front(2 * limit + 3, -1), back(2 * limit + 3, -1);
+    front[center + 1] = back[center + 1] = 0;
+    for (qsizetype d = 0; d <= limit; ++d) {
+        if (stopped(stop)) return std::nullopt;
+        for (bool reverse : {false, true}) {
+            auto& current = reverse ? back : front;
+            const auto& other = reverse ? front : back;
+            const auto otherDepth = reverse ? d : d - 1;
+            for (auto k = -d; k <= d; k += 2) {
+                const auto i = center + k;
+                auto x = k == -d || (k != d && current[i - 1] < current[i + 1])
+                           ? current[i + 1] : current[i - 1] + 1;
+                auto y = x - k;
+                if (x < 0 || y < 0 || x > n || y > m) {
+                    current[i] = -1;
+                    continue;
+                }
+                while (x < n && y < m && a[reverse ? n - 1 - x : x].id == b[reverse ? m - 1 - y : y].id) {
+                    if (!(x & 4095) && stopped(stop)) return std::nullopt;
+                    ++x;
+                    ++y;
+                }
+                current[i] = x;
+                const auto opposite = delta - k;
+                if (std::abs(delta) % 2 == (reverse ? 0 : 1) && std::abs(opposite) <= otherDepth &&
+                    other[center + opposite] >= n - x) {
+                    return reverse ? Split{n - x, m - y} : Split{x, y};
                 }
             }
         }
-
-        qsizetype i = 0, j = 0, steps = 0;
-        while (i < midN && j < midM) {
-            if (isStopped(stop, ++steps)) return {};
-            if (a[prefix + i] == b[prefix + j]) {
-                pushSeg(DiffSegment::Kind::Equal, toStr(a[prefix + i]));
-                ++i; ++j;
-            } else if (at(i + 1, j) >= at(i, j + 1)) {
-                pushSeg(DiffSegment::Kind::Delete, toStr(a[prefix + i]));
-                ++i;
-            } else {
-                pushSeg(DiffSegment::Kind::Insert, toStr(b[prefix + j]));
-                ++j;
-            }
-        }
-        while (i < midN) {
-            if (isStopped(stop, ++steps)) return {};
-            pushSeg(DiffSegment::Kind::Delete, toStr(a[prefix + i]));
-            ++i;
-        }
-        while (j < midM) {
-            if (isStopped(stop, ++steps)) return {};
-            pushSeg(DiffSegment::Kind::Insert, toStr(b[prefix + j]));
-            ++j;
-        }
     }
+    return std::nullopt;
+}
 
-    for (qsizetype i = n - suffix; i < n; ++i) {
-        if (isStopped(stop, i)) return {};
-        pushSeg(DiffSegment::Kind::Equal, toStr(a[i]));
+void compare(Tokens a, Tokens b, QVector<DiffSegment>& out, const std::atomic<bool>* stop) {
+    using Kind = DiffSegment::Kind;
+    if (stopped(stop)) return;
+    auto append = [&](Kind kind, Tokens run) {
+        if (run.empty()) return;
+        const auto begin = run.front().text.begin();
+        const QStringView text(begin, run.back().text.end() - begin);
+        if (!out.isEmpty() && out.last().kind == kind) out.last().text += text;
+        else out.append({kind, text.toString()});
+    };
+    size_t prefix = 0;
+    while (prefix < a.size() && prefix < b.size() && a[prefix].id == b[prefix].id) {
+        if (!(prefix & 4095) && stopped(stop)) return;
+        ++prefix;
     }
-    return out;
+    append(Kind::Equal, a.first(prefix));
+    a = a.subspan(prefix);
+    b = b.subspan(prefix);
+    size_t suffix = 0;
+    while (suffix < a.size() && suffix < b.size() && a[a.size() - 1 - suffix].id == b[b.size() - 1 - suffix].id) {
+        if (!(suffix & 4095) && stopped(stop)) return;
+        ++suffix;
+    }
+    const auto tail = a.last(suffix);
+    a = a.first(a.size() - suffix);
+    b = b.first(b.size() - suffix);
+    const auto split = a.empty() || b.empty() ? std::nullopt : bisect(a, b, stop);
+    if (stopped(stop)) return;
+    if (split && (split->first || split->second) &&
+        (split->first < std::ssize(a) || split->second < std::ssize(b))) {
+        const auto [x, y] = *split;
+        compare(a.first(x), b.first(y), out, stop);
+        compare(a.subspan(x), b.subspan(y), out, stop);
+    } else {
+        append(Kind::Delete, a);
+        append(Kind::Insert, b);
+    }
+    append(Kind::Equal, tail);
 }
 
 } // namespace
 
 QVector<DiffSegment> DiffEngine::compute(const QString& original, const QString& suggested,
                                          const std::atomic<bool>* stop) {
-    if (stop && stop->load(std::memory_order_relaxed)) return {};
+    if (stopped(stop)) return {};
     if (original == suggested) {
-        return original.isEmpty()
-            ? QVector<DiffSegment>{}
-            : QVector<DiffSegment>{{DiffSegment::Kind::Equal, original}};
+        return original.isEmpty() ? QVector<DiffSegment>{}
+                                  : QVector<DiffSegment>{{DiffSegment::Kind::Equal, original}};
     }
-    if (original.size() <= 3000 && suggested.size() <= 3000) {
-        const auto a = GraphemeUtils::splitGraphemes(original);
-        const auto b = GraphemeUtils::splitGraphemes(suggested);
-        return lcsDiffTokens<QString>(a, b, [](const QString& s) { return s; }, stop);
-    }
-    auto splitKeepNewline = [stop](const QString& s) {
-        QVector<QString> lines;
-        qsizetype start = 0;
-        for (qsizetype i = 0; i < s.size(); ++i) {
-            if (isStopped(stop, i)) return QVector<QString>{};
-            if (s[i] == QLatin1Char('\n') || s[i] == QLatin1Char('\r')) {
-                if (s[i] == '\r' && i + 1 < s.size() && s[i + 1] == '\n') ++i;
-                lines.push_back(s.mid(start, i - start + 1));
-                start = i + 1;
-            }
-        }
-        if (start < s.size()) lines.push_back(s.mid(start));
-        return lines;
-    };
-    const auto a = splitKeepNewline(original);
-    const auto b = splitKeepNewline(suggested);
-    if (stop && stop->load(std::memory_order_relaxed)) return {};
-    return lcsDiffTokens<QString>(a, b, [](const QString& s) { return s; }, stop);
+    const bool byGrapheme = original.size() <= 3000 && suggested.size() <= 3000;
+    QHash<QStringView, uint32_t> ids;
+    const auto a = tokenize(original, byGrapheme, ids, stop);
+    const auto b = tokenize(suggested, byGrapheme, ids, stop);
+    QVector<DiffSegment> result;
+    compare(a, b, result, stop);
+    if (stopped(stop)) return {};
+    return result;
 }
 
 } // namespace litetext

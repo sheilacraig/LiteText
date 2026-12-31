@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 class ScintillaEditBase;
 namespace Scintilla { class ILoader; }
@@ -67,6 +68,7 @@ public:
     bool isPagedSaving() const { return m_pages && m_pages->saving; }
     bool isUserReadOnly() const { return m_pages && m_pages->saving ? m_pages->readOnly : isReadOnly(); }
     bool isApplyingReplacement() const override { return m_replacing; }
+    bool isImeComposing() const;
     bool usesLongLineMode() const override { return m_longLineMode; }
     bool isPaged() const override { return bool(m_pages); }
     void lockPagedSave(bool lock) override;
@@ -94,6 +96,7 @@ public:
 
     QByteArray readRange(int64_t startByte, int64_t lengthBytes) const override;
     QByteArray lineBytes(int64_t lineIndex) const override;
+    std::optional<QByteArray> boundedLineBytes(int64_t lineIndex, int64_t maxBytes) const override;
     bool streamAllBytes(const std::function<bool(const char* data, int len)>& writeChunk) const override;
     SelectionRange selection() const override;
     SelectionRange selectionGeometry() const;
@@ -145,7 +148,11 @@ public:
     // Draft identity tracking
     const QString& draftId() const { return m_draftId; }
     void setDraftId(const QString& id) {
-        if (m_draftId != id) m_markWriteGen->fetch_add(1, std::memory_order_acq_rel);
+        if (m_draftId != id) {
+            m_markWriteGen->fetch_add(1, std::memory_order_acq_rel);
+            if (!m_marks.spans().isEmpty()) m_markDirty = true;
+            m_lastSavedDraftVersion = 0;
+        }
         m_draftId = id;
     }
     uint64_t lastSavedDraftVersion() const { return m_lastSavedDraftVersion; }
@@ -166,9 +173,13 @@ public:
     void setByteSelection(int64_t startByte, int64_t endByte);
     void insertUtf8AtCaret(const QByteArray& utf8Text);
     bool isBatchEditing() const { return m_batchEditing; }
-    void notifyExternalTextModified();
+    void notifyExternalTextModified(int64_t position = -1, int64_t inserted = 0);
 
 signals:
+    void pageLayoutChanged();
+    void pageScrollRequested(qint64 row,qint64 x);
+    void pageEndRequested(qint64 position);
+    void pageLineOffsetChanged();
     void pageStatus(const QString& message);
     void pageNavigationCancelled();
     void fileMatchReady(qint64 start, qint64 end);
@@ -179,10 +190,13 @@ signals:
     void selectionChanged();
     void languageChanged();
     void longLineModeChanged();
-    void markLayoutChanged();
+    void markLayoutChanged(bool prepareFonts);
     void draftMarksSettled(bool ok);
 
 private:
+    friend class ScintillaEditorView;
+    bool m_processingImeEvent = false;
+    bool m_imeTextChanged = false;
     struct Pages {
         PagedFile file;
         PagedFile::Index index;
@@ -204,7 +218,17 @@ private:
         }
     };
     TextMarks m_marks;
+    struct MarkBatch {
+        TextMarks original;
+        TextMarks::Spans previousMarks;
+        int first;
+        bool dirty, captured;
+    };
+    std::optional<MarkBatch> m_markBatch;
+    void beginMarkBatch();
+    void finishMarkBatch(bool commit);
     TextMarks::Spans m_savingMarks;
+    QString m_savingEncoding;
     TextMarks::Spans m_lastFontSpans;
     uint64_t m_markVersion = 0;
     std::shared_ptr<std::atomic<uint64_t>> m_markWriteGen = std::make_shared<std::atomic<uint64_t>>(0);
@@ -225,6 +249,7 @@ private:
     void marksEdited();
     void trackSplice(int type,qint64 pos,qint64 length);
     std::unique_ptr<Pages> m_pages;
+    std::shared_ptr<const PagedFile> snapshotPage(bool& changed) const;
     SerialTaskQueue m_indexTasks, m_pageTasks;
     void buildIndex();
     void setPageLineOffset(qint64 offset);
@@ -248,7 +273,7 @@ private:
     void detectLanguage();
     void scheduleLanguageDetection();
     void setLongLineMode(bool enabled);
-    void refreshLongLineMode();
+    void refreshLongLineMode(int64_t position = -1, int64_t inserted = 0);
 
     QPointer<ScintillaEditBase> m_primaryView;
     QPointer<ScintillaEditBase> m_view;
