@@ -55,7 +55,7 @@ private slots:
         QCOMPARE(QByteArray(stack.CurrentText(3, 3), 3), QByteArray("abc"));
         QVERIFY(!stack.CurrentText(4));
         // 用长度溢出可重复地触发分配前的异常路径，不实际耗尽内存。
-        QVERIFY_EXCEPTION_THROWN(stack.Push("x", SIZE_MAX), std::length_error);
+        QVERIFY_THROWS_EXCEPTION(std::length_error, stack.Push("x", SIZE_MAX));
         QVERIFY(stack.CurrentText(0, large.size()));
         QCOMPARE(stack.CurrentText(0, large.size())[large.size()-1], 'x');
         stack.MoveBack(1);
@@ -63,17 +63,17 @@ private slots:
         QCOMPARE(QByteArray(stack.TextAt(0, 4), 4), QByteArray("abde"));
         QVERIFY(!stack.TextAt(0, 5));
         stack.SetCurrent(100);
-        QVERIFY_EXCEPTION_THROWN(stack.Push("x", 1), std::out_of_range);
+        QVERIFY_THROWS_EXCEPTION(std::out_of_range, stack.Push("x", 1));
 
         Scintilla::Internal::UndoHistory history;
         bool sequence = false;
         using Scintilla::Internal::ActionType;
         history.AppendAction(ActionType::insert, 0, "abc", 3, sequence);
-        QVERIFY_EXCEPTION_THROWN(history.SetCurrent(-1, 3), std::out_of_range);
-        QVERIFY_EXCEPTION_THROWN(history.SetCurrent(2, 3), std::out_of_range);
+        QVERIFY_THROWS_EXCEPTION(std::out_of_range, history.SetCurrent(-1, 3));
+        QVERIFY_THROWS_EXCEPTION(std::out_of_range, history.SetCurrent(2, 3));
         QCOMPARE(history.Current(), 1);
         history.PushUndoActionType(static_cast<int>(ActionType::insert), 3);
-        QVERIFY_EXCEPTION_THROWN(history.ChangeLastUndoActionText(SIZE_MAX, "x"), std::length_error);
+        QVERIFY_THROWS_EXCEPTION(std::length_error, history.ChangeLastUndoActionText(SIZE_MAX, "x"));
         QCOMPARE(history.Length(1), 0);
         history.ChangeLastUndoActionText(1, "d");
         QCOMPARE(history.Text(1), std::string_view("d"));
