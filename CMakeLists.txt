@@ -22,7 +22,7 @@ if(BUILD_TESTING OR LITETEXT_BUILD_BENCHMARKS)
 endif()
 
 if(MSVC)
-    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/permissive-;/EHsc;/sdl;/guard:cf>")
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/permissive-;/EHsc;/guard:cf>")
     add_link_options(/GUARD:CF /DYNAMICBASE /NXCOMPAT /CETCOMPAT)
 elseif(MINGW)
     add_link_options(-Wl,--dynamicbase,--nxcompat,--high-entropy-va)
@@ -44,6 +44,11 @@ endif()
 
 include(cmake/scintilla.cmake)
 include(cmake/lexilla.cmake)
+
+if(MSVC)
+    # /sdl 会把 strncpy 等 CRT 弃用警告升级为错误；第三方 Scintilla/Lexilla 源码仍在使用，故仅对本项目目标启用。
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/sdl>")
+endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
     add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra>")
