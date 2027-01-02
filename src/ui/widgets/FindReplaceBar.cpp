@@ -198,6 +198,7 @@ void FindReplaceBar::setStatusMessage(const QString& message) {
 
 void FindReplaceBar::setTargetView(IEditorView* view) {
     if (m_view == view) return;
+    m_restoreReplaceSelectionOnly = false;
     cancelTabSearch();
     cancelReplacement();
     if (m_view) m_view->setSearchHighlights({}, {});
@@ -270,6 +271,7 @@ void FindReplaceBar::onDocumentChanged(IEditorView* view) {
 
 void FindReplaceBar::openFind(const QString& initialQuery) {
     if (isReplacing()) return;
+    m_restoreReplaceSelectionOnly = false;
     if (isHidden()) setAllTabs(false);
     m_replaceRow->setVisible(false);
     if (!initialQuery.isEmpty() && !initialQuery.contains(QLatin1Char('\n')) && !initialQuery.contains(QLatin1Char('\r'))) {
@@ -294,10 +296,12 @@ void FindReplaceBar::openReplace(const QString& initialQuery) {
     }
     if (m_view && m_view->document()) {
         const SelectionRange sel = m_view->document()->selection();
-        if (!sel.isEmpty() && sel.selectedBytes() > 0 && (initialQuery.contains(QLatin1Char('\n')) || initialQuery.contains(QLatin1Char('\r')))) {
+        if (!sel.isEmpty() && (m_restoreReplaceSelectionOnly || initialQuery.contains(QLatin1Char('\n')) ||
+                               initialQuery.contains(QLatin1Char('\r')))) {
             m_selectionOnlyCheck->setChecked(true);
         }
     }
+    m_restoreReplaceSelectionOnly = false;
     if (m_selectionOnlyCheck->isChecked()) {
         captureSelectionScope();
         invalidateCache();
@@ -403,6 +407,8 @@ void FindReplaceBar::hideEvent(QHideEvent* event) {
     if (isReplacing()) requestCancellation();
     else invalidateCache();
     if (isHidden()) {
+        // 只记住替换栏的选区偏好，重开时从当前文档重新获取范围。
+        m_restoreReplaceSelectionOnly = !m_replaceRow->isHidden() && selectionOnly();
         const QSignalBlocker blocker(m_allTabsCheck);
         m_allTabsCheck->setChecked(false);
         const QSignalBlocker selBlocker(m_selectionOnlyCheck);

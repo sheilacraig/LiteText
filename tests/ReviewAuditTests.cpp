@@ -271,7 +271,8 @@ void PhaseFourTests::auditLargeFileCrLfAndPagedSafety() {
         QCOMPARE(fRes.outputLines, qint64(2));
         QCOMPARE(splitCrLfOrCrOrLfLines(readAll(filterOut)).size(), 2);
 
-        const auto qRes = LargeFileOps::queryPaged(PagedFile::open(filterSrc), fq, stop);
+        // 显式启用正文提取，默认只统计匹配并返回预览。
+        const auto qRes = LargeFileOps::queryPaged(PagedFile::open(filterSrc), fq, stop, 2, 1024);
         QVERIFY2(qRes.error.isEmpty(), qPrintable(qRes.error));
         QCOMPARE(qRes.count, qint64(2));
         QCOMPARE(splitCrLfOrCrOrLfLines(qRes.extracted).size(), 2);
@@ -421,7 +422,8 @@ void PhaseFourTests::auditFindBarAndTableGridGuards() {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const QString csv = dir.filePath(QStringLiteral("grid_fail.csv"));
-        QVERIFY(writeBytes(csv, "colA,colB\n1,2\n3,4\n"));
+        // 第二条记录超出首次读取的 512 KiB 缓存，删除文件后必须重新读盘。
+        QVERIFY(writeBytes(csv, QByteArray("colA,colB\n1,2\n3,") + QByteArray(512 * 1024, '4') + "\n"));
         data::Table table;
         std::atomic<bool> stop{false};
         QVERIFY(table.open(csv, ',', stop));
@@ -430,7 +432,6 @@ void PhaseFourTests::auditFindBarAndTableGridGuards() {
         grid.reset(std::move(table));
         QCOMPARE(grid.data(grid.index(0, 0), Qt::EditRole).toString(), QStringLiteral("1"));
 
-        // Remove underlying file and force cache miss on row 1.
         QVERIFY(QFile::remove(csv));
         const QVariant editVal = grid.data(grid.index(1, 0), Qt::EditRole);
         QVERIFY(!editVal.isValid());

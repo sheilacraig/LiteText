@@ -197,11 +197,16 @@ void IntegrationTests::test_find_replace_bar_reopen_replace_captures_new_selecti
     // 4. Select last 'a', reopen Replace bar (Ctrl+H flow)
     ed->setByteSelection(4, 5);
     bar->openReplace(QStringLiteral("a"));
+    QVERIFY(bar->selectionOnly());
     // 5. Replace all 'a' -> 'Z'
     bar->setReplaceText(QStringLiteral("Z"));
     bar->replaceAllAction();
 
     QCOMPARE(ed->document()->allBytes(), QByteArray("a b Z"));
+    bar->hide();
+    ed->setByteSelection(0, 0);
+    bar->openReplace(QStringLiteral("a"));
+    QVERIFY(!bar->selectionOnly());
 }
 
 void IntegrationTests::test_find_range_and_counts_follow_document_edits() {

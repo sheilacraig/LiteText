@@ -199,7 +199,12 @@ void PhaseFourTests::frequencySpillCombinesCountsBeforeRanking() {
     const auto r = LargeFileOps::queryPaged(source, q, stop, 0, 2 * 1024 * 1024, {}, {}, temp);
     QVERIFY(QDir(temp).exists());
     QVERIFY(QDir(temp).isEmpty());
-    QVERIFY(!LargeFileOps::queryPaged(source, q, stop, 0, 1024, {}, {}, file.fileName()).error.isEmpty());
+    // 首选目录指向普通文件时，回退到系统临时目录也应得到相同的排名。
+    const auto fallback = LargeFileOps::queryPaged(source, q, stop, 0, 2 * 1024 * 1024, {}, {}, file.fileName());
+    QVERIFY2(fallback.error.isEmpty(), qPrintable(fallback.error));
+    QCOMPARE(fallback.count, r.count);
+    QCOMPARE(fallback.truncated, r.truncated);
+    QCOMPARE(fallback.extracted, r.extracted);
     QVERIFY2(r.error.isEmpty(), qPrintable(r.error));
     QCOMPARE(r.count, 23);
     QVERIFY(r.truncated);
