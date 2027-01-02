@@ -240,9 +240,8 @@ void PhaseFourTests::auditLargeFileCrLfAndPagedSafety() {
         const QString src = dir.filePath(QStringLiteral("cr_lf_dedupe.txt"));
         const QString outFast = dir.filePath(QStringLiteral("dedupe_fast.txt"));
         const QString outExt = dir.filePath(QStringLiteral("dedupe_ext.txt"));
-        // 4 distinct lines: "keep\r", "drop\n", "drop\n" (dup), "\n" -> kept: "keep\r", "drop\n", "\n" (3 lines)
-        // Better: "keep\r", "keep\r" (dup), "\n" -> kept: "keep\r" + "\n" MUST stay 2 lines!
-        const QByteArray payload = QByteArray("keep\rkeep\r\n");
+        // 3 lines: "keep\r", "keep\r\n" (dup), "\n" (empty LF) -> kept: "keep\r" + "\n" (2 lines)
+        const QByteArray payload = QByteArray("keep\rkeep\r\n\n");
         QVERIFY(writeBytes(src, payload));
         ExternalDedupeOptions fastOpts;
         fastOpts.memoryBudgetBytes = 1024 * 1024;
@@ -286,7 +285,7 @@ void PhaseFourTests::auditLargeFileCrLfAndPagedSafety() {
         MergeOptions mergeOpts;
         mergeOpts.inputPaths = {m1, m2};
         mergeOpts.outputPath = merged;
-        mergeOpts.ensureNewlineBetween = false;
+        mergeOpts.ensureNewlineBetween = true;
         const auto mRes = LargeFileOps::mergeFiles(mergeOpts, stop);
         QVERIFY2(mRes.ok, qPrintable(mRes.error));
         QCOMPARE(splitCrLfOrCrOrLfLines(readAll(merged)).size(), 3);

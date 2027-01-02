@@ -510,7 +510,15 @@ bool DocumentManager::reloadFromDisk(bool interactive, bool confirmDiscard) {
     const QString path = view->document()->filePath();
     if (view->document()->isApplyingReplacement()) return false;
     FileLimits limits;
-    // 从磁盘重新加载时允许自动重新识别编码（外部编辑器可能修改了文件编码）。
+    // 无 BOM 的显式非 UTF-8 编码在外部未改写 BOM 时保留用户解码选择；若磁盘已带 BOM 则自动识别。
+    const auto enc = view->document()->encoding();
+    if (!enc.name.isEmpty() && enc.name != QStringLiteral("UTF-8") && !enc.hasBom) {
+        QFile probe(path);
+        QByteArray head;
+        if (probe.open(QIODevice::ReadOnly)) head = probe.read(3);
+        const bool hasDiskBom = head.startsWith("\xEF\xBB\xBF") || head.startsWith("\xFF\xFE") || head.startsWith("\xFE\xFF");
+        if (!hasDiskBom) limits.requestedEncoding = enc.name;
+    }
     limits.forcePaged = view->document()->isPaged();
     if (interactive && m_reloadHandler) {
         m_reloadHandler(path, limits, view->document()->docId(), view->document()->contentVersion());

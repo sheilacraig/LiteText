@@ -7,6 +7,7 @@
 #include "LocalFileDrop.h"
 #include "ui/editor/EditorTools.h"
 #include "ui/widgets/FindReplaceBar.h"
+#include "ui/widgets/QtUserInteraction.h"
 #include <QCloseEvent>
 #include <QAbstractButton>
 #include <QDockWidget>
@@ -104,12 +105,16 @@ void MainWindow::handleCloseFlush(quint64 requestId, bool ok) {
         confirmClose(ok);
     } else if (m_closePhase == ClosePhase::Draining) {
         if (!ok) {
-            QPointer<MainWindow> self(this);
-            const bool quit = m_activeUserInteraction && m_activeUserInteraction->askConfirm(
-                tr("草稿或标注未能保存完成"),
-                tr("无法写入或清理临时草稿目录（目录可能只读、不可访问或磁盘已满）。\n所有正式文件已处理完毕，仍要退出吗？"),
-                false);
-            if (!self || m_closePhase != ClosePhase::Draining) return;
+            bool quit = false;
+            if (m_activeUserInteraction &&
+                (isVisible() || m_activeUserInteraction != static_cast<IUserInteraction*>(m_userInteraction.get()))) {
+                QPointer<MainWindow> self(this);
+                quit = m_activeUserInteraction->askConfirm(
+                    tr("草稿或标注未能保存完成"),
+                    tr("无法写入或清理临时草稿目录（目录可能只读、不可访问或磁盘已满）。\n所有正式文件已处理完毕，仍要退出吗？"),
+                    false);
+                if (!self || m_closePhase != ClosePhase::Draining) return;
+            }
             if (!quit) {
                 resetClose(tr("草稿或标注未能保存完成，窗口保持打开，请检查存储目录后重试"));
                 if (m_drafts->isEnabled()) m_drafts->scheduleFlush();

@@ -121,7 +121,7 @@ TextResult clean(const QByteArray& input, A action, const QString& parameter, co
         separator = eol ? converted : keptEnding;
         if (eol && !ending.isEmpty() && ending != converted) ++r.affected;
     }
-    if (kept && !lastKeptEnding.isEmpty()) r.bytes.append(eol ? converted : lastKeptEnding);
+    if (kept && !ending.isEmpty()) r.bytes.append(eol ? converted : lastKeptEnding);
     return r;
 }
 

@@ -402,6 +402,8 @@ void WorkspaceController::beginClose() {
 void WorkspaceController::cancelClose() {
     m_closing = false;
     m_closeActive = 0;
+    for (const auto& entry : std::as_const(m_closeDeferred))
+        m_unresolved.append(entry);
     m_closeDeferred = {};
     schedule();
 }
