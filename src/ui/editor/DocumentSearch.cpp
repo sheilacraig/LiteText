@@ -151,6 +151,7 @@ bool ScintillaDocument::beginReplacement(uint64_t expectedVersion) {
     beginMarkBatch();
     m_replacing = m_batchEditing = true;
     m_hasReplacement = false;
+    m_previousView = m_view;
     m_previousAnchor = m_view->send(SCI_GETANCHOR);
     m_previousCaret = m_view->send(SCI_GETCURRENTPOS);
     m_view->send(SCI_SETREADONLY, 1);
@@ -172,7 +173,7 @@ bool ScintillaDocument::applyReplacementBlock(int64_t start, int64_t end, const 
     m_view->send(SCI_SETTARGETEND, static_cast<uptr_t>(end));
     const auto size = m_view->send(SCI_REPLACETARGET, static_cast<uptr_t>(text.size()),
                                    reinterpret_cast<sptr_t>(text.constData()));
-    if (!m_longLineMode) refreshLongLineMode();
+    if (!m_longLineMode) refreshLongLineMode(start, text.size());
     m_view->send(SCI_SETREADONLY, 1);
     m_hasReplacement = true;
     return size == text.size();
@@ -211,21 +212,23 @@ void ScintillaDocument::finishTextChange(bool commit, const SearchScope& scope, 
         endUndoAction();
         auto* native = static_cast<Scintilla::Internal::Document*>(
             reinterpret_cast<Scintilla::IDocumentEditable*>(nativeDocPointer()));
+        auto* targetView = m_previousView ? m_previousView.data() : m_view.data();
         if (!commit) {
             // 普通撤销会把已取消的半批修改留在重做栈中。
             native->TentativeUndo();
-            m_view->send(SCI_SETSEL, static_cast<uptr_t>(m_previousAnchor), m_previousCaret);
+            targetView->send(SCI_SETSEL, static_cast<uptr_t>(m_previousAnchor), m_previousCaret);
         } else {
             native->TentativeCommit();
             ++m_contentVersion;
             if (scope.selectionOnly) {
-                m_view->send(SCI_SETSEL, static_cast<uptr_t>(scope.startByte), scope.endByte);
-            } else if (m_view->send(SCI_GETSELECTIONS) > 1 || m_view->send(SCI_SELECTIONISRECTANGLE)) {
-                const auto caret = m_view->send(SCI_GETCURRENTPOS);
-                m_view->send(SCI_SETSEL, static_cast<uptr_t>(caret), static_cast<sptr_t>(caret));
+                targetView->send(SCI_SETSEL, static_cast<uptr_t>(scope.startByte), scope.endByte);
+            } else if (targetView->send(SCI_GETSELECTIONS) > 1 || targetView->send(SCI_SELECTIONISRECTANGLE)) {
+                const auto caret = targetView->send(SCI_GETCURRENTPOS);
+                targetView->send(SCI_SETSEL, static_cast<uptr_t>(caret), static_cast<sptr_t>(caret));
             }
         }
     }
+    m_previousView.clear();
     if (!commit) finishMarkBatch(false);
     refreshLongLineMode();
     m_replacing = m_batchEditing = false;

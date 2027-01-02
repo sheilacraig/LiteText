@@ -35,8 +35,13 @@ CliOptions CliOptions::parse(const QStringList& args) {
         }
     }
     if (!opts.portableDir.isEmpty()) {
-        const QFileInfo dir(opts.portableDir);
-        if (dir.exists() && !dir.isDir()) opts.error = QStringLiteral("--portable-dir 不能指向普通文件");
+        const QString trimmed = opts.portableDir.trimmed();
+        const QFileInfo dir(trimmed);
+        if (dir.exists() && !dir.isDir()) {
+            opts.error = QStringLiteral("--portable-dir 不能指向普通文件");
+            opts.portableDir.clear();
+            return opts;
+        }
         opts.portableDir = dir.absoluteFilePath();
     }
     return opts;

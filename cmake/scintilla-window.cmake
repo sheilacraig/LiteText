@@ -43,7 +43,7 @@ void LineLayout::Resize(int maxLineLength_) {
     _litetext_scintilla_replace(body "if (cache[i]->CanHold(lineNumber, maxChars)) {" [=[
 		if (cache[i]->window.active() && maxChars > cache[i]->maxLineLength) {
 			cache[i]->Resize(maxChars);
-			cache[i]->Invalidate(LineLayout::ValidLevel::invalid);
+			cache[i]->Invalidate(LineLayout::ValidLevel::checkTextAndStyle);
 		}
 		if (cache[i]->CanHold(lineNumber, maxChars)) {]=])
     _litetext_scintilla_replace(body

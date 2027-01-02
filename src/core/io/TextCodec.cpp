@@ -31,7 +31,7 @@ static QString fromGb(const QByteArray& bytes) {
 #endif
 
 QByteArray TextCodec::encode(const QString& text, const QString& name, bool* valid) {
-    *valid = false;
+    if (valid) *valid = false;
     if (!text.isValidUtf16() || text.contains(QChar(0))) return {};
 #ifdef _WIN32
     if (name == "GB18030") {
@@ -39,7 +39,7 @@ QByteArray TextCodec::encode(const QString& text, const QString& name, bool* val
         const int n = WideCharToMultiByte(54936, 0, chars, int(text.size()), nullptr, 0, nullptr, nullptr);
         QByteArray out(n, Qt::Uninitialized);
         if (n && !WideCharToMultiByte(54936, 0, chars, int(text.size()), out.data(), n, nullptr, nullptr)) return {};
-        *valid = fromGb(out) == text;
+        if (valid) *valid = fromGb(out) == text;
         return out;
     }
 #endif
@@ -48,9 +48,11 @@ QByteArray TextCodec::encode(const QString& text, const QString& name, bool* val
     QTextCodec::ConverterState state(QTextCodec::IgnoreHeader);
     const auto bytes = codec->fromUnicode(text.constData(), int(text.size()), &state);
     QTextCodec::ConverterState back(QTextCodec::IgnoreHeader);
-    *valid = !state.invalidChars && !state.remainingChars &&
-        codec->toUnicode(bytes.constData(), int(bytes.size()), &back) == text &&
-        !back.invalidChars && !back.remainingChars;
+    if (valid) {
+        *valid = !state.invalidChars && !state.remainingChars &&
+            codec->toUnicode(bytes.constData(), int(bytes.size()), &back) == text &&
+            !back.invalidChars && !back.remainingChars;
+    }
     return bytes;
 }
 
@@ -143,14 +145,22 @@ static PreflightResult inspectFile(const QString& path, const FileLimits& limits
         const auto bom = mark(name);
         result.encoding.name = name;
         result.encoding.hasBom = !bom.isEmpty() && head.startsWith(bom);
+        if (file.size() != disk.fileSize) return fail(QStringLiteral("打开时文件已变化。"));
         if (result.encoding.hasBom && !file.seek(bom.size())) return fail(file.errorString());
+        const bool heuristicUtf16 = limits.requestedEncoding.isEmpty() && !result.encoding.hasBom &&
+                                    (name == "UTF-16LE" || name == "UTF-16BE");
         QByteArray carry;
-        if (!consume) result.initialUtf8.reserve(disk.fileSize);
+        if (!consume) result.initialUtf8.reserve(std::min<int64_t>(disk.fileSize, FileLimits::regularBytes));
         qint64 currentLineBytes = 0;
+        qint64 rawRead = result.encoding.hasBom ? bom.size() : 0;
+        qint64 controlCount = 0;
+        qint64 scannedChars = 0;
         while (!file.atEnd()) {
             if (cancel && *cancel) return fail(QStringLiteral("打开已取消。"), OpenError::Cancelled);
             const auto chunk = file.read(FileIO::kStreamChunkSize);
             if (chunk.isEmpty()) return fail(QStringLiteral("读取文件失败。"));
+            rawRead += chunk.size();
+            if (rawRead > disk.fileSize) return fail(QStringLiteral("读取期间原件发生变化。"));
             carry += chunk;
             const auto size = file.atEnd() ? carry.size() : completePrefix(carry, name);
             const auto original = carry.first(size);
@@ -167,6 +177,18 @@ static PreflightResult inspectFile(const QString& path, const FileLimits& limits
             bool valid = false;
             if (TextCodec::encode(text, name, &valid) != original || !valid)
                 return fail(QStringLiteral("无法以 %1 无损解码，未打开文件。").arg(name));
+            if (heuristicUtf16 && scannedChars < 65536) {
+                for (const QChar ch : text) {
+                    if (scannedChars >= 65536) break;
+                    ++scannedChars;
+                    if (ch.unicode() < 0x80 && Utf8StreamValidator::isSuspiciousControlByte(uint8_t(ch.unicode())))
+                        ++controlCount;
+                }
+                const qint64 denom = std::min<qint64>(65536, std::max<qint64>(scannedChars, disk.fileSize / 2));
+                if (controlCount > 4 && controlCount * 200 > denom) {
+                    return fail(QStringLiteral("文件包含较多不可见控制字符，疑似二进制数据。"), OpenError::SuspectedBinary);
+                }
+            }
             const auto decoded = text.toUtf8();
             if (limits.maxSingleLineBytes > 0) {
                 for (const auto ch : decoded) {
@@ -179,7 +201,16 @@ static PreflightResult inspectFile(const QString& path, const FileLimits& limits
             }
             if (consume) {
                 if (!consume(decoded)) return fail(QStringLiteral("读取已停止。"), OpenError::Cancelled);
-            } else result.initialUtf8 += decoded;
+            } else {
+                const int64_t cap = limits.maxFileBytes > 0
+                    ? std::min<int64_t>(limits.maxFileBytes, FileLimits::regularBytes)
+                    : FileLimits::regularBytes;
+                if (result.initialUtf8.size() + decoded.size() > cap) {
+                    return fail(QStringLiteral("文件解码为 UTF-8 后超过常规编辑上限（100 MB），已阻止直接打开。"),
+                                OpenError::ExceedsFileSizeLimit);
+                }
+                result.initialUtf8 += decoded;
+            }
             carry.remove(0, size);
         }
         if (!carry.isEmpty() || file.pos()!=disk.fileSize || file.error()!=QFileDevice::NoError)

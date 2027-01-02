@@ -111,7 +111,7 @@ bool DraftStore::ensureInstanceLockLocked() {
         0, // Exclusive lease held until DraftStore closes or process crashes
         nullptr,
         OPEN_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE,
         nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         return false;
@@ -144,7 +144,7 @@ bool DraftStore::isInstanceActiveElsewhere(const QString& otherInstanceId) const
         0,
         nullptr,
         OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
         nullptr);
     if (h != INVALID_HANDLE_VALUE) {
         CloseHandle(h);
@@ -366,6 +366,16 @@ bool DraftStore::releaseDraftOwnership(const QString& draftId, bool removeMarksI
     m_preservedFiles.remove(draftId);
     if (!instances.contains(m_instanceId) && m_managedDraftIds.isEmpty()) releaseInstanceLockLocked();
     return true;
+}
+
+void DraftStore::preserveFileIfManaged(const QString& filePath) {
+    if (filePath.isEmpty()) return;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (const auto& id : std::as_const(m_managedDraftIds)) {
+        if (isSameDraftFile(id, filePath)) {
+            m_preservedFiles.insert(id);
+        }
+    }
 }
 
 } // namespace litetext

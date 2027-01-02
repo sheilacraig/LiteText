@@ -31,8 +31,8 @@ class Scanner:
         self.crlf = 0
         self.lf = 0
 
-    def _end_line(self) -> None:
-        n = self.cur - (1 if self.prev_cr else 0)
+    def _end_line(self, strip_cr: bool = True) -> None:
+        n = self.cur - (1 if (strip_cr and self.prev_cr) else 0)
         line_no = self.end_line + 1
         if n > self.max_line:
             self.max_line = n
@@ -64,7 +64,7 @@ class Scanner:
     def finish(self) -> "Scanner":
         if self.cur:
             self.lines += 1
-            self._end_line()
+            self._end_line(strip_cr=False)
         return self
 
 

@@ -38,6 +38,7 @@ FilesPrefsPage::FilesPrefsPage(QWidget* parent)
     saveDirRow->addWidget(clearSaveBtn);
 
     m_defaultSaveHint = new QLabel(saveBox);
+    m_defaultSaveHint->setTextFormat(Qt::PlainText);
     m_defaultSaveHint->setWordWrap(true);
     m_defaultSaveHint->setStyleSheet(ThemeManager::instance().mutedHintStyle());
 
@@ -71,6 +72,7 @@ FilesPrefsPage::FilesPrefsPage(QWidget* parent)
     draftDirRow->addWidget(openDraftBtn);
 
     m_draftDirHint = new QLabel(draftBox);
+    m_draftDirHint->setTextFormat(Qt::PlainText);
     m_draftDirHint->setWordWrap(true);
     m_draftDirHint->setStyleSheet(ThemeManager::instance().mutedHintStyle());
 

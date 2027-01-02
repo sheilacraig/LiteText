@@ -165,6 +165,7 @@ private:
 
     int64_t m_scopeStart = -1;
     int64_t m_scopeEnd = -1;
+    bool m_restoreReplaceSelectionOnly = false;
 
     // Cached match count & background async counting
     ReplaceOrchestrator m_orchestrator;

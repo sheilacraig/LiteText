@@ -21,8 +21,12 @@ namespace litetext {
 
 namespace {
 QString diskStamp(const FileDiskMeta& meta) {
-    return QString::number(meta.fileSize) + "/" + QString::number(meta.mtime100ns) + "/" +
+    QString stamp = QString::number(meta.fileSize) + "/" + QString::number(meta.mtime100ns) + "/" +
         QString::number(meta.mtimeMsUtc);
+    if (meta.volumeSerial || meta.fileIndex) {
+        stamp += "/" + QString::number(meta.volumeSerial) + "/" + QString::number(meta.fileIndex);
+    }
+    return stamp;
 }
 
 QString digest(const QByteArray& text) {
@@ -207,8 +211,11 @@ ScintillaEditorView* WorkspaceController::restoreFile(ScintillaEditorView* view,
             if (!inUse) view->setDraftId(id);
         }
     }
-    if (copy.marksValid) doc->restoreMarks(std::move(copy.marks));
-    m_backups.insert(doc->docId(), {doc->contentVersion(), doc->markVersion(), state});
+    const bool hadMarks = state.value("marked").toBool();
+    if (hadMarks && copy.marksValid) doc->restoreMarks(std::move(copy.marks));
+    QJsonObject backupState = state;
+    if (hadMarks && !copy.marksValid) backupState.remove("marked");
+    m_backups.insert(doc->docId(), {doc->contentVersion(), doc->markVersion(), backupState});
     applyView(view, state);
     if (m_unresolved.isEmpty() && m_quarantined.isEmpty()) m_notice = matching
         ? tr("已恢复异常退出前的修改，原文件未写入。请核对后保存。")
@@ -263,7 +270,11 @@ void WorkspaceController::restore() {
             m_pending.append(state);
         } else if (!draft.isEmpty()) {
             if (auto* view = openDrafts.value(draft)) {
-                applyView(view, state);
+                // 草稿仓库已恢复较新的语言、换行与选区，仅补充工作区独有的固定/滚动/只读状态。
+                view->setProperty("pinned", state.value("pinned").toBool());
+                view->send(SCI_SETFIRSTVISIBLELINE, std::clamp<qint64>(state.value("top").toInteger(), 0, INT_MAX));
+                view->send(SCI_SETXOFFSET, std::clamp<qint64>(state.value("left").toInteger(), 0, INT_MAX));
+                view->setReadOnlyMode(state.value("readOnly").toBool());
                 m_order[i] = view;
                 if (state.value("active").toBool()) m_active = view;
             }
@@ -305,7 +316,8 @@ void WorkspaceController::cancelRestore(bool silent) {
         return;
     }
     for (const auto& entry : std::as_const(m_pending)) {
-        if (m_closing || entry.toObject().contains("copy")) m_unresolved.append(entry);
+        if (entry.toObject().contains("copy")) m_unresolved.append(entry);
+        else if (m_closing) m_closeDeferred.append(entry);
     }
     if (!m_closing && !m_unresolved.isEmpty())
         m_notice = tr("已暂停恢复部分未保存的副本，下次启动将重新尝试。手动保存对应文件后会单独保留旧副本。");
@@ -322,7 +334,8 @@ void WorkspaceController::finishRestore() {
         if (!view && state.contains("empty")) {
             auto* only = m_window->scintillaViewAt(0);
             const auto title = state.value("empty").toString().trimmed();
-            if (!position && bar->count() == 1 && only && only->document()->isUntitled() &&
+            if (!position && bar->count() == 1 && only && !pinned(only) && only->draftId().isEmpty() &&
+                only->document()->isUntitled() && !only->document()->isReadOnly() &&
                 !only->document()->byteLength() && !only->document()->isModified()) {
                 view = only;
                 if (!title.isEmpty()) view->setUntitledName(title);
@@ -341,6 +354,7 @@ void WorkspaceController::finishRestore() {
     if (m_active) {
         m_window->setCurrentTabIndex(m_window->indexOfView(m_active));
         m_active->focusEditor();
+        if (m_closing && !m_closeActive && m_active->document()) m_closeActive = m_active->document()->docId();
     }
     m_window->syncAllUiState();
     m_restoring = false;
@@ -388,6 +402,9 @@ void WorkspaceController::beginClose() {
 void WorkspaceController::cancelClose() {
     m_closing = false;
     m_closeActive = 0;
+    for (const auto& entry : std::as_const(m_closeDeferred))
+        m_unresolved.append(entry);
+    m_closeDeferred = {};
     schedule();
 }
 
@@ -447,7 +464,23 @@ QJsonArray WorkspaceController::collect(bool closing, Snapshot* pending) {
         }
         tabs.append(state);
     }
-    for (const auto& entry : m_unresolved) tabs.append(entry);
+    bool hasActive = false;
+    for (const auto& entry : std::as_const(tabs)) {
+        if (entry.toObject().value("active").toBool()) {
+            hasActive = true;
+            break;
+        }
+    }
+    auto appendDeferred = [&](const QJsonArray& list) {
+        for (const auto& entry : list) {
+            auto obj = entry.toObject();
+            if (hasActive && obj.value("active").toBool()) obj.remove("active");
+            else if (obj.value("active").toBool()) hasActive = true;
+            tabs.append(obj);
+        }
+    };
+    appendDeferred(m_unresolved);
+    if (closing) appendDeferred(m_closeDeferred);
     return tabs;
 }
 

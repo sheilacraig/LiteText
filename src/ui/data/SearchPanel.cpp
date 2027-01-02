@@ -33,7 +33,8 @@ SearchPanel::SearchPanel(MainWindow* host) : QDockWidget("检索与批量处理"
     connect(&replacement, &ReplaceOrchestrator::replacementFinished, this,
             [this](bool committed, qint64, qint64, const QString& message) {
         busy(false);
-        invalidate();
+        if (committed) invalidate();
+        else updateActions();
         status->setText(committed ? tr("已应用，可一步撤销") : message);
     });
     connect(&replacement, &ReplaceOrchestrator::statusChanged, status, &QLabel::setText);

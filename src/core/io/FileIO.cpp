@@ -99,23 +99,41 @@ FileDiskMeta FileIO::queryDiskMeta(const QString& path) {
     if (path.isEmpty()) return meta;
 #ifdef _WIN32
     const std::wstring pathW = windowsFilePath(path);
+    constexpr uint64_t kEpochDiff100ns = 116444736000000000ULL;
+    auto fillMeta = [&](DWORD attrs, DWORD sizeHi, DWORD sizeLo, const FILETIME& ft,
+                        uint32_t volumeSerial, uint64_t fileIndex) {
+        if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) return;
+        meta.exists = true;
+        meta.fileSize = (static_cast<int64_t>(sizeHi) << 32) | static_cast<int64_t>(sizeLo);
+        meta.mtime100ns = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) |
+                          static_cast<uint64_t>(ft.dwLowDateTime);
+        meta.mtimeMsUtc = (meta.mtime100ns >= kEpochDiff100ns)
+            ? static_cast<qint64>((meta.mtime100ns - kEpochDiff100ns) / 10000ULL)
+            : 0;
+        meta.volumeSerial = volumeSerial;
+        meta.fileIndex = fileIndex;
+    };
+    HANDLE handle = CreateFileW(pathW.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+        const auto close = qScopeGuard([handle] { CloseHandle(handle); });
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (GetFileInformationByHandle(handle, &info)) {
+            const uint64_t index = (static_cast<uint64_t>(info.nFileIndexHigh) << 32) |
+                                   static_cast<uint64_t>(info.nFileIndexLow);
+            fillMeta(info.dwFileAttributes, info.nFileSizeHigh, info.nFileSizeLow,
+                     info.ftLastWriteTime, info.dwVolumeSerialNumber, index);
+            return meta;
+        }
+    }
     WIN32_FILE_ATTRIBUTE_DATA fad{};
     if (!GetFileAttributesExW(pathW.c_str(), GetFileExInfoStandard, &fad)) {
         return meta;
     }
     if ((fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && !readWindowsTarget(pathW, fad))
         return meta;
-    if ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        return meta;
-    }
-    meta.exists = true;
-    meta.fileSize = (static_cast<int64_t>(fad.nFileSizeHigh) << 32) | static_cast<int64_t>(fad.nFileSizeLow);
-    meta.mtime100ns = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
-                      static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
-    constexpr uint64_t kEpochDiff100ns = 116444736000000000ULL;
-    meta.mtimeMsUtc = (meta.mtime100ns >= kEpochDiff100ns)
-        ? static_cast<qint64>((meta.mtime100ns - kEpochDiff100ns) / 10000ULL)
-        : 0;
+    fillMeta(fad.dwFileAttributes, fad.nFileSizeHigh, fad.nFileSizeLow, fad.ftLastWriteTime, 0, 0);
     return meta;
 #else
     QFileInfo fi(path);
@@ -131,10 +149,43 @@ FileDiskMeta FileIO::queryDiskMeta(const QString& path) {
 
 QString FileIO::canonicalPathKey(const QString& path) {
     if (path.isEmpty()) return {};
-    const QFileInfo fi(path);
+    QString normalized = QDir::fromNativeSeparators(path);
+#ifdef _WIN32
+    if (normalized.startsWith(QLatin1String("//?/UNC/"), Qt::CaseInsensitive)) {
+        normalized = QLatin1String("//") + normalized.mid(8);
+    } else if (normalized.startsWith(QLatin1String("//?/")) && normalized.size() >= 7 &&
+               normalized.at(4).isLetter() && normalized.mid(5, 2) == QLatin1String(":/")) {
+        normalized.remove(0, 4);
+    }
+#endif
+    const QFileInfo fi(normalized);
     QString canonical = fi.canonicalFilePath();
     if (canonical.isEmpty()) {
-        canonical = QDir::cleanPath(fi.absoluteFilePath());
+        // 叶文件不存在时逐级向上查找最近的已存在目录并规范化（解析联接、符号链接与 8.3 短路径）。
+        const QString abs = QDir::cleanPath(fi.absoluteFilePath());
+        QString probe = abs;
+        QStringList tail;
+        while (!probe.isEmpty()) {
+            const QFileInfo dirInfo(probe);
+            const QString canonDir = dirInfo.canonicalFilePath();
+            if (!canonDir.isEmpty()) {
+                canonical = canonDir;
+                for (auto it = tail.crbegin(); it != tail.crend(); ++it) {
+                    if (!canonical.endsWith(QLatin1Char('/'))) canonical += QLatin1Char('/');
+                    canonical += *it;
+                }
+                canonical = QDir::cleanPath(canonical);
+                break;
+            }
+            const qsizetype slash = probe.lastIndexOf(QLatin1Char('/'));
+            if (slash < 0) break;
+            const QString leaf = probe.mid(slash + 1);
+            if (!leaf.isEmpty()) tail.append(leaf);
+            const QString parent = slash == 0 ? probe.left(1) : probe.left(slash);
+            if (parent == probe) break;
+            probe = parent;
+        }
+        if (canonical.isEmpty()) canonical = abs;
     }
 #ifdef _WIN32
     return canonical.toLower();
@@ -203,6 +254,11 @@ PreflightResult FileIO::preflightCheck(const QString& path,
             return res;
         }
         if (n == 0) break;
+        if (offset + n > totalSize) {
+            res.error = OpenError::CannotOpen;
+            res.errorMessage = QStringLiteral("预检期间文件发生变化或读取不完整。");
+            return res;
+        }
 
         int startIdx = 0;
         if (!bomChecked) {
@@ -332,6 +388,7 @@ bool FileIO::streamReadPayload(const QString& path,
         return false;
     }
 
+    qint64 readTotal = skipBom ? 3 : 0;
     std::vector<char> buffer(static_cast<size_t>(
         std::min<int64_t>(std::max<int64_t>(expectedSize, 4096), kStreamChunkSize)));
     while (!file.atEnd()) {
@@ -345,6 +402,11 @@ bool FileIO::streamReadPayload(const QString& path,
             return false;
         }
         if (n == 0) break;
+        readTotal += n;
+        if (readTotal > expectedSize) {
+            if (errorOut) *errorOut = QStringLiteral("文件在读取期间发生变化或读取不完整。");
+            return false;
+        }
         if (!onChunk(buffer.data(), static_cast<int>(n))) {
             return false;
         }

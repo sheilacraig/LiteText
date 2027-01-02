@@ -29,5 +29,6 @@ EolStyle eolFromKey(const QString& key, EolStyle fallback = EolStyle::CRLF);
 // User-facing display labels (i18n-ready via QCoreApplication::translate)
 QString eolDisplayLabel(EolStyle eol);
 QString encodingDisplayLabel(const EncodingInfo& info);
+QByteArray normalizeEolUtf8(const QString& text, EolStyle eol);
 
 } // namespace litetext

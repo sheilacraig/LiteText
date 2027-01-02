@@ -59,7 +59,9 @@ PreflightResult ScintillaDocument::attachLoadedFile(const QString& path, const P
         pages->loaded=pre.initialUtf8;
     }
     const bool wasLong=m_longLineMode;
-    const bool wasReadOnly = isReadOnly();
+    const bool sameReload = !pre.isSlice && !m_filePath.isEmpty() &&
+        FileIO::canonicalPathKey(m_filePath) == FileIO::canonicalPathKey(path);
+    const bool wasReadOnly = sameReload && isReadOnly();
     emit beforeContentMutated();
     m_batchEditing = true;
     m_pages=std::move(pages);
@@ -239,7 +241,10 @@ void ScintillaDocument::loadDraftContent(const QByteArray& utf8, const DraftEntr
     const int64_t selStart = std::clamp<int64_t>(entry.selStartByte, 0, total);
     const int64_t selEnd = std::clamp<int64_t>(entry.selEndByte, selStart, total);
     if (selEnd > selStart) {
-        m_view->send(SCI_SETSEL, static_cast<uptr_t>(selStart), static_cast<sptr_t>(selEnd));
+        // 草稿按字节位置升序保存选区，光标所在的一端决定选区方向。
+        const bool reversed = entry.caretByte == selStart;
+        m_view->send(SCI_SETSEL, static_cast<uptr_t>(reversed ? selEnd : selStart),
+                     static_cast<sptr_t>(reversed ? selStart : selEnd));
     } else {
         const int64_t caret = std::clamp<int64_t>(entry.caretByte, 0, total);
         m_view->send(SCI_GOTOPOS, static_cast<uptr_t>(caret));
@@ -260,6 +265,8 @@ bool ScintillaDocument::restoreEdits(intptr_t docPointer, const EncodingInfo& en
     m_batchEditing = true;
     m_view = m_primaryView;
     m_encoding = encoding;
+    const auto previousWrap = m_view->send(SCI_GETWRAPMODE);
+    if (previousWrap != SC_WRAP_NONE) m_view->send(SCI_SETWRAPMODE, SC_WRAP_NONE);
     m_view->send(SCI_SETDOCPOINTER, 0, docPointer);
     m_view->send(SCI_SETCODEPAGE, SC_CP_UTF8);
     m_view->send(SCI_SETUNDOCOLLECTION, 1);
@@ -269,6 +276,7 @@ bool ScintillaDocument::restoreEdits(intptr_t docPointer, const EncodingInfo& en
     m_marksRendered = false;
     m_formats.clear();
     refreshLongLineMode();
+    if (!m_longLineMode && previousWrap != SC_WRAP_NONE) m_view->send(SCI_SETWRAPMODE, previousWrap);
     emit backingDocumentReset();
     applyEolModeToView(encoding.eol);
     // 恢复后没有旧撤销栈，不能将空正文或仅编码变更误认为磁盘保存点。

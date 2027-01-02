@@ -81,6 +81,7 @@ TextResult clean(const QByteArray& input, A action, const QString& parameter, co
     const bool eol = action == A::CrLf || action == A::Lf || action == A::Cr;
     auto converted = action == A::CrLf ? crlf : action == A::Cr ? cr : lf;
     QByteArrayView separator;
+    QByteArrayView lastKeptEnding;
     r.bytes.reserve(input.size());
     bool kept = false;
     size_t sortedIndex = 0;
@@ -100,7 +101,13 @@ TextResult clean(const QByteArray& input, A action, const QString& parameter, co
         default: break;
         }
         if (!keep) { ++r.affected; continue; }
-        if (kept) r.bytes.append(separator);
+        auto keptEnding = ending;
+        if (kept) {
+            if (separator == cr && line.isEmpty() && !eol && keptEnding == lf) {
+                keptEnding = crlf;
+            }
+            r.bytes.append(separator);
+        }
         kept = true;
         if (action == A::TrimStart || action == A::TrimEnd || action == A::Trim) {
             const auto value = QString::fromUtf8(line);
@@ -110,10 +117,11 @@ TextResult clean(const QByteArray& input, A action, const QString& parameter, co
             r.bytes += value.mid(a,b-a).toUtf8();
             if (a || b != value.size()) ++r.affected;
         } else r.bytes.append(line);
-        separator = eol ? converted : ending;
+        lastKeptEnding = keptEnding;
+        separator = eol ? converted : keptEnding;
         if (eol && !ending.isEmpty() && ending != converted) ++r.affected;
     }
-    if (kept && !ending.isEmpty()) r.bytes.append(separator);
+    if (kept && !ending.isEmpty()) r.bytes.append(eol ? converted : lastKeptEnding);
     return r;
 }
 

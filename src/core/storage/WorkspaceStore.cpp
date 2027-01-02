@@ -17,12 +17,12 @@ namespace litetext {
 class WorkspaceLock {
 public:
 #ifdef _WIN32
-    WorkspaceLock(const QString& path, int wait) : lock(path, wait, true) {}
+    WorkspaceLock(const QString& path, int wait, bool deleteOnClose = true) : lock(path, wait, deleteOnClose) {}
     bool acquired() const { return lock.isLocked(); }
 private:
     DraftFileLock lock;
 #else
-    WorkspaceLock(const QString& path, int wait) : lock(path) {
+    WorkspaceLock(const QString& path, int wait, bool /*deleteOnClose*/ = true) : lock(path) {
         if (!wait) lock.setStaleLockTime(0);
         lock.tryLock(wait);
     }
@@ -102,7 +102,7 @@ bool WorkspaceStore::claim(QJsonArray& tabs, bool restore, QJsonArray* isolated)
     if (m_claimed || !QDir().mkpath(m_dir)) return false;
     auto lease = std::make_unique<WorkspaceLock>(m_dir + "/" + m_id + ".lock", 0);
     if (!lease->acquired()) return false;
-    WorkspaceLock guard(m_dir + "/sessions.lock", 3000);
+    WorkspaceLock guard(m_dir + "/sessions.lock", 3000, false);
     if (!guard.acquired()) return false;
     const auto path = m_dir + "/sessions.json";
     QJsonObject windows;
@@ -164,7 +164,7 @@ bool WorkspaceStore::claim(QJsonArray& tabs, bool restore, QJsonArray* isolated)
 
 bool WorkspaceStore::commit(const QJsonArray& tabs, const QJsonArray& newlyQuarantined) {
     if (!m_claimed) return false;
-    WorkspaceLock guard(m_dir + "/sessions.lock", 1000);
+    WorkspaceLock guard(m_dir + "/sessions.lock", 1000, false);
     if (!guard.acquired()) return false;
     const auto path = m_dir + "/sessions.json";
     QJsonObject windows;
@@ -228,7 +228,7 @@ QStringList WorkspaceStore::recentFiles() const {
 
 bool WorkspaceStore::updateRecent(const QString& path) const {
     if (!QDir().mkpath(m_dir)) return false;
-    WorkspaceLock guard(m_dir + "/recent.lock", 1000);
+    WorkspaceLock guard(m_dir + "/recent.lock", 1000, false);
     if (!guard.acquired()) return false;
     const auto recentPath = m_dir + "/recent.json";
     QStringList files;

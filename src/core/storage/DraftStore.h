@@ -56,6 +56,7 @@ public:
     QString draftFilePath(const QString& draftId) const;
     QString legacyDraftFilePath(const QString& draftId) const;
     bool isSameDraftFile(const QString& draftId, const QString& filePath) const;
+    void preserveFileIfManaged(const QString& filePath);
 
     bool saveDraftContent(const QString& draftId, const QByteArray& utf8Bytes);
     // Zero-copy streaming persistence (avoids duplicating large untitled documents into a contiguous QByteArray)

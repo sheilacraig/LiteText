@@ -222,12 +222,15 @@ void PhaseFourTests::parallelSearchAndCancel() {
     QVERIFY(t.elapsed() < 200);
     QCOMPARE(mc.count, qint64(-1));
 
-    // 构造足够大的 48 MiB 大小写不敏感扫描确保中途取消必然命中（严格断言返回 -1）
+    // 构造 48 MiB 非 ASCII 文本做大小写不敏感扫描，确保在 Windows 15.6ms 定时器粒度下中途取消也能稳定命中 -1
     const QString bigCancelPath = dir.filePath(QStringLiteral("cancel_48mb.txt"));
     {
         QFile cf(bigCancelPath);
         QVERIFY(cf.open(QIODevice::WriteOnly));
-        const QByteArray block(4 * 1024 * 1024, 'q');
+        QByteArray block;
+        block.reserve(4 * 1024 * 1024);
+        const QByteArray unit = QByteArrayLiteral("\xC3\xA9"); // UTF-8 'é'，走完整 Unicode 折叠路径
+        while (block.size() < 4 * 1024 * 1024) block.append(unit);
         for (int i = 0; i < 12; ++i) QCOMPARE(cf.write(block), block.size());
     }
     const auto pfBig = PagedFile::open(bigCancelPath);

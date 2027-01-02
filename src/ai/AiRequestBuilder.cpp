@@ -128,6 +128,10 @@ AiRequestSnapshot AiRequestBuilder::buildSelectionSnapshot(
     snap.targetDocVersion = doc.viewVersion();
     snap.selectionStart = sel.startByte;
     snap.selectionEnd = sel.endByte;
+    if (!doc.hasSingleLinearSelection()) {
+        snap.validationError = QStringLiteral("AI 选区命令仅支持单个连续选区，不支持矩形选区或多光标选区。");
+        return snap;
+    }
     if (sel.selectedBytes() > AiRequestSnapshot::maxSelectionBytes) {
         snap.validationError = QStringLiteral("选区超过 4 MiB，请缩小选区。");
         return snap;
@@ -211,6 +215,10 @@ AiRequestSnapshot AiRequestBuilder::buildChatSnapshot(
         snap.selectionStart = sel.startByte;
         snap.selectionEnd = sel.endByte;
         if (attachSelection && !sel.isEmpty()) {
+            if (!doc->hasSingleLinearSelection()) {
+                snap.validationError = QStringLiteral("附带选区仅支持单个连续选区，不支持矩形选区或多光标选区。");
+                return snap;
+            }
             if (sel.selectedBytes() > AiRequestSnapshot::maxSelectionBytes) {
                 snap.validationError = QStringLiteral("选区超过 4 MiB，请缩小选区。");
                 return snap;

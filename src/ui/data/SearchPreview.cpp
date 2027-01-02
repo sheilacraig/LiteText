@@ -76,8 +76,12 @@ void SearchPanel::drain() {
         }
         if (plan.mode == Mode::Rules && file.changed && file.error.isEmpty())
             parent->setText(3, "规则依次执行，仅支持按文件勾选");
-        if (!complete && plan.mode != Mode::Convert && plan.mode != Mode::Frequency)
+        if (!complete && file.changed && file.error.isEmpty() &&
+            plan.mode != Mode::Convert && plan.mode != Mode::Frequency)
             parent->setText(3, QString("仅展示前 %1 条，勾选将应用整份文件").arg(file.hits.size()));
+        else if (!complete && file.error.isEmpty() &&
+                 plan.mode != Mode::Convert && plan.mode != Mode::Frequency)
+            parent->setText(3, QString("仅展示前 %1 条").arg(file.hits.size()));
         if (files.isEmpty())
             parent->setExpanded(true);
         files.append(std::move(file));
@@ -181,12 +185,12 @@ void SearchPanel::run() {
                     *pagedSnap, q, *token, 5000, FileLimits::regularBytes,
                     [box](const LargeHit& h) {
                         std::lock_guard lock(box->mutex);
-                        box->first = Hit{0, 0, int(std::min<qint64>(h.line, INT_MAX)), h.before, h.after};
+                        box->first = Hit{0, 0, static_cast<qsizetype>(h.line), h.before, h.after};
                     });
                 QVector<Hit> previewHits;
                 previewHits.reserve(largeRes->hits.size());
                 for (const auto& h : largeRes->hits)
-                    previewHits.append({0, 0, int(std::min<qint64>(h.line, INT_MAX)), h.before, h.after});
+                    previewHits.append({0, 0, static_cast<qsizetype>(h.line), h.before, h.after});
                 *out = QString::fromUtf8(largeRes->extracted);
                 box->post({pagedTitle, largeRes->error, QStringLiteral("UTF-8"), {},
                            std::move(previewHits), largeRes->count,
@@ -210,6 +214,7 @@ void SearchPanel::run() {
             drain();
             busy(false);
             if (!ok || *token) {
+                if (!folder && files.isEmpty()) list->clear();
                 status->setText(*token ? "扫描已取消" : "读取失败");
                 return;
             }
@@ -253,7 +258,7 @@ void SearchPanel::locate(QTreeWidgetItem* item) {
     }
     auto* doc = view ? view->document() : nullptr;
     if (!doc || doc->isApplyingReplacement() ||
-        (folder ? doc->isModified() || doc->encoding().name != file.encoding
+        (folder ? doc->isModified() || doc->encoding().name != file.encoding || view->diskMeta() != file.disk
                 : doc->docId() != docId || doc->contentVersion() != version ||
                   (!pagedMode && doc->viewVersion() != previewVersion))) {
         status->setText("无法打开或文档状态、编码已变化，请重新预览");

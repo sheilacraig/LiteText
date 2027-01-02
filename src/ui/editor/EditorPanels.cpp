@@ -204,12 +204,17 @@ void EditorTools::clipboardPanel() {
     auto d=current()->scintillaDocument();
     auto s=d->selection();
     auto value=format->currentIndex()==1?e.html:format->currentIndex()==2?e.text.simplified():e.text;
-    d->replaceRange(s.startByte,s.endByte,value.toUtf8(),d->contentVersion());
+    if (value.contains(QChar::Null)) return message(tr("剪贴板内容包含空字符，未插入"));
+    const QByteArray bytes = normalizeEolUtf8(value, d->encoding().eol);
+    if (!d->replaceRange(s.startByte,s.endByte,bytes,d->contentVersion()))
+        message(tr("文档已变化或只读，未插入剪贴板内容"));
 }
 
 void EditorTools::undoPanel() {
     auto* v=current();
     if (!v) return;
+    if (v->document()->isReadOnly() || v->document()->isApplyingReplacement())
+        return message(tr("文档只读或正在替换，无法使用撤销历史。"));
     QDialog dlg(m_window);
     dlg.setWindowTitle(tr("撤销历史 · 按编辑组回退或重做"));
     QVBoxLayout layout(&dlg);
@@ -298,8 +303,9 @@ void EditorTools::bookmarks(int mode) {
     } else if (!d->isReadOnly()) {
         d->beginUndoAction();
         for (auto [a,b]:std::as_const(ranges) | std::views::reverse) {
-            // 最后一条有内容的行若已带行尾，范围内已有分隔符。
-            if (b==d->byteLength() && a>0 && (a==b || v->send(SCI_POSITIONFROMLINE,d->lineCount()-1)<b))
+            // 最后一条有内容的行若已带行尾，范围内已有分隔符；分页模式下末行若跨页截断不能删除上一行换行。
+            if (b==d->byteLength() && a>0 && !d->endsMidLine() &&
+                (a==b || v->send(SCI_POSITIONFROMLINE,d->lineCount()-1)<b))
                 a=v->send(SCI_GETLINEENDPOSITION,v->send(SCI_LINEFROMPOSITION,a)-1);
             v->send(SCI_DELETERANGE,a,b-a);
         }

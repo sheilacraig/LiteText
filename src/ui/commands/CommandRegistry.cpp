@@ -244,8 +244,8 @@ void CommandRegistry::syncEditorActionStates(const IEditorView* view, const Sele
     }
     if (auto* a = action(CommandId::ViewReadOnly); a) {
         QSignalBlocker b(a);
-        a->setEnabled(hasDoc && !doc->isApplyingReplacement());
-        a->setChecked(readOnly);
+        a->setEnabled(hasDoc && !doc->isApplyingReplacement() && !doc->isPagedSaving());
+        a->setChecked(hasDoc && doc->isUserReadOnly());
     }
 }
 
@@ -264,7 +264,9 @@ void CommandRegistry::syncAiSettingsState(const AiSettings& settings) {
                 if (bound.isEmpty()) continue;
                 if (shortcut.matches(bound) != QKeySequence::NoMatch ||
                     bound.matches(shortcut) != QKeySequence::NoMatch) {
-                    a->setStatusTip(tr("快捷键与“%1”冲突，请在 AI 设置中修改").arg(item->text()));
+                    QString label = item->text();
+                    label.remove(QLatin1Char('&'));
+                    a->setStatusTip(tr("快捷键与“%1”冲突，请在 AI 设置中修改").arg(label));
                     return;
                 }
             }

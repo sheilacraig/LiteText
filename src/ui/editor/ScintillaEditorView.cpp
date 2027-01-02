@@ -225,8 +225,10 @@ void ScintillaEditorView::updateLineNumberMargin() {
         ++digits;
     }
     digits = std::max<int64_t>(digits, 4);
-    if (digits == m_lastMarginLineDigits) return;
+    const int zoom = static_cast<int>(send(SCI_GETZOOM));
+    if (digits == m_lastMarginLineDigits && zoom == m_lastMarginZoom) return;
     m_lastMarginLineDigits = digits;
+    m_lastMarginZoom = zoom;
 
     QByteArray sample(static_cast<int>(digits), '9');
     sample.prepend('_');
@@ -313,6 +315,7 @@ void ScintillaEditorView::onScintillaUpdateUi(Scintilla::Update updated) {
     if (m_doc->isBatchEditing()) return;
 
     const auto raw = static_cast<int>(updated);
+    if (static_cast<int>(send(SCI_GETZOOM)) != m_lastMarginZoom) updateLineNumberMargin();
     if (raw & SC_UPDATE_V_SCROLL) updateFileScroll();
     if (raw & (SC_UPDATE_V_SCROLL|SC_UPDATE_H_SCROLL|SC_UPDATE_SELECTION)) updateLineScroll();
     if (raw & (SC_UPDATE_CONTENT | SC_UPDATE_V_SCROLL | SC_UPDATE_H_SCROLL)) scheduleSearchHighlight();

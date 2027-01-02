@@ -1,6 +1,7 @@
 #include "IntegrationTests.h"
 #include "app/IUserInteraction.h"
 #include "core/storage/AppPaths.h"
+#include "core/storage/DraftFileLock.h"
 #include "core/storage/JsonConfigStore.h"
 #include "ui/MainWindow.h"
 #include "ui/WorkspaceController.h"
@@ -84,7 +85,10 @@ void IntegrationTests::test_workspace_tabs_and_history() {
         QVERIFY(w.isTabPinned(0));
         QCOMPARE(w.viewAt(0)->document()->filePath(), second);
         QCOMPARE(w.viewAt(2)->document()->allBytes(), QByteArray("note"));
-        QCOMPARE(w.viewAt(2)->document()->selection().caretByte, 1);
+        const auto selection = w.viewAt(2)->document()->selection();
+        QCOMPARE(selection.startByte, 1);
+        QCOMPARE(selection.endByte, 3);
+        QCOMPARE(selection.caretByte, 1);
         auto* view = w.currentScintillaView();
         QCOMPARE(view->document()->filePath(), first);
         QCOMPARE(view->document()->languageSelection(), TextLanguage::Python);
@@ -416,10 +420,18 @@ void IntegrationTests::test_workspace_reopen_split_and_close_edge_cases() {
         // 占用 sessions.lock 模拟关窗提交失败，NullUserInteraction 不应弹出阻塞对话框。
         NullUserInteraction nonInteractive;
         w.setUserInteraction(&nonInteractive);
-        QLockFile lock(p.path("data/workspace/sessions.lock"));
-        QVERIFY(lock.tryLock());
-        QVERIFY(!closeWindow(w));
-        lock.unlock();
+        {
+            const auto path = p.path("data/workspace/sessions.lock");
+#ifdef _WIN32
+            // Windows 使用独占句柄，释放后锁文件仍可存在。
+            DraftFileLock lock(path, 0);
+            QVERIFY(lock.isLocked());
+#else
+            QLockFile lock(path);
+            QVERIFY(lock.tryLock());
+#endif
+            QVERIFY(!closeWindow(w));
+        }
         QVERIFY(closeWindow(w));
     }
     // 禁用恢复后启动会清理旧普通会话，重新开启恢复不会复活历史标签。

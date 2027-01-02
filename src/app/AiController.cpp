@@ -75,7 +75,7 @@ void AiController::setSettings(const AiSettings& settings, bool persist) {
     if (endpointChanged) {
         const QString incomingBound = AiSettings::normalizeEndpointKey(next.apiKeyBoundEndpoint);
         const bool callerProvidedKeyForNewEndpoint = !next.apiKey.trimmed().isEmpty() &&
-            (incomingBound == newEp || next.apiKey.trimmed() != m_settings.apiKey.trimmed());
+            (incomingBound == newEp || (incomingBound.isEmpty() && next.apiKey.trimmed() != m_settings.apiKey.trimmed()));
         if (callerProvidedKeyForNewEndpoint) {
             next.setApiKeyForEndpoint(next.endpointUrl, next.apiKey);
         } else {
@@ -153,6 +153,12 @@ bool AiController::invokeSelectionTemplate(const AiTemplate& tpl,
     auto* doc = view ? view->document() : nullptr;
     if (!doc) return false;
 
+    if (!doc->hasSingleLinearSelection()) {
+        interaction(interactive)->showInfo(
+            tr("不支持矩形或多光标选区"),
+            tr("AI 选区命令仅支持单个连续选区，请改用普通连续选区后再试。"));
+        return false;
+    }
     const SelectionRange sel = doc->selection();
     if (sel.isEmpty()) {
         interaction(interactive)->showInfo(
@@ -167,7 +173,9 @@ bool AiController::invokeSelectionTemplate(const AiTemplate& tpl,
         return false;
     }
     if (prebuiltSnapshot != nullptr) {
-        if (!AiRequestBuilder::isSnapshotValidForSend(*prebuiltSnapshot, m_settings, doc)) {
+        if (prebuiltSnapshot->kind != AiRequestKind::SelectionTemplate ||
+            prebuiltSnapshot->templateId != tpl.id ||
+            !AiRequestBuilder::isSnapshotValidForSend(*prebuiltSnapshot, m_settings, doc)) {
             interaction(interactive)->showWarning(
                 QStringLiteral("请求快照已过期"),
                 QStringLiteral("选区、文档内容或服务地址已发生变化，原授权已失效，请重新预览并确认。"));
@@ -221,7 +229,7 @@ bool AiController::triggerManualInlineCompletion(bool interactive, bool retry) {
 
     auto* view = m_host ? m_host->currentView() : nullptr;
     auto* doc = view ? view->document() : nullptr;
-    if (!view || !doc || doc->isReadOnly() || view->isImeComposing()) {
+    if (!view || !doc || doc->isReadOnly() || view->isImeComposing() || !doc->hasSingleLinearSelection()) {
         return false;
     }
 
@@ -236,7 +244,7 @@ bool AiController::triggerManualInlineCompletion(bool interactive, bool retry) {
         view = m_host ? m_host->currentView() : nullptr;
         doc = view ? view->document() : nullptr;
         if (!doc || doc->docId() != id || doc->viewVersion() != version || doc->isReadOnly() ||
-            doc->isApplyingReplacement() || view->isImeComposing()) return false;
+            doc->isApplyingReplacement() || view->isImeComposing() || !doc->hasSingleLinearSelection()) return false;
         const auto sel = doc->selection();
         return sel.caretByte == originalSelection.caretByte && sel.startByte == originalSelection.startByte &&
                sel.endByte == originalSelection.endByte;
@@ -258,6 +266,7 @@ bool AiController::triggerManualInlineCompletion(bool interactive, bool retry) {
 
         m_settings.grantInlineContextAuthorization();
         revision = ++m_settingsRevision;
+        emit settingsChanged(m_settings);
         if (!AiSettingsStore::save(m_settings))
             interaction(true)->showWarning(tr("行内补全授权未保存"),
                 tr("授权仅在本次运行中生效。下次启动时需要重新确认。"));
@@ -349,7 +358,8 @@ void AiController::onInlineFinished(uint64_t reqId, const QString& fullText) {
         return;
     }
     const auto selection = doc->selection();
-    if (doc->isReadOnly() || !selection.isEmpty() || selection.caretByte != m_inlineCaretByte || active->isImeComposing()) {
+    if (doc->isReadOnly() || !doc->hasSingleLinearSelection() || !selection.isEmpty() ||
+        selection.caretByte != m_inlineCaretByte || active->isImeComposing()) {
         return;
     }
 
@@ -381,10 +391,11 @@ bool AiController::applyReplaceSelection(uint64_t docId, uint64_t expectedVersio
     auto* active = m_host ? m_host->currentView() : nullptr;
     auto* doc = active ? active->document() : nullptr;
     if (!doc || doc->docId() != docId || doc->viewVersion() != expectedVersion || doc->isApplyingReplacement() ||
-        doc->isReadOnly() || newText.contains(QChar::Null)) {
+        doc->isReadOnly() || !doc->hasSingleLinearSelection() || newText.contains(QChar::Null)) {
         return false;
     }
-    return doc->replaceRange(startByte, endByte, newText.toUtf8(), doc->contentVersion());
+    const QByteArray bytes = normalizeEolUtf8(newText, doc->encoding().eol);
+    return doc->replaceRange(startByte, endByte, bytes, doc->contentVersion());
 }
 
 } // namespace litetext

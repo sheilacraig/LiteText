@@ -4,6 +4,7 @@
 
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QSet>
 
 namespace litetext {
 
@@ -64,16 +65,21 @@ QVector<AiTemplate> AiTemplateStore::load(const QString& overridePath) {
     if (!maybeArr) return defaultTemplates();
 
     QVector<AiTemplate> list;
+    QSet<QString> seenIds;
     for (const QJsonValue& val : *maybeArr) {
         if (!val.isObject()) continue;
         const QJsonObject o = val.toObject();
         AiTemplate t;
-        t.id = o.value(QStringLiteral("id")).toString();
-        t.name = o.value(QStringLiteral("name")).toString();
+        t.id = o.value(QStringLiteral("id")).toString().trimmed();
+        t.name = o.value(QStringLiteral("name")).toString().trimmed();
         t.systemPrompt = o.value(QStringLiteral("systemPrompt")).toString();
         t.userPromptTemplate = o.value(QStringLiteral("userPromptTemplate")).toString();
         t.builtIn = o.value(QStringLiteral("builtIn")).toBool(false);
-        if (!t.id.isEmpty() && !t.name.isEmpty()) {
+        if (!t.id.isEmpty() && !t.name.isEmpty() && !t.userPromptTemplate.trimmed().isEmpty() &&
+            !t.id.contains(QChar::Null) && !t.name.contains(QChar::Null) &&
+            !t.systemPrompt.contains(QChar::Null) && !t.userPromptTemplate.contains(QChar::Null) &&
+            !seenIds.contains(t.id)) {
+            seenIds.insert(t.id);
             list.push_back(t);
         }
     }

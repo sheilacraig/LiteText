@@ -18,6 +18,12 @@ QString decodeBody(QByteArrayView bytes) {
     return decoder.decode(bytes);
 }
 
+QString previewSlice(QStringView text) {
+    auto n = std::min<qsizetype>(text.size(), 256);
+    if (n > 0 && text[n - 1].isHighSurrogate()) --n;
+    return text.left(n).toString();
+}
+
 QString resolveTempBase(const QString& preferred, const QString& fallbackFile) {
     if (!preferred.isEmpty()) return preferred;
     const QString parent = QFileInfo(fallbackFile).absolutePath();
@@ -65,22 +71,26 @@ LargeQueryResult LargeFileOps::queryPaged(const PagedFile& file,
     if (query.mode == data::Mode::Filter) {
         data::CompiledFilter levels;
         if (!data::compileFilter(query, levels, result.error)) return result;
+        bool prevEndedWithCr = false;
         streamLines(file, stop, result.error, onProgress, [&](const LineView& lv) {
             const QString lineStr = decodeBody(lv.body);
             const bool matched = data::matchFilter(lineStr, levels, query.any, result.error);
             if (!result.error.isEmpty()) return false;
             if (matched != query.exclude) {
                 if (result.count < hitLimit) {
-                    LargeHit hit{lv.byteStart, lv.byteStart + lv.body.size(), lv.lineNumber, lineStr.left(256), {}};
+                    LargeHit hit{lv.byteStart, lv.byteStart + lv.body.size(), lv.lineNumber, previewSlice(lineStr), {}};
                     result.hits.append(hit);
                     if (result.count == 0 && onFirst) onFirst(hit);
                 }
                 ++result.count;
                 if (extractByteLimit > 0 && !result.truncated) {
-                    const qint64 need = lv.body.size() + lv.eol.size();
+                    const bool preventFusion = prevEndedWithCr && lv.body.isEmpty() && lv.eol == "\n";
+                    const QByteArrayView eol = preventFusion ? QByteArrayView("\r\n", 2) : lv.eol;
+                    const qint64 need = lv.body.size() + eol.size();
                     if (result.extracted.size() + need <= extractByteLimit) {
                         result.extracted.append(lv.body.constData(), lv.body.size());
-                        result.extracted.append(lv.eol.constData(), lv.eol.size());
+                        result.extracted.append(eol.constData(), eol.size());
+                        prevEndedWithCr = eol == "\r";
                     } else {
                         result.truncated = true;
                     }
@@ -131,8 +141,8 @@ LargeQueryResult LargeFileOps::queryPaged(const PagedFile& file,
             if (query.mode == data::Mode::Regex)
                 result.changed |= (m.capturedView() != repl);
             if (result.count < hitLimit) {
-                LargeHit hit{bytePos, bytePos + matchBytes, lv.lineNumber, m.capturedView().left(256).toString(),
-                             repl.left(256)};
+                LargeHit hit{bytePos, bytePos + matchBytes, lv.lineNumber, previewSlice(m.capturedView()),
+                             previewSlice(repl)};
                 result.hits.append(hit);
                 if (result.count == 0 && onFirst) onFirst(hit);
             }
@@ -178,6 +188,10 @@ ExternalOpResult LargeFileOps::filterToFile(const PagedFile& file,
     if (query.mode == data::Mode::Filter) {
         if (!data::compileFilter(query, levels, res.error)) return res;
     } else if (query.mode == data::Mode::Extract) {
+        if (query.pattern.isEmpty()) {
+            res.error = QStringLiteral("请输入检索条件");
+            return res;
+        }
         QRegularExpression::PatternOptions options =
             QRegularExpression::UseUnicodePropertiesOption | QRegularExpression::MultilineOption;
         if (!query.sensitive) options |= QRegularExpression::CaseInsensitiveOption;
@@ -200,6 +214,7 @@ ExternalOpResult LargeFileOps::filterToFile(const PagedFile& file,
             outBuf.clear();
             return ok;
         };
+        bool prevEndedWithCr = false;
         const bool ok = streamLines(file, stop, res.error, onProgress, [&](const LineView& lv) {
             ++res.inputLines;
             const QString lineStr = decodeBody(lv.body);
@@ -209,7 +224,13 @@ ExternalOpResult LargeFileOps::filterToFile(const PagedFile& file,
                 if (matched != query.exclude) {
                     ++res.outputLines;
                     outBuf.append(lv.body.constData(), lv.body.size());
-                    outBuf.append(lv.eol.constData(), lv.eol.size());
+                    if (prevEndedWithCr && lv.body.isEmpty() && lv.eol == "\n") {
+                        outBuf.append("\r\n", 2);
+                        prevEndedWithCr = false;
+                    } else {
+                        outBuf.append(lv.eol.constData(), lv.eol.size());
+                        prevEndedWithCr = lv.eol == "\r";
+                    }
                     if (outBuf.size() >= 256 * 1024 && !flush()) return false;
                 }
             } else {

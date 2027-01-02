@@ -46,7 +46,16 @@ class Sheet final : public QDialog {
     QMenu* fillMenu = nullptr;
     QPushButton* applyButton = nullptr;
     uint64_t docId = 0, version = 0;
-    int column() const { return std::max(0, grid->currentIndex().column()); }
+    int column() const {
+        auto* h = grid->horizontalHeader();
+        const int cur = grid->currentIndex().column();
+        if (cur >= 0 && cur < model.columnCount() && !h->isSectionHidden(cur)) return cur;
+        for (int i = 0; i < h->count(); ++i) {
+            const int logical = h->logicalIndex(i);
+            if (!h->isSectionHidden(logical)) return logical;
+        }
+        return -1;
+    }
     void info() {
         state->setText(QString("%1 行  ·  %2 列  ·  列数异常 %3 行  ·  首行已冻结  ·  可拖动列标题调整顺序")
                            .arg(model.rowCount())
@@ -104,9 +113,9 @@ class Sheet final : public QDialog {
             });
     }
     void fill(int kind) {
-        if (model.locked) return;
+        if (model.locked || model.readFailed) return;
         int col = column(), first = std::max(0, grid->currentIndex().row());
-        if (first >= model.rowCount())
+        if (col < 0 || first >= model.rowCount())
             return;
         bool ok = false;
         QString pattern;
@@ -118,7 +127,12 @@ class Sheet final : public QDialog {
                 return;
             step = QInputDialog::getInt(this, "序列编号", "步长", 1, -1000000000, 1000000000, 1, &ok);
         } else {
-            QString value = model.index(first, col).data().toString();
+            const QVariant rawVal = model.index(first, col).data(Qt::EditRole);
+            if (model.readFailed || !rawVal.isValid()) {
+                state->setText("源文件已变化或读取失败，请重新打开表格");
+                return;
+            }
+            QString value = rawVal.toString();
             pattern = QInputDialog::getText(this, kind ? "快速填充" : "自动填充",
                                             kind ? "为当前单元格输入示例，推断前后缀、截取或大小写"
                                                  : "常量或模板，{value} 原值，{1} 第一列，{n} 序号",
@@ -142,15 +156,18 @@ class Sheet final : public QDialog {
                 [=](Table& t, const Stop& s) { return t.fill(col, first, count, pattern, start, step, s); }, true);
     }
     void filter(bool invert) {
+        int c = column();
+        if (c < 0) return state->setText("请先显示至少一列");
         bool ok;
         auto text = QInputDialog::getText(this, "按当前列筛选", "正则条件，^$ 匹配空字段。重复筛选可叠加",
                                           QLineEdit::Normal, "^$", &ok);
         if (!ok)
             return;
-        int c = column();
         job("正在筛选…", [=](Table& t, const Stop& s) { return t.filter(c, QRegularExpression(text), invert, s); });
     }
     void sort(Sort type) {
+        int c = column();
+        if (c < 0) return state->setText("请先显示至少一列");
         QString format;
         bool ok = true;
         if (type == Sort::Date)
@@ -161,7 +178,6 @@ class Sheet final : public QDialog {
                     QInputDialog::getItem(this, "排序", "当前列排序方向", {"升序", "降序"}, 0, false, &ok) == "降序";
         if (!ok)
             return;
-        int c = column();
         job(
             "正在排序…",
             [=](Table& t, const Stop& s) { return t.sort(c, type, desc, format, s); },
@@ -175,6 +191,7 @@ class Sheet final : public QDialog {
     }
     void stats() {
         const int c = column();
+        if (c < 0) return state->setText("请先显示至少一列");
         auto message = std::make_shared<QString>();
         job(
             "正在统计…",
@@ -200,11 +217,9 @@ class Sheet final : public QDialog {
                     }
                 }
                 *message = QString("%1  ·  非空 %2  ·  数值 %3  ·  和 %4  ·  均值 %5")
-                               .arg(t.header[c])
-                               .arg(total)
-                               .arg(n)
-                               .arg(sum, 0, 'g', 15)
-                               .arg(n ? QString::number(sum / n, 'g', 15) : "—");
+                               .arg(t.header[c], QString::number(total), QString::number(n),
+                                    QString::number(sum, 'g', 15),
+                                    n ? QString::number(sum / n, 'g', 15) : QStringLiteral("—"));
                 return true;
             },
             false, [this, message] { state->setText(*message); }, false);
@@ -213,6 +228,10 @@ class Sheet final : public QDialog {
         Export spec;
         spec.escapeFormulas = !back && escapeFormulas->isChecked();
         spec.key = column();
+        if (spec.key < 0) {
+            state->setText("当前没有可见列，请先点击“显示全部列”");
+            return;
+        }
         spec.transform = op;
         spec.separator = model.table.separator;
         if (model.table.inconsistent) {
@@ -227,7 +246,7 @@ class Sheet final : public QDialog {
                     spec.columns << c;
             }
             if (spec.columns.isEmpty()) {
-                state->setText("请点击表头选择要提取的列");
+                state->setText(pick ? "请点击表头选择要提取的列" : "当前没有可见列，请先点击“显示全部列”");
                 return;
             }
         }
@@ -262,18 +281,14 @@ class Sheet final : public QDialog {
         }
         QString path;
         if (!back) {
-            path = QFileDialog::getSaveFileName(this, "导出当前行 · 按扩展名转换格式", {}, "CSV (*.csv);;TSV (*.tsv)");
+            QString selectedFilter;
+            path = QFileDialog::getSaveFileName(this, "导出当前行 · 按扩展名转换格式", {}, "CSV (*.csv);;TSV (*.tsv)",
+                                                &selectedFilter);
             if (path.isEmpty())
                 return;
-            if (!path.endsWith(".tsv", Qt::CaseInsensitive) && !path.endsWith(".csv", Qt::CaseInsensitive)) {
-                path += ".csv";
-                if (QFileInfo::exists(path)) {
-                    QMessageBox box(QMessageBox::Question, "覆盖文件", path + " 已存在，确认覆盖？",
-                                    QMessageBox::Yes | QMessageBox::No, this);
-                    box.setTextFormat(Qt::PlainText);
-                    box.setDefaultButton(QMessageBox::No);
-                    if (box.exec() != QMessageBox::Yes) return;
-                }
+            const bool appended = !path.endsWith(".tsv", Qt::CaseInsensitive) && !path.endsWith(".csv", Qt::CaseInsensitive);
+            if (appended) {
+                path += selectedFilter.contains("TSV", Qt::CaseInsensitive) ? ".tsv" : ".csv";
             }
             for (int i = 0; i < host->tabCount(); ++i) {
                 const auto* view = host->viewAt(i);
@@ -284,12 +299,19 @@ class Sheet final : public QDialog {
                     return;
                 }
             }
-            spec.separator = path.endsWith(".tsv", Qt::CaseInsensitive) ? '\t' : ',';
             for (auto src : {model.table.path(), other})
                 if (!src.isEmpty() && FileIO::canonicalPathKey(path) == FileIO::canonicalPathKey(src)) {
                     state->setText("请导出到不同文件，避免覆盖表格源文件");
                     return;
                 }
+            if (appended && QFileInfo::exists(path)) {
+                QMessageBox box(QMessageBox::Question, "覆盖文件", path + " 已存在，确认覆盖？",
+                                QMessageBox::Yes | QMessageBox::No, this);
+                box.setTextFormat(Qt::PlainText);
+                box.setDefaultButton(QMessageBox::No);
+                if (box.exec() != QMessageBox::Yes) return;
+            }
+            spec.separator = path.endsWith(".tsv", Qt::CaseInsensitive) ? '\t' : ',';
         } else if (QMessageBox::question(
                        this, "回到原文",
                        QString("将当前 %1 行和 %2 个可见列写回编辑区？隐藏列与筛掉的行将被移除，可一步撤销。")
@@ -369,7 +391,10 @@ class Sheet final : public QDialog {
                 *stop = true;
         });
         auto* cols = menu("列");
-        cols->addAction("隐藏当前列", this, [this] { grid->hideColumn(column()); });
+        cols->addAction("隐藏当前列", this, [this] {
+            const int c = column();
+            if (c >= 0) grid->hideColumn(c);
+        });
         cols->addAction("显示全部列", this, [this] {
             for (int c = 0; c < model.columnCount(); ++c)
                 grid->showColumn(c);

@@ -77,11 +77,17 @@ TemplateManagerDialog::TemplateManagerDialog(const QVector<AiTemplate>& template
     buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
     connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
         syncCurrentFields();
+        if (m_templates.isEmpty()) {
+            QMessageBox::warning(this, tr("模板列表为空"), tr("至少保留一个有效模板。"));
+            return;
+        }
         QSet<QString> names;
+        QSet<QString> ids;
         for (int i = 0; i < m_templates.size(); ++i) {
-            const auto& tpl = m_templates.at(i);
+            auto& tpl = m_templates[i];
+            tpl.id = tpl.id.trimmed();
             const auto name = tpl.name.trimmed().toCaseFolded();
-            if (name.isEmpty() || names.contains(name)) {
+            if (name.isEmpty() || names.contains(name) || tpl.id.isEmpty() || ids.contains(tpl.id)) {
                 m_list->setCurrentRow(i);
                 m_nameEdit->setFocus();
                 QMessageBox::warning(this, tr("模板名称无效"), tr("请填写非空且不重复的模板名称。"));
@@ -94,6 +100,7 @@ TemplateManagerDialog::TemplateManagerDialog(const QVector<AiTemplate>& template
                 return;
             }
             names.insert(name);
+            ids.insert(tpl.id);
         }
         accept();
     });
@@ -123,12 +130,16 @@ void TemplateManagerDialog::reloadList(int selectRow) {
     if (!m_templates.isEmpty()) {
         const int target = std::clamp(selectRow, 0, static_cast<int>(m_templates.size()) - 1);
         m_list->setCurrentRow(target);
+    } else {
+        onSelectionChanged(-1);
     }
 }
 
 void TemplateManagerDialog::syncCurrentFields() {
     if (m_currentRow >= 0 && m_currentRow < m_templates.size()) {
-        m_templates[m_currentRow].name = m_nameEdit->text().trimmed();
+        const QString trimmedName = m_nameEdit->text().trimmed();
+        m_templates[m_currentRow].name = trimmedName;
+        if (auto* item = m_list->item(m_currentRow)) item->setText(trimmedName);
         m_templates[m_currentRow].systemPrompt = m_systemEdit->toPlainText();
         m_templates[m_currentRow].userPromptTemplate = m_userEdit->toPlainText();
     }

@@ -291,6 +291,10 @@ LargeReplaceResult LargeFileOps::replaceAll(const PagedFile& file,
         res.error = QStringLiteral("查找内容不能为空。");
         return res;
     }
+    if (replacement.contains(QChar::Null) || !replacement.isValidUtf16()) {
+        res.error = QStringLiteral("替换内容包含空字符或无效 Unicode 代理对。");
+        return res;
+    }
     if (!file.unchanged()) {
         res.error = QStringLiteral("源文件已变化，请重新加载。");
         return res;

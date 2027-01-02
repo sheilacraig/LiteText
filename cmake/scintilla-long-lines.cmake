@@ -332,7 +332,7 @@ model.pdoc->GetStyleRange(ll->styles.get(), posLineStart, lineLength);
             [=[
 	width = std::max(width, minimumWidth);
 	if (ll->HasUniformPositions()) {
-		const Style &style = vstyle.styles[ll->styles[0]];
+		const Style &style = vstyle.styles[ll->styles[ll->styles.offset]];
 		if (ll->validity == LineLayout::ValidLevel::checkTextAndStyle ||
 			width != LineLayout::wrapWidthInfinite || vstyle.wrap.state != Wrap::None ||
 			vstyle.viewEOL || model.BidirectionalEnabled() || vstyle.someStylesForceCase ||

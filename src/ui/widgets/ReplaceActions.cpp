@@ -34,6 +34,7 @@ void FindReplaceBar::requestCancellation() {
     if (replacingTabs()) m_tabBatch->cancelling = true;
     if (m_stopPagedReplace) {
         *m_stopPagedReplace = true;
+        m_pagedProgressTimer.stop();
         setStatusMessage(tr("正在取消替换…"));
         return;
     }
@@ -194,7 +195,12 @@ void FindReplaceBar::onReplaceAllClicked() {
     }
     invalidateCache();
     refreshMatchStatus();
-    m_previewLabel->setText(tr("已完成：共替换 %1 处（可按 Ctrl+Z 一步撤销）").arg(r.replacedCount));
+    if (r.replacedCount == 0) {
+        m_previewLabel->clear();
+        setStatusMessage(tr("无匹配项"));
+    } else {
+        m_previewLabel->setText(tr("已完成：共替换 %1 处（可按 Ctrl+Z 一步撤销）").arg(r.replacedCount));
+    }
 }
 
 } // namespace litetext

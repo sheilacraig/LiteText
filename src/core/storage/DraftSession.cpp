@@ -261,8 +261,9 @@ DraftSession DraftStore::claimRecoverableSession(bool* committed, bool* legacyPe
                 claimed.drafts.push_back(d);
             }
         }
-        if (!setActiveIndex && !part.drafts.isEmpty()) {
-            claimed.activeDraftIndex = baseOffset + std::clamp(part.activeDraftIndex, 0, static_cast<int>(part.drafts.size()) - 1);
+        const int added = static_cast<int>(claimed.drafts.size()) - baseOffset;
+        if (!setActiveIndex && added > 0) {
+            claimed.activeDraftIndex = baseOffset + std::clamp(part.activeDraftIndex, 0, added - 1);
             setActiveIndex = true;
         }
         if (instKey != m_instanceId) {

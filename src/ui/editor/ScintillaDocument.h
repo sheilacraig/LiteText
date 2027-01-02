@@ -65,10 +65,11 @@ public:
     bool restorePage(qint64 offset);
     bool isModified() const override;
     bool isReadOnly() const override;
-    bool isPagedSaving() const { return m_pages && m_pages->saving; }
-    bool isUserReadOnly() const { return m_pages && m_pages->saving ? m_pages->readOnly : isReadOnly(); }
+    bool isPagedSaving() const override { return m_pages && m_pages->saving; }
+    bool isUserReadOnly() const override { return m_pages && m_pages->saving ? m_pages->readOnly : isReadOnly(); }
     bool isApplyingReplacement() const override { return m_replacing; }
-    bool isImeComposing() const;
+    bool isImeComposing() const override;
+    bool hasSingleLinearSelection() const override;
     bool usesLongLineMode() const override { return m_longLineMode; }
     bool isPaged() const override { return bool(m_pages); }
     void lockPagedSave(bool lock) override;
@@ -265,6 +266,7 @@ private:
         int64_t lineStart = 0;
         QByteArray selectedBytes;
         QByteArray columnBytes;
+        QByteArray columnLookahead;
     };
     void advanceMetricsSnapshot();
     bool metricsAreCurrent(const MetricsRequest& request) const;
@@ -304,6 +306,7 @@ private:
     bool m_longLineMode = false;
     bool m_replacing = false;
     bool m_hasReplacement = false;
+    QPointer<ScintillaEditBase> m_previousView;
     int64_t m_previousAnchor = 0;
     int64_t m_previousCaret = 0;
 };

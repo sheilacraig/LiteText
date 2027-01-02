@@ -209,7 +209,7 @@ struct DedupeBuckets {
         bool exceeded = false;
         quint64 lineIdx = 0;
         quint32 len = 0;
-        QByteArray key;
+        quint32 exceededLen = 0;
         while (true) {
             if (stop) { res.error = QStringLiteral("已取消"); return false; }
             const qint64 nIdx = bf.read(reinterpret_cast<char*>(&lineIdx), sizeof(lineIdx));
@@ -219,7 +219,8 @@ struct DedupeBuckets {
                 res.error = QStringLiteral("临时哈希桶数据损坏。");
                 return false;
             }
-            key.resize(qsizetype(len));
+            // 每行按真实长度分配紧凑缓冲，避免复用大缓冲把超额容量钉入 bucketSeen 绕过内存预算。
+            QByteArray key(qsizetype(len), Qt::Uninitialized);
             if (len > 0 && bf.read(key.data(), qint64(len)) != qint64(len)) {
                 res.error = QStringLiteral("临时哈希桶数据损坏。");
                 return false;
@@ -228,9 +229,10 @@ struct DedupeBuckets {
                 seenBytes += key.size() + 48;
                 if (seenBytes > budget) {
                     exceeded = true;
+                    exceededLen = len;
                     break;
                 }
-                bucketSeen.insert(key);
+                bucketSeen.insert(std::move(key));
             } else if (lineIdx < quint64(totalLines)) {
                 dupBits[size_t(lineIdx >> 6)] |= (uint64_t{1} << (lineIdx & 63));
             }
@@ -242,8 +244,7 @@ struct DedupeBuckets {
         }
         bucketSeen.clear();
         bucketSeen.squeeze();
-        if (depth >= 4 || key.size() + 48 > budget) {
-            key = {};
+        if (depth >= 4 || qint64(exceededLen) + 48 > budget) {
             res.usedExternalBucketFallback = true;
             const bool fbOk = dedupeBucketByExternalSort(bf);
             bf.close();
@@ -268,6 +269,7 @@ struct DedupeBuckets {
             }
             subFiles[size_t(s)] = std::move(f);
         }
+        QByteArray subKey;
         while (true) {
             if (stop) { res.error = QStringLiteral("已取消"); return false; }
             const qint64 nIdx = bf.read(reinterpret_cast<char*>(&lineIdx), sizeof(lineIdx));
@@ -277,16 +279,16 @@ struct DedupeBuckets {
                 res.error = QStringLiteral("临时哈希桶数据损坏。");
                 return false;
             }
-            key.resize(qsizetype(len));
-            if (len > 0 && bf.read(key.data(), qint64(len)) != qint64(len)) {
+            subKey.resize(qsizetype(len));
+            if (len > 0 && bf.read(subKey.data(), qint64(len)) != qint64(len)) {
                 res.error = QStringLiteral("临时哈希桶数据损坏。");
                 return false;
             }
-            const size_t s = size_t(qHash(key, seed) % size_t(kSubBuckets));
+            const size_t s = size_t(qHash(subKey, seed) % size_t(kSubBuckets));
             auto& sf = *subFiles[s];
             if (sf.write(reinterpret_cast<const char*>(&lineIdx), sizeof(lineIdx)) != sizeof(lineIdx) ||
                 sf.write(reinterpret_cast<const char*>(&len), sizeof(len)) != sizeof(len) ||
-                (len > 0 && sf.write(key.constData(), qint64(len)) != qint64(len))) {
+                (len > 0 && sf.write(subKey.constData(), qint64(len)) != qint64(len))) {
                 res.error = QStringLiteral("写入临时子桶失败：%1").arg(sf.errorString());
                 return false;
             }
@@ -355,6 +357,7 @@ ExternalOpResult LargeFileOps::dedupeExternal(const PagedFile& file,
                 outBuf.clear();
                 return ok;
             };
+            bool prevEndedWithCr = false;
             const bool ok = streamLines(file, stop, res.error, onProgress, [&](const LineView& lv) {
                 ++inLines;
                 QByteArray key = makeKey(lv.body);
@@ -367,7 +370,13 @@ ExternalOpResult LargeFileOps::dedupeExternal(const PagedFile& file,
                     seen.insert(std::move(key));
                     ++outLines;
                     outBuf.append(lv.body.constData(), lv.body.size());
-                    outBuf.append(lv.eol.constData(), lv.eol.size());
+                    if (prevEndedWithCr && lv.body.isEmpty() && lv.eol == "\n") {
+                        outBuf.append("\r\n", 2);
+                        prevEndedWithCr = false;
+                    } else {
+                        outBuf.append(lv.eol.constData(), lv.eol.size());
+                        prevEndedWithCr = lv.eol == "\r";
+                    }
                     if (outBuf.size() >= 256 * 1024 && !flush()) return false;
                 }
                 return true;
@@ -448,17 +457,22 @@ ExternalOpResult LargeFileOps::dedupeExternal(const PagedFile& file,
     const qint64 bitBytes = words * qint64(sizeof(uint64_t));
     std::vector<uint64_t> small;
     QTemporaryFile backing(tempDir.filePath("lines-XXXXXX"));
+    uchar* mappedBits = nullptr;
     uint64_t* dupBits = nullptr;
+    const auto unmapBacking = qScopeGuard([&] {
+        if (mappedBits) backing.unmap(mappedBits);
+    });
     if (bitBytes <= std::min<qint64>(budget, 64 * 1024 * 1024)) {
         small.resize(size_t(words));
         dupBits = small.data();
     } else {
         // 超大位图由磁盘文件承载，避免为每一行提交匿名内存。
         if (!backing.open() || !backing.resize(bitBytes) ||
-            !(dupBits = reinterpret_cast<uint64_t*>(backing.map(0, bitBytes)))) {
+            !(mappedBits = backing.map(0, bitBytes))) {
             res.error = QStringLiteral("无法创建去重位图，请检查临时目录可用空间。");
             return res;
         }
+        dupBits = reinterpret_cast<uint64_t*>(mappedBits);
         res.tempPeakBytes += bitBytes;
     }
     DedupeBuckets dedupe{tempDir, stop, res, budget, tempBytes, totalLines, dupBits};
@@ -477,12 +491,19 @@ ExternalOpResult LargeFileOps::dedupeExternal(const PagedFile& file,
             outBuf.clear();
             return ok;
         };
+        bool prevEndedWithCr = false;
         const bool ok = streamLines(file, stop, res.error, onProgress, [&](const LineView& lv) {
             const quint64 idx = quint64(lv.lineNumber - 1);
             if (idx < quint64(totalLines) && ((dupBits[size_t(idx >> 6)] >> (idx & 63)) & 1u)) return true;
             ++res.outputLines;
             outBuf.append(lv.body.constData(), lv.body.size());
-            outBuf.append(lv.eol.constData(), lv.eol.size());
+            if (prevEndedWithCr && lv.body.isEmpty() && lv.eol == "\n") {
+                outBuf.append("\r\n", 2);
+                prevEndedWithCr = false;
+            } else {
+                outBuf.append(lv.eol.constData(), lv.eol.size());
+                prevEndedWithCr = lv.eol == "\r";
+            }
             return outBuf.size() < 256 * 1024 || flush();
         });
         return ok && flush();

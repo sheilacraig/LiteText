@@ -114,6 +114,14 @@ void ScintillaEditorView::keyPressEvent(QKeyEvent* event) {
             return;
         }
     }
+    if (!isImeComposing() &&
+        ((event->key() == Qt::Key_Backspace && event->modifiers() == Qt::AltModifier) ||
+         (event->key() == Qt::Key_Z && event->modifiers() == (Qt::ControlModifier | Qt::ShiftModifier)))) {
+        if (event->key() == Qt::Key_Backspace) m_doc->undo();
+        else m_doc->redo();
+        event->accept();
+        return;
+    }
     if (m_doc->isPaged() && event->modifiers()==Qt::ControlModifier &&
         (event->key()==Qt::Key_Home || event->key()==Qt::Key_End)) {
         const bool end=event->key()==Qt::Key_End;
@@ -202,7 +210,11 @@ void ScintillaEditorView::dragEnterEvent(QDragEnterEvent* event) {
 
 void ScintillaEditorView::dragMoveEvent(QDragMoveEvent* event) {
     if (event->mimeData() && event->mimeData()->hasUrls()) {
-        event->acceptProposedAction();
+        if (hasLocalFileUrls(event->mimeData())) {
+            event->acceptProposedAction();
+        } else {
+            event->ignore();
+        }
         return;
     }
     ScintillaEditBase::dragMoveEvent(event);

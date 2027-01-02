@@ -173,8 +173,7 @@ void AiSidebar::onPaneBusyChanged(bool busy, const QString& message) {
         status = m_chatPane->isBusy() ? tr("正在生成对话回复…") : tr("正在生成选区建议…");
     m_stopBtn->setEnabled(anyBusy);
     m_statusLabel->setText(QStringLiteral("状态：%1").arg(status));
-    emit statusTextChanged(
-        anyBusy ? status : (m_settings.enabled ? QStringLiteral("AI 就绪") : QStringLiteral("AI 已关闭")));
+    emit statusTextChanged(anyBusy ? status : QString());
 }
 
 } // namespace litetext

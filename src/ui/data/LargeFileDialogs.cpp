@@ -137,6 +137,10 @@ void showExternalSortDedupeDialog(MainWindow* w) {
             QMessageBox::warning(&dlg, QStringLiteral("大文件处理"), err);
             return;
         }
+        if (FileIO::canonicalPathKey(source->path) == FileIO::canonicalPathKey(outPath)) {
+            QMessageBox::warning(&dlg, QStringLiteral("大文件处理"), QStringLiteral("输出文件不能与源文件相同。"));
+            return;
+        }
         if (!confirmOutput(w, &dlg, outPath)) return;
         const bool isSort = modeCombo->currentIndex() == 0;
         // 在 GUI 线程提取全部控件参数，禁止工作线程访问任何 QWidget。
@@ -268,7 +272,7 @@ void showSplitFileDialog(MainWindow* w) {
                 QMessageBox::warning(&dlg, QStringLiteral("拆分大文件"), QStringLiteral("请输入有效的每份大小（如 50 MB）。"));
                 return;
             }
-            if (source->size / opts.value > 10'000) {
+            if ((source->size + opts.value - 1) / opts.value > 10'000) {
                 QMessageBox::warning(&dlg, QStringLiteral("拆分大文件"),
                                      QStringLiteral("按当前分片大小预计将超过 10,000 个文件，请调大分片大小。"));
                 return;

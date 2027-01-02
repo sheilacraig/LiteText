@@ -45,6 +45,7 @@ public:
     bool invokeTemplateById(const QString& tplId, bool interactive = true);
 
     bool triggerManualInlineCompletion(bool interactive = true, bool retry = false);
+    bool hasActiveInlineCompletion() const { return !m_inlineSession.isNull(); }
     void cancelInlineCompletion();
     void cancelAllRequests();
 

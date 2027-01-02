@@ -285,10 +285,13 @@ ExternalOpResult LargeFileOps::mergeFiles(const MergeOptions& options,
                 offset += n;
                 if (!fileHasData) {
                     fileHasData = true;
-                    if (wroteAny && options.ensureNewlineBetween && lastByte != '\n' && lastByte != '\r' &&
-                        !options.separatorEol.isEmpty()) {
-                        if (!writeChunk(options.separatorEol.constData(), int(options.separatorEol.size())))
-                            return false;
+                    if (wroteAny && options.ensureNewlineBetween) {
+                        if (lastByte == '\r' && buf[0] == '\n') {
+                            if (!writeChunk("\r", 1)) return false;
+                        } else if (lastByte != '\n' && lastByte != '\r' && !options.separatorEol.isEmpty()) {
+                            if (!writeChunk(options.separatorEol.constData(), int(options.separatorEol.size())))
+                                return false;
+                        }
                     }
                 }
                 if (!writeChunk(buf.data(), int(n))) return false;

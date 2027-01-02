@@ -11,6 +11,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <algorithm>
+#include <mutex>
 
 namespace litetext {
 namespace {
@@ -205,14 +206,25 @@ QString TextMarks::storagePath(const QString& key) {
     return QDir(AppPaths::localDataDir()).filePath("styles/"+QString::fromLatin1(id)+".json");
 }
 
+namespace {
+std::mutex& marksIoMutex() {
+    static std::mutex m;
+    return m;
+}
+} // namespace
+
 bool TextMarks::remove(const QString& key) {
+    std::lock_guard<std::mutex> guard(marksIoMutex());
     const auto path=storagePath(key);
     return !QFile::exists(path) || QFile::remove(path);
 }
 
-bool TextMarks::write(const QString& key,const QString& revision,const Spans& spans) {
+bool TextMarks::write(const QString& key,const QString& revision,const Spans& spans,
+                      const std::function<bool()>& shouldWrite) {
+    std::lock_guard<std::mutex> guard(marksIoMutex());
+    if (shouldWrite && !shouldWrite()) return true;
     const auto path=storagePath(key);
-    if (spans.isEmpty()) return remove(key);
+    if (spans.isEmpty()) return !QFile::exists(path) || QFile::remove(path);
     if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
     QJsonArray records;
     for (const auto& s:spans)
@@ -223,6 +235,7 @@ bool TextMarks::write(const QString& key,const QString& revision,const Spans& sp
 }
 
 bool TextMarks::read(const QString& key,const QString& revision,qint64 length,Spans& spans) {
+    std::lock_guard<std::mutex> guard(marksIoMutex());
     QFile file(storagePath(key));
     if (!file.exists()) {
         spans.clear();

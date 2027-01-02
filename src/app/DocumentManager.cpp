@@ -8,6 +8,7 @@
 #include <QPointer>
 #include <QRegularExpression>
 #include <QTimer>
+#include <limits>
 
 namespace litetext {
 
@@ -41,8 +42,9 @@ void DocumentManager::updateUntitledCounterFromTitle(const QString& title) {
     static const QRegularExpression re(QStringLiteral("^无标题\\s+(\\d+)$"));
     const auto m = re.match(title.trimmed());
     if (m.hasMatch()) {
-        const int num = m.captured(1).toInt();
-        if (num >= m_untitledCounter) {
+        bool ok = false;
+        const int num = m.captured(1).toInt(&ok);
+        if (ok && num >= m_untitledCounter && num < std::numeric_limits<int>::max()) {
             m_untitledCounter = num + 1;
         }
     }
@@ -121,7 +123,7 @@ IEditorView* DocumentManager::openFile(const QString& path,
     if (!slice && m_host->tabCount() == 1 && !m_host->isTabPinned(0)) {
         if (auto* only = m_host->viewAt(0); only && only->document()) {
             auto* doc = only->document();
-            if (doc->isUntitled() && !doc->isModified() && doc->byteLength() == 0 &&
+            if (doc->isUntitled() && !doc->isModified() && !doc->isReadOnly() && doc->byteLength() == 0 &&
                 !savingDocument(doc->docId()) && only->draftId().isEmpty() && !doc->isApplyingReplacement()) {
                 target = only;
                 reusedExisting = true;
@@ -144,6 +146,7 @@ IEditorView* DocumentManager::openFile(const QString& path,
     }
 
     if (!reusedExisting) {
+        target->setWordWrap(m_appSettings.defaultWordWrap);
         const int idx = m_host->addViewTab(target, target->document()->displayName());
         m_host->setCurrentTabIndex(idx);
     }
@@ -179,6 +182,19 @@ void DocumentManager::unwatchFilePathIfUnused(const QString& path) {
 void DocumentManager::onWatchedFileChanged(const QString& path) {
     if (QFileInfo::exists(path)) {
         watchFilePath(path); // Re-watch after atomic replace by external editors
+    } else {
+        // 外部工具“先删后建”替换文件时短暂不存在，延时复查并恢复监听。
+        QTimer::singleShot(250, this, [this, path]() {
+            if (!m_host || !QFileInfo::exists(path)) return;
+            const QString key = FileIO::canonicalPathKey(path);
+            for (int i = 0; i < m_host->tabCount(); ++i) {
+                if (auto* v = m_host->viewAt(i); v && v->document() && !v->document()->filePath().isEmpty() &&
+                    FileIO::canonicalPathKey(v->document()->filePath()) == key) {
+                    watchFilePath(path);
+                    break;
+                }
+            }
+        });
     }
     emit externalFileModified(path);
 }
@@ -209,6 +225,7 @@ bool DocumentManager::isCurrentDocument(uint64_t id) const {
 }
 
 bool DocumentManager::targetInUse(uint64_t id, const QString& path) const {
+    if (!m_host) return false;
     const QString key = FileIO::canonicalPathKey(path);
     for (int i = 0; i < m_host->tabCount(); ++i) {
         auto* view = m_host->viewAt(i);
@@ -229,6 +246,10 @@ bool DocumentManager::requestSave(IEditorView* view, const QString& path, bool i
                                   std::optional<FileDiskMeta> expectedMeta) {
     if (!view || !view->document() || isSaving() || view->document()->isApplyingReplacement()) {
         emit saveStatusChanged(tr("已有保存或替换任务正在进行，请完成后再保存。"));
+        return false;
+    }
+    if (view->isImeComposing() || view->document()->isImeComposing()) {
+        emit saveStatusChanged(tr("请先完成或取消输入法组词后再保存。"));
         return false;
     }
     auto* doc = view->document();
@@ -337,43 +358,74 @@ void DocumentManager::completeSave(const SaveRequest& request, const SaveResult&
     }
     watchFilePath(request.oldPath);
     const auto version = view->document()->contentVersion();
+    bool preserveRetryStatus = false;
     if (request.interactive && result.error == SaveError::ExternallyModified) {
         const bool sameFile = FileIO::canonicalPathKey(request.oldPath) == FileIO::canonicalPathKey(request.targetPath);
-        const auto choice = interaction(true)->askExternalConflict(request.targetPath, sameFile);
-        if (!self) return;
-        view = unchangedView(request.docId, version);
-        if (!view || isSaving()) {
-            finishSave(request.docId, false);
-            return;
-        }
-        if (choice == ExternalConflictChoice::Overwrite) {
-            if (requestSave(view, request.targetPath, true, request.saveAs, FileIO::queryDiskMeta(request.targetPath))) return;
-        } else if (choice == ExternalConflictChoice::SaveAs) {
-            if (saveDocumentAs(view, {}, true) || !self || savingDocument(request.docId)) return;
-        } else if (choice == ExternalConflictChoice::Reload && sameFile) {
-            const int index = m_host->indexOfView(view);
-            if (index >= 0) m_host->setCurrentTabIndex(index);
-            const bool reloaded = index >= 0 && unchangedView(request.docId, version) == view &&
-                isCurrentDocument(request.docId) && reloadFromDisk(true, false);
+        if (view->document()->isPaged() && sameFile) {
+            const bool reload = interaction(true)->askConfirm(
+                tr("磁盘文件已变更"),
+                tr("磁盘上的大文件已被外部修改，无法基于旧快照直接覆盖或另存为。\n是否重新加载磁盘上的最新内容？（当前未保存修改将丢失）"),
+                false);
             if (!self) return;
-            if (!reloaded) emit saveStatusChanged(tr("未能重新加载，已保留当前内容。"));
-            else if (!m_reloadHandler) emit saveStatusChanged(tr("已重新加载磁盘内容。"));
-            m_closeAfterSave.reset();
-            finishSave(request.docId, false);
-            return;
+            view = unchangedView(request.docId, version);
+            if (!view || isSaving()) {
+                finishSave(request.docId, false);
+                return;
+            }
+            if (reload) {
+                const int index = m_host->indexOfView(view);
+                if (index >= 0) m_host->setCurrentTabIndex(index);
+                const bool reloaded = index >= 0 && unchangedView(request.docId, version) == view &&
+                    isCurrentDocument(request.docId) && reloadFromDisk(true, false);
+                if (!self) return;
+                if (!reloaded) emit saveStatusChanged(tr("未能重新加载，已保留当前内容。"));
+                else if (!m_reloadHandler) emit saveStatusChanged(tr("已重新加载磁盘内容。"));
+                m_closeAfterSave.reset();
+                finishSave(request.docId, false);
+                return;
+            }
+        } else {
+            const auto choice = interaction(true)->askExternalConflict(request.targetPath, sameFile);
+            if (!self) return;
+            view = unchangedView(request.docId, version);
+            if (!view || isSaving()) {
+                finishSave(request.docId, false);
+                return;
+            }
+            if (choice == ExternalConflictChoice::Overwrite) {
+                if (requestSave(view, request.targetPath, true, request.saveAs, FileIO::queryDiskMeta(request.targetPath))) return;
+                preserveRetryStatus = true;
+            } else if (choice == ExternalConflictChoice::SaveAs) {
+                if (saveDocumentAs(view, {}, true) || !self || savingDocument(request.docId)) return;
+                preserveRetryStatus = true;
+            } else if (choice == ExternalConflictChoice::Reload && sameFile) {
+                const int index = m_host->indexOfView(view);
+                if (index >= 0) m_host->setCurrentTabIndex(index);
+                const bool reloaded = index >= 0 && unchangedView(request.docId, version) == view &&
+                    isCurrentDocument(request.docId) && reloadFromDisk(true, false);
+                if (!self) return;
+                if (!reloaded) emit saveStatusChanged(tr("未能重新加载，已保留当前内容。"));
+                else if (!m_reloadHandler) emit saveStatusChanged(tr("已重新加载磁盘内容。"));
+                m_closeAfterSave.reset();
+                finishSave(request.docId, false);
+                return;
+            }
         }
     } else if (request.interactive) {
         if (!request.saveAs && interaction(true)->askSaveAfterFailure(tr("保存失败"), result.errorMessage)) {
             if (!self) return;
             view = unchangedView(request.docId, version);
-            if (view && (saveDocumentAs(view, {}, true) || !self || savingDocument(request.docId))) return;
+            if (view) {
+                if (saveDocumentAs(view, {}, true) || !self || savingDocument(request.docId)) return;
+                preserveRetryStatus = true;
+            }
         } else if (request.saveAs) {
             interaction(true)->showWarning(tr("另存为失败"), result.errorMessage);
         }
     }
     if (!self) return;
     emit uiSyncRequested();
-    emit saveStatusChanged(result.errorMessage);
+    if (!preserveRetryStatus) emit saveStatusChanged(result.errorMessage);
     finishSave(request.docId, false);
 }
 
@@ -458,7 +510,15 @@ bool DocumentManager::reloadFromDisk(bool interactive, bool confirmDiscard) {
     const QString path = view->document()->filePath();
     if (view->document()->isApplyingReplacement()) return false;
     FileLimits limits;
-    limits.requestedEncoding = view->document()->encoding().name;
+    // 无 BOM 的显式非 UTF-8 编码在外部未改写 BOM 时保留用户解码选择；若磁盘已带 BOM 则自动识别。
+    const auto enc = view->document()->encoding();
+    if (!enc.name.isEmpty() && enc.name != QStringLiteral("UTF-8") && !enc.hasBom) {
+        QFile probe(path);
+        QByteArray head;
+        if (probe.open(QIODevice::ReadOnly)) head = probe.read(3);
+        const bool hasDiskBom = head.startsWith("\xEF\xBB\xBF") || head.startsWith("\xFF\xFE") || head.startsWith("\xFE\xFF");
+        if (!hasDiskBom) limits.requestedEncoding = enc.name;
+    }
     limits.forcePaged = view->document()->isPaged();
     if (interactive && m_reloadHandler) {
         m_reloadHandler(path, limits, view->document()->docId(), view->document()->contentVersion());
@@ -501,7 +561,8 @@ void DocumentManager::refreshAllTabTitles(bool draftAutoSaveActive,
             }
         }
 
-        const bool showDirtyStar = doc->isModified() && !(doc->isUntitled() && draftAutoSaveActive && v->isDraftSynced());
+        const bool showDirtyStar = (doc->isModified() || (doc->isUntitled() && doc->byteLength() > 0)) &&
+            !(doc->isUntitled() && draftAutoSaveActive && v->isDraftSynced());
         if (showDirtyStar) {
             label.prepend(QLatin1String("* "));
         }
@@ -522,7 +583,8 @@ QString DocumentManager::formatWindowTitle(const IEditorView* view, bool draftAu
     if (!view || !view->document()) return QStringLiteral("LiteText");
     const IDocument* doc = view->document();
     const QString name = doc->isUntitled() ? doc->displayName() : QDir::toNativeSeparators(doc->filePath());
-    const bool showDirtyStar = doc->isModified() && !(doc->isUntitled() && draftAutoSaveActive && view->isDraftSynced());
+    const bool showDirtyStar = (doc->isModified() || (doc->isUntitled() && doc->byteLength() > 0)) &&
+        !(doc->isUntitled() && draftAutoSaveActive && view->isDraftSynced());
     return QStringLiteral("%1%2 - LiteText")
         .arg(showDirtyStar ? QStringLiteral("* ") : QString(), name);
 }

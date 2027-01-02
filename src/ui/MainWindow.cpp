@@ -65,6 +65,7 @@ MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent, DraftSession
 MainWindow::~MainWindow() {
     if (m_fileOpen) m_fileOpen->cancel();
     if (m_workspace) m_workspace->cancelRestore(true);
+    disconnect(m_tabs, nullptr, m_workspace, nullptr);
     disconnect(m_tabs, nullptr, m_tools, nullptr);
     disconnect(m_tabs, nullptr, this, nullptr);
     data::cancelBackgroundTasks(this);
@@ -155,6 +156,7 @@ void MainWindow::connectDocumentSignals() {
         statusBar()->showMessage(summary, 8000);
     });
     connect(m_extChangeBanner, &ExternalChangeBanner::reloadRequested, this, [this]() {
+        m_extChangeBanner->hide();
         m_findBar->cancelReplacement();
         m_tools->cancelTextJob();
         m_docs->reloadCurrentFromDisk(true);
@@ -171,6 +173,11 @@ void MainWindow::connectDocumentSignals() {
     });
     connect(m_tabs->tabBar(), &QTabBar::tabMoved, this, [this](int, int) {
         m_findBar->onTabsChanged();
+    });
+    connect(m_tabs->tabBar(), &QTabBar::tabBarClicked, this, [this](int idx) {
+        if (idx >= 0 && m_tools && m_tools->activeSplit()) {
+            m_tools->activateSplit(false);
+        }
     });
     connect(m_tabs, &QTabWidget::currentChanged, this, [this](int) {
         m_findBar->cancelReplacement();

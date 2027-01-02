@@ -24,6 +24,12 @@ int main(int argc, char* argv[]) {
     litetext::initializeLiteralMatching();
     QApplication app(argc, argv);
     std::optional<QTemporaryDir> temporaryProfile;
+#ifdef _WIN32
+    HANDLE runningMutex = nullptr;
+    const auto closeRunningMutex = qScopeGuard([&] {
+        if (runningMutex) CloseHandle(runningMutex);
+    });
+#endif
     const auto shutdown = qScopeGuard(&litetext::SerialTaskQueue::waitForRetiredWorkers);
     app.setApplicationName(QStringLiteral("LiteText"));
     app.setOrganizationName(QStringLiteral("LiteText"));
@@ -45,6 +51,11 @@ int main(int argc, char* argv[]) {
         if (!temporaryProfile.emplace().isValid()) return 1;
         litetext::AppPaths::setPortableBaseDir(temporaryProfile->path());
     }
+#ifdef _WIN32
+    if (opts.shouldLoadPersistedSettings()) {
+        runningMutex = CreateMutexW(nullptr, FALSE, L"Local\\LiteText_Running");
+    }
+#endif
 
     litetext::MainWindow window(opts.shouldLoadPersistedSettings());
 

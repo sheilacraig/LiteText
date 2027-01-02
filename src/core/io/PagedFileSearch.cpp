@@ -16,13 +16,14 @@ PagedFile::Match PagedFile::search(const QByteArray& needle, qint64 origin, bool
     Match result;
     if (needle.isEmpty() || origin<0 || origin>size) return result;
     if (!countOnly && matchCase) {
-        result.start=find(needle,origin,forward,stop);
-        if (wrap && !stop && result.start<0 && origin!=(forward?0:size))
-            result.start=find(needle,forward?0:size,forward,stop);
-        if (stop || !unchanged()) {
-            result.count=-1;
-            result.start=-1;
-        } else if (result.start>=0) result.end=result.start+needle.size();
+        bool ioError = false;
+        result.start = findChecked(needle, origin, forward, stop, &ioError);
+        if (wrap && !stop && !ioError && result.start < 0 && origin != (forward ? 0 : size))
+            result.start = findChecked(needle, forward ? 0 : size, forward, stop, &ioError);
+        if (stop || ioError || !unchanged()) {
+            result.count = -1;
+            result.start = -1;
+        } else if (result.start >= 0) result.end = result.start + needle.size();
         return result;
     }
     // 相邻块共享右侧余量，按命中起点归属计数。大小写折叠后使用原始 UTF-8 区间。
@@ -159,6 +160,11 @@ PagedFile::Match PagedFile::search(const QByteArray& needle, qint64 origin, bool
 }
 
 qint64 PagedFile::find(const QByteArray& needle, qint64 start, bool forward, const std::atomic<bool>& stop) const {
+    return findChecked(needle, start, forward, stop, nullptr);
+}
+
+qint64 PagedFile::findChecked(const QByteArray& needle, qint64 start, bool forward, const std::atomic<bool>& stop,
+                              bool* ioErrorOut) const {
     if (needle.isEmpty() || start < 0 || start > size) return -1;
     const qint64 overlap = needle.size() - 1;
     const qint64 spanLo = forward ? start : 0;
@@ -236,13 +242,14 @@ qint64 PagedFile::find(const QByteArray& needle, qint64 start, bool forward, con
             pool.push_back(std::async(std::launch::async, worker));
         worker();
         for (auto& fut : pool) fut.get();
+        if (ioError && ioErrorOut) *ioErrorOut = true;
         return (stop || ioError || !unchanged()) ? -1 : bestPos;
     }
 
     if (forward) {
         QByteArray carry;
         qint64 hit=-1, at=start;
-        stream(start,size-start,[&](const char* data,int n) {
+        const bool ok = stream(start,size-start,[&](const char* data,int n) {
             if (stop) return false;
             if (!carry.isEmpty()) {
                 const auto edge=carry+QByteArray::fromRawData(data,int(std::min<qint64>(n,overlap)));
@@ -267,13 +274,17 @@ qint64 PagedFile::find(const QByteArray& needle, qint64 start, bool forward, con
             at+=n;
             return true;
         });
+        if (!ok && hit < 0 && !stop && ioErrorOut) *ioErrorOut = true;
         return stop || !unchanged()?-1:hit;
     }
     while (!stop && start>0) {
         const auto lo = std::max<qint64>(0, start - FileIO::kStreamChunkSize - overlap);
         const auto hi = start;
         const auto bytes = read(lo, hi - lo);
-        if (bytes.size() != hi - lo) return -1;
+        if (bytes.size() != hi - lo) {
+            if (ioErrorOut) *ioErrorOut = true;
+            return -1;
+        }
         const auto hit = bytes.lastIndexOf(needle);
         if (hit >= 0) return lo + hit;
         if (!lo) break;

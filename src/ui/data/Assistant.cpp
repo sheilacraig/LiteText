@@ -6,7 +6,10 @@
 #include "ai/client/AiRequestSession.h"
 #include "core/async/SerialTaskQueue.h"
 #include "core/data/Query.h"
+#include "core/document/EolStyle.h"
+#include "core/document/FileMetadata.h"
 #include "core/document/IEditorView.h"
+#include <algorithm>
 #include <QCheckBox>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -83,7 +86,7 @@ class Assistant final : public QDialog {
         auto* view = w->currentView();
         auto* doc = view ? view->document() : nullptr;
         if (!doc || doc->isPaged() || doc->isApplyingReplacement() || doc->docId() != docId ||
-            doc->contentVersion() != version)
+            doc->contentVersion() != version || !doc->hasSingleLinearSelection())
             return nullptr;
         auto sel = doc->selection();
         return sel.startByte == range.startByte && sel.endByte == range.endByte ? doc : nullptr;
@@ -108,15 +111,26 @@ class Assistant final : public QDialog {
             return warn("请将选区缩小到 4 MiB 以内。");
         auto before = QString::fromUtf8(doc->readRange(range.startByte, range.selectedBytes()));
         if (name == "replace") {
+            if (doc->isReadOnly()) {
+                warn("当前文档为只读，无法替换选区");
+                return;
+            }
             if (!obj.value("text").isString() || obj.value("text").toString().contains(QChar(0))) {
                 warn("缺少有效的替换内容");
                 return;
             }
-            auto after = obj.value("text").toString();
+            const auto after = obj.value("text").toString();
+            const QByteArray normalized = normalizeEolUtf8(after, doc->encoding().eol);
+            if (doc->byteLength() - range.selectedBytes() + normalized.size() > FileLimits::regularBytes) {
+                warn("替换后文档大小超过常规编辑上限");
+                return;
+            }
             if (!review(this, "确认替换", "仅修改当前选区，不保存到磁盘。", "原文\n" + before + "\n\n替换为\n" + after,
                         true))
                 return;
-            if (current() != doc || !doc->replaceRange(range.startByte, range.endByte, after.toUtf8(), version))
+            if (current() != doc || doc->isReadOnly() ||
+                doc->byteLength() - range.selectedBytes() + normalized.size() > FileLimits::regularBytes ||
+                !doc->replaceRange(range.startByte, range.endByte, normalized, version))
                 warn("文档状态已变化，未应用");
             else
                 accept();
@@ -152,6 +166,8 @@ class Assistant final : public QDialog {
                 QStringList lines;
                 constexpr int kMaxPreviewHits = 200;
                 constexpr qsizetype kContextRadius = 256;
+                constexpr qsizetype kMaxSnippetChars = 256;
+                constexpr qsizetype kLeadChars = 80;
                 int shown = 0;
                 for (const auto& hit : r.hits) {
                     if (shown >= kMaxPreviewHits) break;
@@ -163,9 +179,22 @@ class Assistant final : public QDialog {
                     qsizetype lineEnd = hit.pos + hit.len;
                     while (lineEnd < maxEnd && before[lineEnd] != '\n' && before[lineEnd] != '\r')
                         ++lineEnd;
-                    lines << QString("第 %1 行 · %2")
-                                 .arg(hit.line)
-                                 .arg(QStringView(before).sliced(lineStart, lineEnd - lineStart).left(256));
+                    qsizetype snippetStart = lineStart;
+                    if (lineEnd - lineStart > kMaxSnippetChars) {
+                        snippetStart = std::max(lineStart, hit.pos - kLeadChars);
+                        snippetStart = std::min(snippetStart, lineEnd - kMaxSnippetChars);
+                    }
+                    qsizetype snippetEnd = std::min(lineEnd, snippetStart + kMaxSnippetChars);
+                    if (snippetStart > 0 && snippetStart < snippetEnd && before[snippetStart].isLowSurrogate())
+                        ++snippetStart;
+                    if (snippetEnd > snippetStart && snippetEnd < before.size() && before[snippetEnd - 1].isHighSurrogate())
+                        --snippetEnd;
+                    QString snippet = QStringView(before).sliced(snippetStart, snippetEnd - snippetStart).toString();
+                    if (snippetStart > 0 && before[snippetStart - 1] != '\n' && before[snippetStart - 1] != '\r')
+                        snippet.prepend(QStringLiteral("…"));
+                    if (snippetEnd < before.size() && before[snippetEnd] != '\n' && before[snippetEnd] != '\r')
+                        snippet.append(QStringLiteral("…"));
+                    lines << QString("第 %1 行 · %2").arg(hit.line).arg(snippet);
                     ++shown;
                 }
                 if (r.count > shown)
@@ -193,6 +222,10 @@ class Assistant final : public QDialog {
         if (!doc) return warn("没有可用文档");
         if ((selection->isChecked() || tools->isChecked()) && (doc->isPaged() || doc->isApplyingReplacement())) {
             warn("分页大文件或正在替换的文档暂不支持选区与工具操作");
+            return;
+        }
+        if ((selection->isChecked() || tools->isChecked()) && !doc->hasSingleLinearSelection()) {
+            warn("暂不支持多选区或列选区，请改用单段连续选区");
             return;
         }
         docId = doc->docId();

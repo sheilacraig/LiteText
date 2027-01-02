@@ -1,10 +1,12 @@
 #include "MainWindow.h"
 #include "app/AiController.h"
+#include "core/document/EolStyle.h"
 #include "core/document/IEditorView.h"
 #include "ui/ai/AiSidebar.h"
 #include "ui/commands/CommandRegistry.h"
 #include "ui/dialogs/AiSettingsDialog.h"
 #include "ui/dialogs/TemplateManagerDialog.h"
+#include "ui/editor/EditorTools.h"
 #include "ui/widgets/StatusBarController.h"
 #include <QSplitter>
 
@@ -47,20 +49,24 @@ AiSidebar* MainWindow::ensureAiSidebar() {
         connect(m_aiSidebar, &AiSidebar::openSettingsRequested, this, &MainWindow::openAiSettingsDialog);
         connect(m_aiSidebar, &AiSidebar::applyReplaceSelectionRequested, this,
                 [this](uint64_t docId, uint64_t ver, int64_t start, int64_t end, const QString& text) {
-                    if (!m_ai->applyReplaceSelection(docId, ver, start, end, text) && m_aiSidebar) {
+                    if (m_ai->applyReplaceSelection(docId, ver, start, end, text)) {
+                        if (auto* v = currentView()) v->focusEditor();
+                    } else if (m_aiSidebar) {
                         m_aiSidebar->refreshTargetStaleness();
                     }
                 });
         connect(m_aiSidebar, &AiSidebar::insertAtCaretRequested, this, [this](const QString& text) {
-            if (auto* v = currentView()) {
-                v->insertUtf8AtCaret(text.toUtf8());
+            if (auto* v = currentView(); v && v->document()) {
+                v->insertUtf8AtCaret(normalizeEolUtf8(text, v->document()->encoding().eol));
                 v->focusEditor();
             }
         });
         connect(m_aiSidebar, &AiSidebar::openInNewTabRequested, this, [this](const QString& title, const QString& text) {
-            createNewTab(title, text.toUtf8(), false);
+            createNewTab(title, normalizeEolUtf8(text, m_appSettings.defaultNewFileEol), false);
         });
-        connect(m_aiSidebar, &AiSidebar::statusTextChanged, m_statusBar, &StatusBarController::updateAiStatus);
+        connect(m_aiSidebar, &AiSidebar::statusTextChanged, this, [this](const QString& text) {
+            m_statusBar->updateAiStatus(text.isEmpty() ? m_ai->formattedStatusText() : text);
+        });
     }
     return m_aiSidebar;
 }
@@ -111,6 +117,7 @@ bool MainWindow::invokeSelectionTemplate(const AiTemplate& tpl,
 }
 
 bool MainWindow::triggerManualInlineCompletion(bool interactive) {
+    if (m_tools) m_tools->cancelAutoCompletion();
     return m_ai->triggerManualInlineCompletion(interactive);
 }
 

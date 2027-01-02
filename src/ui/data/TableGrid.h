@@ -8,11 +8,13 @@ class TableGrid final : public QAbstractTableModel {
   public:
     Table table;
     bool dirty = false, locked = true;
+    mutable bool readFailed = false;
     mutable int previous = -1;
     mutable Row cache;
     void reset(Table value) {
         beginResetModel();
         previous = -1;
+        readFailed = false;
         table = std::move(value);
         endResetModel();
     }
@@ -36,15 +38,16 @@ class TableGrid final : public QAbstractTableModel {
             }
             return cache.value(idx.column());
         } catch (...) {
-            return QString("读取失败，请重新打开");
+            readFailed = true;
+            return role == Qt::EditRole ? QVariant{} : QVariant(QString("读取失败，请重新打开"));
         }
     }
     Qt::ItemFlags flags(const QModelIndex& idx) const override {
         auto f = QAbstractTableModel::flags(idx);
-        return locked ? f : f | Qt::ItemIsEditable;
+        return (locked || readFailed) ? f : f | Qt::ItemIsEditable;
     }
     bool setData(const QModelIndex& idx, const QVariant& v, int role) override {
-        if (locked || role != Qt::EditRole || idx.model() != this || !hasIndex(idx.row(), idx.column()))
+        if (locked || readFailed || role != Qt::EditRole || idx.model() != this || !hasIndex(idx.row(), idx.column()))
             return false;
         if (!table.edit(table.order.at(idx.row()), idx.column(), v.toString())) return false;
         previous = -1;

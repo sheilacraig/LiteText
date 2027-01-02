@@ -25,6 +25,20 @@ if(MSVC)
     add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/permissive-;/EHsc;/guard:cf>")
     add_link_options(/GUARD:CF /DYNAMICBASE /NXCOMPAT /CETCOMPAT)
 elseif(MINGW)
+    include(CheckCXXSourceCompiles)
+    set(CMAKE_REQUIRED_FLAGS "-fstack-protector-strong")
+    check_cxx_source_compiles("void f(char* p) { p[0] = 1; } int main() { char buf[32]; f(buf); return buf[0]; }" LITETEXT_MINGW_HAS_SSP)
+    unset(CMAKE_REQUIRED_FLAGS)
+    if(LITETEXT_MINGW_HAS_SSP)
+        add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-fstack-protector-strong>")
+        add_link_options(-fstack-protector-strong)
+    endif()
+    set(CMAKE_REQUIRED_FLAGS "-O2 -D_FORTIFY_SOURCE=2")
+    check_cxx_source_compiles("#include <cstdio>\nint main(int c, char** v) { char buf[16]; std::snprintf(buf, sizeof(buf), \"%s\", c > 1 ? v[1] : \"ok\"); return buf[0] == 0; }" LITETEXT_MINGW_HAS_FORTIFY)
+    unset(CMAKE_REQUIRED_FLAGS)
+    if(LITETEXT_MINGW_HAS_FORTIFY)
+        add_compile_options("$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CONFIG:Debug>>>:-D_FORTIFY_SOURCE=2>")
+    endif()
     add_link_options(-Wl,--dynamicbase,--nxcompat,--high-entropy-va)
 endif()
 if(WIN32)
@@ -381,6 +395,7 @@ add_executable(LiteText_tests
     tests/IntegrityTests.cpp
     tests/MediumRegressionTests.cpp
     tests/LowRegressionTests.cpp
+    tests/ReviewAuditTests.cpp
     tests/AiDialogTests.cpp
     tests/ExternalOrderingTests.cpp
     tests/FindBarTests.h

@@ -79,11 +79,21 @@ void SearchPanel::applyToDocument(const QSet<int>& skip) {
         for (int i = 0; i < edits.size(); ++i)
             if (!skip.contains(i))
                 size += edits[i].bytes.size() - (edits[i].end - edits[i].start);
-        if (!size && QMessageBox::question(this, "确认清空", "结果为空，确认删除当前范围的全部内容？") !=
-                         QMessageBox::Yes)
-            return;
+        if (!size) {
+            busy(true);
+            QPointer<SearchPanel> self(this);
+            const auto answer = QMessageBox::question(this, "确认清空", "结果为空，确认删除当前范围的全部内容？");
+            if (!self) return;
+            busy(false);
+            updateActions();
+            if (answer != QMessageBox::Yes) return;
+        }
         if (w->currentView() != view || view->document() != doc || !doc || doc->docId() != docId ||
-            doc->contentVersion() != version || doc->viewVersion() != previewVersion || doc->isReadOnly() || doc->isApplyingReplacement()) return;
+            doc->contentVersion() != version || doc->viewVersion() != previewVersion || doc->isReadOnly() ||
+            doc->isApplyingReplacement() || edits.isEmpty()) {
+            status->setText("文档或预览状态已变化，请重新预览");
+            return;
+        }
         MatchCountRequest request;
         request.docId = docId;
         request.docVersion = version;
@@ -126,9 +136,15 @@ void SearchPanel::applyToDocument(const QSet<int>& skip) {
 }
 
 void SearchPanel::applyText(const QByteArray& bytes) {
-    if (bytes.isEmpty() &&
-        QMessageBox::question(this, "确认清空", "结果为空，确认删除当前范围的全部内容？") != QMessageBox::Yes)
-        return;
+    if (bytes.isEmpty()) {
+        busy(true);
+        QPointer<SearchPanel> self(this);
+        const auto answer = QMessageBox::question(this, "确认清空", "结果为空，确认删除当前范围的全部内容？");
+        if (!self) return;
+        busy(false);
+        updateActions();
+        if (answer != QMessageBox::Yes) return;
+    }
     auto* view = w->currentView();
     auto* doc = view ? view->document() : nullptr;
     if (!doc || doc->docId() != docId || doc->contentVersion() != version || doc->viewVersion() != previewVersion || doc->isApplyingReplacement() ||

@@ -54,8 +54,13 @@ void DiffHtmlRenderer::renderSideBySide(const QString& original,
         switch (seg.kind) {
         case DiffSegment::Kind::Equal:
             left += esc;
-            right += leftCr != rightCr && seg.text.startsWith('\n')
-                         ? escapeHtmlPreservingSpaces(seg.text, rightCr, stop) : esc;
+            if (leftCr != rightCr && seg.text.startsWith('\n')) {
+                const QString rightEsc = escapeHtmlPreservingSpaces(seg.text, rightCr, stop);
+                if (stop && stop->load(std::memory_order_relaxed)) return;
+                right += rightEsc;
+            } else {
+                right += esc;
+            }
             break;
         case DiffSegment::Kind::Delete:
             left += QStringLiteral(

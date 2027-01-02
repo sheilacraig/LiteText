@@ -13,6 +13,8 @@ struct FileDiskMeta {
     int64_t fileSize = 0;
     qint64 mtimeMsUtc = 0;
     uint64_t mtime100ns = 0; // High-resolution Windows FILETIME (100 ns) to catch rapid external edits
+    uint32_t volumeSerial = 0;
+    uint64_t fileIndex = 0;
 
     bool operator==(const FileDiskMeta& other) const = default;
 };
