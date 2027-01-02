@@ -42,20 +42,30 @@ class Table {
     bool fill(int col, int first, int count, const QString& pattern, qint64 start, qint64 step, const Stop& stop);
     bool write(const Export& spec, const PagedFile::Sink& sink, const Stop& stop, const Table* right = nullptr) const;
     static QByteArray encode(const Row& row, char sep, bool escapeFormulas = false);
+    static QByteArray encodeField(const QString& value, char sep, bool escapeFormulas = false);
     static QString infer(const QString& source, const QString& sample);
     bool unchanged() const { return disk.path.isEmpty() || disk.unchanged(); }
     QString path() const { return disk.path; }
     qint64 indexBytes() const { return bases.size() * 8 + offsets.size() * 4; }
+    bool hasEdits() const { return !changes.isEmpty(); }
+    bool isOriginalOrder() const {
+        for (int i = 0; i < order.size(); ++i)
+            if (order.at(i) != i + 1) return false;
+        return true;
+    }
 
   private:
+    enum RowEnding : quint8 { EndingNone = 0, EndingLf, EndingCr, EndingCrLf };
     bool scan(const Stop& stop, int chunkSize, const std::function<void(Table)>& preview);
     QByteArrayView record(int id) const;
+    QByteArray rowEnding(int id) const;
     static QByteArray field(QByteArrayView raw, char sep, int target, Row* all);
     qint64 position(int i) const { return bases[i / 256] + offsets[i]; }
     PagedFile disk;
     QByteArray memory;
     QVector<qint64> bases;
     QVector<quint32> offsets;
+    QVector<quint8> rowEndings;
     qint64 length = 0;
     mutable qint64 cacheStart = -1;
     mutable QByteArray cache;

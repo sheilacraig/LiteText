@@ -323,7 +323,7 @@ ExternalOpResult LargeFileOps::dedupeExternal(const PagedFile& file,
                                               const Progress& onProgress) {
     ExternalOpResult res;
     const GuardedOutput output(outputPath, stop);
-    if (FileIO::canonicalPathKey(file.path) == FileIO::canonicalPathKey(outputPath)) {
+    if (FileIO::isSameFile(file.path, outputPath)) {
         res.error = QStringLiteral("输出文件不能与源文件相同。");
         return res;
     }

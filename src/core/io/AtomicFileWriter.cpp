@@ -1,4 +1,5 @@
 #include "AtomicFileWriter.h"
+#include "FileIO.h"
 #include "WindowsFileTarget.h"
 
 #include <QCoreApplication>
@@ -55,7 +56,8 @@ bool AtomicFileWriter::syncToDisk(QFileDevice& file) {
 SaveResult AtomicFileWriter::writeStream(const QString& targetPath,
                                          bool createParentDirs,
                                          const ChunkProvider& provideChunks,
-                                         const PreReplaceValidator& preReplaceCheck) {
+                                         const PreReplaceValidator& preReplaceCheck,
+                                         bool allowHardLinkBreak) {
     SaveResult res;
     if (targetPath.isEmpty()) {
         res.error = SaveError::WriteFailed;
@@ -119,6 +121,14 @@ SaveResult AtomicFileWriter::writeStream(const QString& targetPath,
         res.error = SaveError::ReadOnlyTarget;
         res.errorMessage = QStringLiteral(
             "目标文件为只读状态，无法直接覆盖。原文件和当前未保存内容均已保留，可选择「另存为」。");
+        return res;
+    }
+    if (!allowHardLinkBreak && attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY) &&
+        FileIO::hardLinkCount(destination) > 1) {
+        res.error = SaveError::HardLinkConflict;
+        res.errorMessage = QStringLiteral(
+            "目标文件存在其他硬链接。原子保存会替换当前路径并断开硬链接，其他链接路径仍保留旧内容。"
+            "已取消保存；请另存为新文件，或确认后重试。");
         return res;
     }
     QString tmpPath;
@@ -203,6 +213,13 @@ SaveResult AtomicFileWriter::writeStream(const QString& targetPath,
             res.errorMessage = QStringLiteral("目标文件在写入期间变为只读状态，已中止覆盖。");
             return res;
         }
+        if (!allowHardLinkBreak && currentAttrs != INVALID_FILE_ATTRIBUTES &&
+            !(currentAttrs & FILE_ATTRIBUTE_DIRECTORY) && FileIO::hardLinkCount(destination) > 1) {
+            res.error = SaveError::HardLinkConflict;
+            res.errorMessage = QStringLiteral(
+                "目标文件在保存期间出现其他硬链接，原子替换会断开链接，已中止覆盖。");
+            return res;
+        }
         // ReplaceFileW 不支持写透标志，已在上方刷盘。不能忽略 ACL 合并错误。
         if (currentAttrs == INVALID_FILE_ATTRIBUTES) {
             if (MoveFileExW(tmpW.c_str(), targetW.c_str(), MOVEFILE_WRITE_THROUGH)) break;
@@ -235,6 +252,13 @@ SaveResult AtomicFileWriter::writeStream(const QString& targetPath,
     }
     cleanup.dismiss();
 #else
+    if (!allowHardLinkBreak && FileIO::hardLinkCount(destination) > 1) {
+        res.error = SaveError::HardLinkConflict;
+        res.errorMessage = QStringLiteral(
+            "目标文件存在其他硬链接。原子保存会替换当前路径并断开硬链接，其他链接路径仍保留旧内容。"
+            "已取消保存；请另存为新文件，或确认后重试。");
+        return res;
+    }
     QTemporaryFile tmpFile(parentDir.filePath(QStringLiteral(".litetext_tmp_XXXXXX")));
     if (!tmpFile.open()) {
         res.error = SaveError::TempFileFailed;
@@ -301,7 +325,8 @@ SaveResult AtomicFileWriter::writeStream(const QString& targetPath,
 
 SaveResult AtomicFileWriter::writeBytes(const QString& targetPath,
                                         const QByteArray& data,
-                                        bool createParentDirs) {
+                                        bool createParentDirs,
+                                        bool allowHardLinkBreak) {
     return writeStream(targetPath, createParentDirs, [&data](const ChunkWriter& writeChunk) -> bool {
         for (qsizetype pos = 0; pos < data.size();) {
             const int n = int(qMin<qsizetype>(data.size() - pos, 4 * 1024 * 1024));
@@ -309,7 +334,7 @@ SaveResult AtomicFileWriter::writeBytes(const QString& targetPath,
             pos += n;
         }
         return true;
-    });
+    }, {}, allowHardLinkBreak);
 }
 
 } // namespace litetext

@@ -62,7 +62,8 @@ enum class SaveError {
     ReadOnlyTarget,
     TempFileFailed,
     WriteFailed,
-    ReplaceFailed
+    ReplaceFailed,
+    HardLinkConflict
 };
 
 struct SaveResult {

@@ -15,6 +15,7 @@
 #include "ui/icons/AppIcons.h"
 #include "ui/widgets/QtUserInteraction.h"
 #include "ui/editor/ScintillaEditorView.h"
+#include <QDir>
 #include <QPushButton>
 #include <QSplitter>
 #include <QStatusBar>
@@ -33,7 +34,11 @@ MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent, DraftSession
     resize(1180, 760);
     setAcceptDrops(true);
 
-    m_appSettings = loadPersistedSettings ? AppSettingsStore::load() : AppSettings{};
+    if (loadPersistedSettings) {
+        m_appSettings = AppSettingsStore::load({}, &m_settingsLoadStatus);
+    } else {
+        m_appSettings = AppSettings{};
+    }
     ThemeManager::instance().setThemeById(m_appSettings.themeId);
 
     m_userInteraction = std::make_unique<QtUserInteraction>(this, [this]() { openAiSettingsDialog(); });
@@ -58,6 +63,17 @@ MainWindow::MainWindow(bool loadPersistedSettings, QWidget* parent, DraftSession
         createNewTab();
     }
     m_workspace->restore();
+    if (m_settingsLoadStatus.corrupt) {
+        if (m_settingsLoadStatus.backupCreated) {
+            statusBar()->showMessage(
+                tr("设置文件损坏，已恢复默认设置；原文件已备份到 %1")
+                    .arg(QDir::toNativeSeparators(m_settingsLoadStatus.backupPath)),
+                15000);
+        } else {
+            statusBar()->showMessage(
+                tr("设置文件损坏，已恢复默认设置；但未能备份原文件，请检查配置目录权限。"), 15000);
+        }
+    }
 
     QTimer::singleShot(0, this, &MainWindow::firstPaintReady);
 }

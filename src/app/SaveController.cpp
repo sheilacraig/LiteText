@@ -94,7 +94,8 @@ SaveResult SaveController::writeSnapshot(const SaveSnapshot& snapshot) {
         return {SaveError::WriteFailed, tr("分页快照无效或编码不受支持，已取消保存。"), {}};
     if (snapshot.request.encoding != QStringLiteral("UTF-8"))
         return TextCodec::save(snapshot.request.targetPath, snapshot.request.encoding, snapshot.request.writeBom,
-            snapshot.request.expectedDiskMeta ? &*snapshot.request.expectedDiskMeta : nullptr, snapshot.chunks);
+            snapshot.request.expectedDiskMeta ? &*snapshot.request.expectedDiskMeta : nullptr, snapshot.chunks, {},
+            snapshot.request.allowHardLinkBreak);
     return FileIO::atomicSave(snapshot.request.targetPath, snapshot.request.writeBom,
         snapshot.request.expectedDiskMeta ? &*snapshot.request.expectedDiskMeta : nullptr,
         [&snapshot](const auto& write) {
@@ -103,7 +104,7 @@ SaveResult SaveController::writeSnapshot(const SaveSnapshot& snapshot) {
                 if (!write(chunk.constData(), static_cast<int>(chunk.size()))) return false;
             }
             return true;
-        });
+        }, {}, snapshot.request.allowHardLinkBreak);
 }
 
 } // namespace litetext

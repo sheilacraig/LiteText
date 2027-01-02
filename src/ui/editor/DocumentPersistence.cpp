@@ -134,7 +134,7 @@ SaveResult ScintillaDocument::saveToFile(const QString& targetPath, bool checkEx
     const FileDiskMeta* expectedMeta = nullptr;
     if (checkExternalModification) {
         const bool sameFile = !m_filePath.isEmpty() &&
-            FileIO::canonicalPathKey(targetPath) == FileIO::canonicalPathKey(m_filePath);
+            FileIO::isSameFile(targetPath, m_filePath);
         expectedMeta = sameFile ? &m_diskMeta : &missing;
     }
 

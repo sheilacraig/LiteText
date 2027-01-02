@@ -15,7 +15,8 @@ public:
                               const std::function<bool(QByteArrayView)>& consume, QString& error);
     static SaveResult save(const QString& path, const QString& name, bool bom,
                            const FileDiskMeta* expected, const QVector<QByteArray>& chunks,
-                           const std::function<bool(SaveResult&)>& validateInputs = {});
+                           const std::function<bool(SaveResult&)>& validateInputs = {},
+                           bool allowHardLinkBreak = false);
     static QByteArray encode(const QString& text, const QString& name, bool* valid);
 };
 

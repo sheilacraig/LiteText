@@ -52,6 +52,19 @@ ExternalOpResult LargeFileOps::splitFile(const PagedFile& file,
     const qint64 partByteLimit = options.mode == SplitMode::ByParts
                                      ? std::max<qint64>(1, (file.size + options.value - 1) / options.value)
                                      : options.value;
+    const QByteArray bom = options.preserveBom && file.bom ? QByteArray::fromHex("efbbbf") : QByteArray{};
+    const qint64 bomBytes = bom.size();
+    const bool byteLimited = options.mode != SplitMode::ByLines;
+    if (byteLimited && bomBytes > 0 && partByteLimit < bomBytes) {
+        res.error = QStringLiteral("分片大小上限（%1 字节）不足以容纳 BOM（%2 字节），请增大上限。")
+                        .arg(partByteLimit).arg(bomBytes);
+        return res;
+    }
+    if (byteLimited && bomBytes > 0 && file.size > 0 && partByteLimit <= bomBytes) {
+        res.error = QStringLiteral("分片大小上限（%1 字节）不足以同时容纳 BOM 和正文，请增大上限。")
+                        .arg(partByteLimit);
+        return res;
+    }
 
     if (stem.contains('/') || stem.contains('\\') || ext.contains('/') || ext.contains('\\') ||
         stem.contains(':') || ext.contains(':')) {
@@ -68,7 +81,6 @@ ExternalOpResult LargeFileOps::splitFile(const PagedFile& file,
     QStringList targets;
     QFile part;
     qint64 partBytes = 0, partLines = 0;
-    const QByteArray bom = options.preserveBom && file.bom ? QByteArray::fromHex("efbbbf") : QByteArray{};
     auto finishPart = [&] {
         if (!part.isOpen()) return true;
         const bool ok = AtomicFileWriter::syncToDisk(part);
@@ -94,7 +106,8 @@ ExternalOpResult LargeFileOps::splitFile(const PagedFile& file,
             return false;
         }
         targets.append(target);
-        partBytes = partLines = 0;
+        partBytes = bom.size();
+        partLines = 0;
         return true;
     };
 
@@ -105,7 +118,7 @@ ExternalOpResult LargeFileOps::splitFile(const PagedFile& file,
     bool continuing = false;
     const auto byBytes = options.mode == SplitMode::ByBytes;
     auto writeSegment = [&](QByteArrayView bytes, bool endsLine) {
-        const bool rotate = !continuing && partBytes > 0 &&
+        const bool rotate = !continuing && partBytes > bomBytes &&
             ((options.mode == SplitMode::ByLines && partLines >= options.value) ||
              (partBytes + bytes.size() > partByteLimit &&
               (byBytes || (options.mode == SplitMode::ByParts && targets.size() < options.value))));
@@ -118,7 +131,7 @@ ExternalOpResult LargeFileOps::splitFile(const PagedFile& file,
                 while (take && (static_cast<unsigned char>(bytes[take]) & 0xc0) == 0x80) --take;
                 if (take && bytes[take-1] == '\r' && bytes[take] == '\n') --take;
                 if (!take) {
-                    if (!partBytes) {
+                    if (partBytes <= bomBytes) {
                         res.error = QStringLiteral("分片大小不足以容纳一个 UTF-8 字符或 CRLF，请增大上限。");
                         return false;
                     }
@@ -214,14 +227,13 @@ ExternalOpResult LargeFileOps::mergeFiles(const MergeOptions& options,
     }
     const GuardedOutput output(options.outputPath, stop);
     QVector<FileDiskMeta> versions;
-    const QString outKey = FileIO::canonicalPathKey(options.outputPath);
     qint64 totalBytes = 0;
     bool firstHasBom = false;
     for (int i = 0; i < options.inputPaths.size(); ++i) {
         if (stop) { res.error = QStringLiteral("已取消"); return res; }
         const QString& p = options.inputPaths[i];
         versions.append(FileIO::queryDiskMeta(p));
-        if (FileIO::canonicalPathKey(p) == outKey) {
+        if (FileIO::isSameFile(p, options.outputPath)) {
             res.error = QStringLiteral("合并目标不能与任一源文件相同。");
             return res;
         }

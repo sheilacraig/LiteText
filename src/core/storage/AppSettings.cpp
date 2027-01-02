@@ -3,7 +3,11 @@
 #include "JsonConfigStore.h"
 
 #include <QDir>
+#include <QDebug>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonObject>
+#include <QUuid>
 #include <algorithm>
 
 namespace litetext {
@@ -33,11 +37,41 @@ QString AppSettingsStore::configFilePath() {
     return AppPaths::appSettingsFile();
 }
 
-AppSettings AppSettingsStore::load(const QString& overridePath) {
+AppSettings AppSettingsStore::load(const QString& overridePath, AppSettingsLoadStatus* status) {
+    if (status) *status = {};
     AppSettings s;
     const QString path = overridePath.isEmpty() ? configFilePath() : overridePath;
     const auto maybeObj = JsonConfigStore::readObject(path);
-    if (!maybeObj) return s;
+    if (!maybeObj) {
+        const QFileInfo info(path);
+        if (info.exists() && !info.isDir()) {
+            if (status) status->corrupt = true;
+            const QString backup = path + QStringLiteral(".corrupt-") +
+                                   QUuid::createUuid().toString(QUuid::Id128) + QStringLiteral(".bak");
+            bool backedUp = false;
+            if (info.isSymLink()) {
+                // 保留链接本身，只备份其指向的损坏内容。
+                backedUp = QFile::copy(path, backup);
+            } else {
+                backedUp = QFile::rename(path, backup);
+                if (!backedUp) {
+                    backedUp = QFile::copy(path, backup);
+                    if (backedUp) QFile::remove(path);
+                }
+            }
+            if (backedUp) {
+                if (status) {
+                    status->backupCreated = true;
+                    status->backupPath = backup;
+                }
+                qWarning() << "应用设置文件损坏或无法解析，已恢复默认设置并备份原文件" << backup;
+            } else {
+                if (status) status->backupFailed = true;
+                qWarning() << "应用设置文件损坏或无法解析，已恢复默认设置，但备份原文件失败" << path;
+            }
+        }
+        return s;
+    }
 
     const QJsonObject& obj = *maybeObj;
     s.defaultSaveDir = obj.value(QStringLiteral("defaultSaveDir")).toString();

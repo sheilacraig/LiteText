@@ -21,6 +21,7 @@ struct SaveRequest {
     bool interactive = false;
     bool saveAs = false;
     bool writeBom = false;
+    bool allowHardLinkBreak = false;
     QString encoding = QStringLiteral("UTF-8");
     std::optional<FileDiskMeta> expectedDiskMeta;
 };

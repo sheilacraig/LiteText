@@ -137,7 +137,7 @@ void showExternalSortDedupeDialog(MainWindow* w) {
             QMessageBox::warning(&dlg, QStringLiteral("大文件处理"), err);
             return;
         }
-        if (FileIO::canonicalPathKey(source->path) == FileIO::canonicalPathKey(outPath)) {
+        if (FileIO::isSameFile(source->path, outPath)) {
             QMessageBox::warning(&dlg, QStringLiteral("大文件处理"), QStringLiteral("输出文件不能与源文件相同。"));
             return;
         }
@@ -411,11 +411,10 @@ void showMergeFilesDialog(MainWindow* w) {
             return;
         }
         for (const auto& path : std::as_const(opts.inputPaths)) {
-            const auto key = FileIO::canonicalPathKey(path);
             for (int i = 0; i < w->tabCount(); ++i) {
                 auto* view = w->viewAt(i);
                 auto* doc = view ? view->document() : nullptr;
-                if (doc && !doc->isUntitled() && FileIO::canonicalPathKey(doc->filePath()) == key &&
+                if (doc && !doc->isUntitled() && FileIO::isSameFile(doc->filePath(), path) &&
                     (doc->isModified() || doc->isApplyingReplacement() || view->isImeComposing())) {
                     QMessageBox::warning(&dlg, "合并文件", "请先保存源文件的修改。");
                     return;

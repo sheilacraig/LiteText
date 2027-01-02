@@ -1,8 +1,30 @@
 #include "Table.h"
 #include <QSet>
+#include <cstring>
 #include <numeric>
 
 namespace litetext::data {
+namespace {
+using FieldSpan = QPair<qsizetype, qsizetype>;
+
+QVector<FieldSpan> fieldSpans(QByteArrayView raw, char separator) {
+    QVector<FieldSpan> spans;
+    qsizetype start = 0;
+    for (qsizetype i = 0; i <= raw.size(); ++i) {
+        if (i < raw.size() && raw.at(i) == '"') {
+            while (++i < raw.size() && raw.at(i) != '"') {
+            }
+            continue;
+        }
+        if (i == raw.size() || raw.at(i) == separator) {
+            spans.append({start, i - start});
+            start = i + 1;
+        }
+    }
+    return spans;
+}
+} // namespace
+
 bool Table::write(const Export& spec, const PagedFile::Sink& sink, const Stop& stop, const Table* right) const {
     if (stop || inconsistent || !unchanged() || (right && (right->inconsistent || !right->unchanged())))
         return false;
@@ -49,6 +71,87 @@ bool Table::write(const Export& spec, const PagedFile::Sink& sink, const Stop& s
     for (int c : spec.columns)
         if (!valid(c))
             return false;
+    if (op == Transform::Plain) {
+        QVector<int> cols = spec.columns;
+        if (cols.isEmpty()) {
+            cols.reserve(header.size());
+            for (int c = 0; c < header.size(); ++c) cols.append(c);
+        }
+        const bool preserveRaw = spec.separator == separator && !spec.escapeFormulas;
+        bool identity = cols.size() == header.size();
+        for (int i = 0; identity && i < cols.size(); ++i)
+            identity = cols.at(i) == i;
+
+        const int totalRows = 1 + order.size();
+        int outputRow = 0;
+        auto appendRow = [&](QByteArrayView bytes, int id) -> bool {
+            QByteArray ending = rowEnding(id);
+            if (bytes.size() + ending.size() > maxRecordBytes ||
+                (!bytes.isEmpty() && std::memchr(bytes.data(), '\0', size_t(bytes.size()))))
+                return false;
+            if (outputRow == totalRows - 1) {
+                if (!trailing) ending.clear();
+                else if (ending.isEmpty()) ending = eol;
+            } else if (ending.isEmpty()) {
+                ending = eol;
+            }
+            ++outputRow;
+            if (!bytes.isEmpty()) buffer.append(bytes.data(), bytes.size());
+            buffer += ending;
+            return buffer.size() < 256 * 1024 || flush();
+        };
+        auto emitRow = [&](int id, bool headerRow) -> bool {
+            const QByteArrayView raw = record(id);
+            bool editedRow = false;
+            if (!headerRow) {
+                for (auto it = changes.cbegin(); it != changes.cend(); ++it) {
+                    if (it.value().contains(id)) {
+                        editedRow = true;
+                        break;
+                    }
+                }
+            }
+            if (preserveRaw && identity && !editedRow) return appendRow(raw, id);
+            if (preserveRaw) {
+                const auto spans = fieldSpans(raw, separator);
+                QByteArray out;
+                out.reserve(raw.size());
+                bool first = true;
+                for (int c : cols) {
+                    if (!first) out.append(spec.separator);
+                    first = false;
+                    const QString* edited = nullptr;
+                    if (!headerRow) {
+                        const auto column = changes.constFind(c);
+                        if (column != changes.cend()) {
+                            const auto value = column->constFind(id);
+                            if (value != column->cend()) edited = &value.value();
+                        }
+                    }
+                    if (edited) {
+                        out += encodeField(*edited, spec.separator, spec.escapeFormulas);
+                    } else if (c >= 0 && c < spans.size()) {
+                        const auto span = spans.at(c);
+                        if (span.second > 0)
+                            out.append(raw.data() + span.first, span.second);
+                    }
+                }
+                return appendRow(QByteArrayView(out), id);
+            }
+            auto values = row(id);
+            Row picked;
+            picked.reserve(cols.size());
+            for (int c : cols) picked.append(c >= 0 && c < values.size() ? values.at(c) : QString());
+            const QByteArray encoded = encode(picked, spec.separator, spec.escapeFormulas);
+            return appendRow(QByteArrayView(encoded), id);
+        };
+        if (!emitRow(0, true)) return false;
+        for (int id : order) {
+            if (stop) return false;
+            if (!emitRow(id, false)) return false;
+        }
+        return flush() && unchanged() && (!right || right->unchanged());
+    }
     if (op == Transform::Transpose) {
         if (order.size() >= maxFields) return false;
         for (int c = 0; c < header.size(); ++c) {
