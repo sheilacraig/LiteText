@@ -228,7 +228,23 @@ try {
             $env:TEMP = $SavedTemp
             $env:TMP = $SavedTmp
         }
-        if ($LASTEXITCODE -ne 0) { throw "回归测试失败，退出码：$LASTEXITCODE" }
+        if ($LASTEXITCODE -ne 0) {
+            $TestExitCode = $LASTEXITCODE
+            # Windows 下 QtTest 的标准输出可能为空，从本次失败套件的文本报告补充断言详情。
+            $FailedTests = Join-Path $BuildDir "Testing/Temporary/LastTestsFailed.log"
+            if (Test-Path -LiteralPath $FailedTests) {
+                foreach ($Entry in Get-Content -LiteralPath $FailedTests -Encoding UTF8) {
+                    if ($Entry -match '^\d+:LiteText_(\w+)$') {
+                        $Report = Join-Path $BuildDir "$($Matches[1])-results.txt"
+                        if (Test-Path -LiteralPath $Report) {
+                            Write-Host "QtTest $Entry"
+                            Get-Content -LiteralPath $Report -Encoding UTF8 | Write-Host
+                        }
+                    }
+                }
+            }
+            throw "回归测试失败，退出码：$TestExitCode"
+        }
     }
     if ($RunBench) {
         if (-not $env:QT_QPA_PLATFORM) { $env:QT_QPA_PLATFORM = "offscreen" }
