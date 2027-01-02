@@ -134,6 +134,7 @@ add_library(litetext_core STATIC
     src/core/text/GraphemeUtils.cpp
     src/core/text/TextLanguage.h
     src/core/text/TextLanguage.cpp
+    src/core/text/DecimalKey.h
     src/core/text/LanguageDetector.h
     src/core/text/LanguageDetector.cpp
     src/core/text/DiffEngine.h
@@ -398,6 +399,7 @@ add_executable(LiteText_tests
     tests/ReviewAuditTests.cpp
     tests/AiDialogTests.cpp
     tests/ExternalOrderingTests.cpp
+    tests/IssueRegressionTests.cpp
     tests/FindBarTests.h
     tests/ThemeTests.h
     tests/TestMain.cpp

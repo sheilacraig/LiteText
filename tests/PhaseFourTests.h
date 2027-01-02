@@ -73,6 +73,14 @@ private slots:
     void auditLargeFileCrLfAndPagedSafety();
     void auditAiSelectionEolAndEndpointBinding();
     void auditFindBarAndTableGridGuards();
+    void issueExternalNumericSortPrecision();
+    void issueUtf16NoBomDetection();
+    void issueCliAndPortableDirFeedback();
+    void issueTableApplyPreservesBytes();
+    void issueSplitBomCountsTowardLimit();
+    void issueCorruptSettingsBackup();
+    void issueAiInsertEolAndSliceLimit();
+    void issueHardLinkSaveProtection();
 };
 
 } // namespace litetext

@@ -300,7 +300,7 @@ LargeReplaceResult LargeFileOps::replaceAll(const PagedFile& file,
         return res;
     }
     const bool toFile = !outputPath.isEmpty();
-    if (toFile && FileIO::canonicalPathKey(file.path) == FileIO::canonicalPathKey(outputPath)) {
+    if (toFile && FileIO::isSameFile(file.path, outputPath)) {
         res.error = QStringLiteral("导出目标不能与源文件相同。");
         return res;
     }

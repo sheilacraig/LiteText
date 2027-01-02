@@ -24,12 +24,14 @@ public:
     static SaveResult writeStream(const QString& targetPath,
                                   bool createParentDirs,
                                   const ChunkProvider& provideChunks,
-                                  const PreReplaceValidator& preReplaceCheck = {});
+                                  const PreReplaceValidator& preReplaceCheck = {},
+                                  bool allowHardLinkBreak = false);
 
     // Convenience overload for small/medium buffers (configs, session manifests, drafts).
     static SaveResult writeBytes(const QString& targetPath,
                                  const QByteArray& data,
-                                 bool createParentDirs = true);
+                                 bool createParentDirs = true,
+                                 bool allowHardLinkBreak = false);
 };
 
 } // namespace litetext

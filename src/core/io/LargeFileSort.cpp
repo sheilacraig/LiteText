@@ -1,4 +1,5 @@
 #include "LargeFileStream.h"
+#include "core/text/DecimalKey.h"
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -58,7 +59,7 @@ bool writeBinRecord(QFile& f, QByteArrayView data, Ending ending) {
 
 struct SortKey {
     QByteArray raw;
-    double num = 0.0;
+    DecimalKey num;
     bool numValid = false;
     Ending ending = Ending::None;
     QString folded;
@@ -70,9 +71,15 @@ SortKey makeSortKey(QByteArray raw, Ending ending, const ExternalSortOptions& op
     k.raw = std::move(raw);
     if (opts.numeric) {
         bool ok = false;
-        const double v = decodeBody(k.raw).trimmed().toDouble(&ok);
+        const QString text = decodeBody(k.raw).trimmed();
+        const double v = text.toDouble(&ok);
         k.numValid = ok && std::isfinite(v);
-        k.num = k.numValid ? v : -INFINITY;
+        if (k.numValid) {
+            k.num = parseDecimalKey(text);
+            if (!k.num.valid)
+                k.num = parseDecimalKey(QString::number(v, 'g', 17));
+            k.numValid = k.num.valid;
+        }
     }
     if (!opts.caseSensitive) {
         k.folded = decodeBody(k.raw).toCaseFolded();
@@ -86,7 +93,7 @@ int compareKeys(const SortKey& a, const SortKey& b, const ExternalSortOptions& o
         if (a.numValid != b.numValid) {
             cmp = a.numValid ? 1 : -1;
         } else if (a.numValid) {
-            cmp = (a.num < b.num) ? -1 : (a.num > b.num) ? 1 : 0;
+            cmp = a.num.compare(b.num);
         }
         // 数值相等或双侧均非数值时回落到文本比较，绝不把不同非数字行或 "1"/"1.0" 静默合并。
         if (cmp == 0) {
@@ -165,7 +172,7 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
                                             const Progress& onProgress) {
     ExternalOpResult res;
     const GuardedOutput output(outputPath, stop);
-    if (FileIO::canonicalPathKey(file.path) == FileIO::canonicalPathKey(outputPath)) {
+    if (FileIO::isSameFile(file.path, outputPath)) {
         res.error = QStringLiteral("输出文件不能与源文件相同。");
         return res;
     }

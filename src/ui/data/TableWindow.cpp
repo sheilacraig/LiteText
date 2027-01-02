@@ -294,13 +294,13 @@ class Sheet final : public QDialog {
                 const auto* view = host->viewAt(i);
                 if (!view || !view->document()) continue;
                 const auto open = view->document()->filePath();
-                if (!open.isEmpty() && FileIO::canonicalPathKey(path) == FileIO::canonicalPathKey(open)) {
+                if (!open.isEmpty() && FileIO::isSameFile(path, open)) {
                     state->setText("导出目标已在编辑器打开，请另选路径");
                     return;
                 }
             }
             for (auto src : {model.table.path(), other})
-                if (!src.isEmpty() && FileIO::canonicalPathKey(path) == FileIO::canonicalPathKey(src)) {
+                if (!src.isEmpty() && FileIO::isSameFile(path, src)) {
                     state->setText("请导出到不同文件，避免覆盖表格源文件");
                     return;
                 }
@@ -312,12 +312,28 @@ class Sheet final : public QDialog {
                 if (box.exec() != QMessageBox::Yes) return;
             }
             spec.separator = path.endsWith(".tsv", Qt::CaseInsensitive) ? '\t' : ',';
-        } else if (QMessageBox::question(
-                       this, "回到原文",
-                       QString("将当前 %1 行和 %2 个可见列写回编辑区？隐藏列与筛掉的行将被移除，可一步撤销。")
-                           .arg(model.rowCount())
-                           .arg(spec.columns.size())) != QMessageBox::Yes)
-            return;
+        } else {
+            bool allColumnsInOrder = spec.columns.size() == model.table.header.size();
+            for (int i = 0; allColumnsInOrder && i < spec.columns.size(); ++i)
+                allColumnsInOrder = spec.columns.at(i) == i;
+            const bool orderChanged = !model.table.isOriginalOrder();
+            const bool changed = model.table.hasEdits() || model.dirty || orderChanged || !allColumnsInOrder;
+            QString message;
+            if (!changed) {
+                message = QStringLiteral("将当前 %1 行和 %2 个可见列写回编辑区？内容与打开时一致，可一步撤销。")
+                              .arg(model.rowCount())
+                              .arg(spec.columns.size());
+            } else {
+                message = QStringLiteral(
+                    "将当前 %1 行和 %2 个可见列写回编辑区？\n"
+                    "隐藏列与筛掉的行将被移除；未修改的单元格保留原有引号格式与换行，"
+                    "被编辑的单元格按当前分隔符重新编码，可一步撤销。")
+                              .arg(model.rowCount())
+                              .arg(spec.columns.size());
+            }
+            if (QMessageBox::question(this, "回到原文", message) != QMessageBox::Yes)
+                return;
+        }
         auto bytes = std::make_shared<QByteArray>();
         const auto expected = FileIO::queryDiskMeta(path);
         // 排队时即登记写入，任务取消或异常退出时也能释放计数。
@@ -359,6 +375,19 @@ class Sheet final : public QDialog {
                 auto* view = host->currentView();
                 auto* doc = view ? view->document() : nullptr;
                 if (!doc || doc->docId() != docId || doc->contentVersion() != version || doc->isPaged() ||
+                    doc->byteLength() < 0) {
+                    state->setText("文档已变化或只读，未写回");
+                    return;
+                }
+                bool identical = doc->byteLength() == bytes->size();
+                for (qsizetype offset = 0; identical && offset < bytes->size();) {
+                    const qsizetype n = std::min<qsizetype>(256 * 1024, bytes->size() - offset);
+                    const QByteArray current = doc->readRange(offset, n);
+                    identical = current.size() == n &&
+                        QByteArrayView(current) == QByteArrayView(bytes->constData() + offset, n);
+                    offset += n;
+                }
+                if (!identical &&
                     !doc->replaceRange(0, doc->byteLength(), *bytes, version)) {
                     state->setText("文档已变化或只读，未写回");
                     return;

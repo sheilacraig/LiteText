@@ -12,6 +12,8 @@
 #include <windows.h>
 #include <fcntl.h>
 #include <io.h>
+#else
+#include <sys/stat.h>
 #endif
 
 #include <algorithm>
@@ -192,6 +194,36 @@ QString FileIO::canonicalPathKey(const QString& path) {
 #else
     return canonical;
 #endif
+}
+
+int FileIO::hardLinkCount(const QString& path) {
+    if (path.isEmpty()) return 0;
+#ifdef _WIN32
+    const std::wstring pathW = windowsFilePath(path);
+    HANDLE handle = CreateFileW(pathW.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return 0;
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool ok = GetFileInformationByHandle(handle, &info) != 0;
+    CloseHandle(handle);
+    return ok ? int(info.nNumberOfLinks) : 0;
+#else
+    struct stat st{};
+    return ::stat(QFile::encodeName(path).constData(), &st) == 0 ? int(st.st_nlink) : 0;
+#endif
+}
+
+bool FileIO::isSameFile(const QString& first, const QString& second) {
+    if (first.isEmpty() || second.isEmpty()) return false;
+    const FileDiskMeta firstMeta = queryDiskMeta(first);
+    const FileDiskMeta secondMeta = queryDiskMeta(second);
+    if (firstMeta.exists && secondMeta.exists &&
+        (firstMeta.volumeSerial != 0 || firstMeta.fileIndex != 0) &&
+        firstMeta.volumeSerial == secondMeta.volumeSerial &&
+        firstMeta.fileIndex == secondMeta.fileIndex)
+        return true;
+    return canonicalPathKey(first) == canonicalPathKey(second);
 }
 
 PreflightResult FileIO::preflightCheck(const QString& path,
@@ -423,7 +455,8 @@ SaveResult FileIO::atomicSave(
     bool writeBom,
     const FileDiskMeta* expectedDiskMeta,
     const std::function<bool(const std::function<bool(const char*, int)>& writeChunk)>& provideChunks,
-    const std::function<bool(SaveResult&)>& validateInputs) {
+    const std::function<bool(SaveResult&)>& validateInputs,
+    bool allowHardLinkBreak) {
 
     auto verifyDiskUnchanged = [&](SaveResult& outErr) -> bool {
         if (validateInputs && !validateInputs(outErr)) return false;
@@ -458,7 +491,8 @@ SaveResult FileIO::atomicSave(
             }
             return provideChunks(writeChunk);
         },
-        verifyDiskUnchanged);
+        verifyDiskUnchanged,
+        allowHardLinkBreak);
 
     if (res.error == SaveError::None) {
         res.newDiskMeta = queryDiskMeta(targetPath);

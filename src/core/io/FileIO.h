@@ -16,6 +16,10 @@ public:
 
     static FileDiskMeta queryDiskMeta(const QString& path);
     static QString canonicalPathKey(const QString& path);
+    // True when both paths exist and resolve to the same underlying file (including hard links).
+    static bool isSameFile(const QString& first, const QString& second);
+    // Number of directory entries referencing the file (1 for a normal file, 0 if unavailable).
+    static int hardLinkCount(const QString& path);
     static bool openSharedRead(QFile& file);
 
     // Single-pass streaming preflight: size, single-line length, BOM, EOL, strict UTF-8 & binary check.
@@ -37,7 +41,8 @@ public:
         bool writeBom,
         const FileDiskMeta* expectedDiskMeta,
         const std::function<bool(const std::function<bool(const char*, int)>& writeChunk)>& provideChunks,
-        const std::function<bool(SaveResult&)>& validateInputs = {});
+        const std::function<bool(SaveResult&)>& validateInputs = {},
+        bool allowHardLinkBreak = false);
 };
 
 } // namespace litetext

@@ -257,6 +257,23 @@ bool DocumentManager::requestSave(IEditorView* view, const QString& path, bool i
         emit saveStatusChanged(tr("目标文件已在其他标签中打开，请选择其他路径。"));
         return false;
     }
+    bool allowHardLinkBreak = false;
+    const int links = FileIO::hardLinkCount(path);
+    if (links > 1 && interactive) {
+        const bool proceed = interaction(true)->askConfirm(
+            tr("文件存在其他硬链接"),
+            tr("目标文件「%1」存在多个硬链接（共 %2 个）。\n"
+               "LiteText 使用临时文件加原子替换保存，会断开硬链接，其他路径仍保留旧内容。\n\n"
+               "仍要保存并断开硬链接吗？若想保留链接，请取消后选择「另存为」。")
+                .arg(QDir::toNativeSeparators(path))
+                .arg(links),
+            false);
+        if (!proceed) {
+            emit saveStatusChanged(tr("已取消保存：目标文件存在其他硬链接。"));
+            return false;
+        }
+        allowHardLinkBreak = true;
+    }
     SaveRequest request;
     request.docId = doc->docId();
     request.version = doc->contentVersion();
@@ -265,6 +282,7 @@ bool DocumentManager::requestSave(IEditorView* view, const QString& path, bool i
     request.interactive = interactive;
     request.saveAs = saveAs;
     request.writeBom = doc->encoding().hasBom;
+    request.allowHardLinkBreak = allowHardLinkBreak;
     request.expectedDiskMeta = expectedMeta;
     const auto docId = request.docId;
     m_savingDocId = docId;

@@ -31,10 +31,17 @@ struct AppSettings {
     QString effectiveDraftDir() const;
 };
 
+struct AppSettingsLoadStatus {
+    bool corrupt = false;
+    bool backupCreated = false;
+    bool backupFailed = false;
+    QString backupPath;
+};
+
 class AppSettingsStore {
 public:
     static QString configFilePath();
-    static AppSettings load(const QString& overridePath = {});
+    static AppSettings load(const QString& overridePath = {}, AppSettingsLoadStatus* status = nullptr);
     static bool save(const AppSettings& settings, const QString& overridePath = {});
 };
 

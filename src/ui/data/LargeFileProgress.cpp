@@ -108,7 +108,6 @@ std::shared_ptr<const PagedFile> resolveSourceFile(MainWindow* w, const QString&
 }
 
 bool confirmOutput(MainWindow* w, QWidget* dialog, const QString& path) {
-    const auto key = FileIO::canonicalPathKey(path);
     for (int i = 0; i < w->tabCount(); ++i) {
         auto* view = w->viewAt(i);
         auto* doc = view ? view->document() : nullptr;
@@ -117,7 +116,7 @@ bool confirmOutput(MainWindow* w, QWidget* dialog, const QString& path) {
             return false;
         }
         const auto open = doc->filePath();
-        if (!open.isEmpty() && FileIO::canonicalPathKey(open) == key) {
+        if (!open.isEmpty() && FileIO::isSameFile(open, path)) {
             QMessageBox::warning(dialog, QStringLiteral("输出文件"), QStringLiteral("目标已在编辑器中打开，请另选路径。"));
             return false;
         }

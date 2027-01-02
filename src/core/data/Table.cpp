@@ -1,4 +1,5 @@
 #include "Table.h"
+#include "core/text/DecimalKey.h"
 #include <QTextBoundaryFinder>
 #include "core/io/Utf8Validator.h"
 #include "core/text/GraphemeUtils.h"
@@ -46,7 +47,7 @@ bool Table::scan(const Stop& stop, int chunkSize, const std::function<void(Table
     int fields = 1, width = 0;
     bool cr = false, seenEol = false;
     Utf8StreamValidator validator;
-    auto endRow = [&](qint64 end) {
+    auto endRow = [&](qint64 end, quint8 ending) {
         // 记录按行解码，先检查原始长度和字段数，避免单行耗尽内存。
         if (end - begin > maxRecordBytes) {
             error = "单条表格记录超过 64 MiB，请缩小记录再打开";
@@ -63,6 +64,7 @@ bool Table::scan(const Stop& stop, int chunkSize, const std::function<void(Table
             return false;
         }
         offsets.append(quint32(begin - bases.last()));
+        rowEndings.append(ending);
         if (!width)
             width = fields;
         if (fields != width)
@@ -97,6 +99,8 @@ bool Table::scan(const Stop& stop, int chunkSize, const std::function<void(Table
                 if (c == '\n') {
                     if (rows() == 1)
                         eol = "\r\n";
+                    if (!rowEndings.isEmpty() && rowEndings.last() == EndingCr)
+                        rowEndings.last() = EndingCrLf;
                     ++begin;
                     continue;
                 }
@@ -124,7 +128,7 @@ bool Table::scan(const Stop& stop, int chunkSize, const std::function<void(Table
                     seenEol = true;
                 }
                 cr = c == '\r';
-                if (!endRow(pos + 1))
+                if (!endRow(pos + 1, cr ? EndingCr : EndingLf))
                     return false;
             } else if (state == AfterQuote) {
                 error = "结束引号后有非法字符";
@@ -151,7 +155,7 @@ bool Table::scan(const Stop& stop, int chunkSize, const std::function<void(Table
         return false;
     }
     trailing = begin == length;
-    if (!trailing && !endRow(length))
+    if (!trailing && !endRow(length, EndingNone))
         return false;
     if (!rows()) {
         error = "空文件没有表头";
@@ -188,6 +192,15 @@ QByteArrayView Table::record(int id) const {
     if (raw.endsWith('\r'))
         raw.chop(1);
     return raw;
+}
+QByteArray Table::rowEnding(int id) const {
+    if (id < 0 || id >= rowEndings.size()) return {};
+    switch (rowEndings.at(id)) {
+    case EndingLf: return QByteArray("\n");
+    case EndingCr: return QByteArray("\r");
+    case EndingCrLf: return QByteArray("\r\n");
+    default: return {};
+    }
 }
 QByteArray Table::field(QByteArrayView raw, char sep, int target, Row* all) {
     qsizetype start = 0;
@@ -281,29 +294,10 @@ static double ipKey(const QString& text) {
     }
     return n;
 }
-// 浮点数在 2^53 及以上已无法区分相邻整数。同值时用十进制数量级及有效位消除舍入误差。
-using DecimalKey = QPair<qsizetype, QString>;
-static DecimalKey decimalKey(QString value) {
-    value = value.trimmed();
-    if (value.startsWith('-') || value.startsWith('+')) value.remove(0, 1);
-    qsizetype exponent = 0;
-    const auto e = value.indexOf('e', 0, Qt::CaseInsensitive);
-    if (e >= 0) {
-        exponent = value.mid(e + 1).toInt();
-        value.truncate(e);
-    }
-    const auto point = value.indexOf('.');
-    exponent += point < 0 ? value.size() : point;
-    value.remove('.');
-    qsizetype first = 0;
-    while (first < value.size() && value.at(first) == '0') ++first;
-    while (value.endsWith('0')) value.chop(1);
-    return {exponent - first, value.mid(first)};
-}
-
 bool Table::sort(int col, Sort mode, bool desc, const QString& format, const Stop& stop) {
     QVector<double> key(rows());
-    QHash<int, DecimalKey> exact;
+    QHash<int, DecimalKey> numericKeys;
+    QVector<bool> numericKeyValid(rows());
     QVector<QString> labels;
     QHash<QString, int> frequency;
     if (mode == Sort::Frequency || mode == Sort::Text)
@@ -332,12 +326,17 @@ bool Table::sort(int col, Sort mode, bool desc, const QString& format, const Sto
             bool ok;
             auto n = value.toDouble(&ok);
             if (ok && std::isfinite(n)) {
-                key[id] = n;
-                if (std::abs(n) >= 0x1p53) exact.insert(id, decimalKey(value));
-            } else {
-                ++lastSortInvalid;
-                key[id] = -INFINITY;
+                DecimalKey exact = parseDecimalKey(value);
+                if (!exact.valid) exact = parseDecimalKey(QString::number(n, 'g', 17));
+                if (exact.valid) {
+                    key[id] = n;
+                    numericKeys.insert(id, exact);
+                    numericKeyValid[id] = true;
+                    continue;
+                }
             }
+            ++lastSortInvalid;
+            key[id] = -INFINITY;
         } else if (mode == Sort::IP) {
             key[id] = ipKey(value);
             if (key[id] < 0) ++lastSortInvalid;
@@ -371,9 +370,13 @@ bool Table::sort(int col, Sort mode, bool desc, const QString& format, const Sto
                 throw Cancelled{};
             if (desc)
                 std::swap(i, j);
-            if (mode == Sort::Numeric && key[i] == key[j] && exact.contains(i)) {
-                if (key[i] < 0) std::swap(i, j);
-                return exact.value(i) < exact.value(j);
+            if (mode == Sort::Numeric) {
+                const bool vi = numericKeyValid.at(i), vj = numericKeyValid.at(j);
+                if (vi != vj) return !vi;
+                if (!vi) return false;
+                const int cmp = numericKeys.value(i).compare(numericKeys.value(j));
+                if (cmp != 0) return cmp < 0;
+                return key[i] < key[j];
             }
             return mode == Sort::Text ? labels[i] < labels[j] : key[i] < key[j];
         });
@@ -467,6 +470,18 @@ bool Table::fill(int col, int first, int count, const QString& pattern, qint64 s
     changes.insert(col, edited);
     return true;
 }
+QByteArray Table::encodeField(const QString& value, char sep, bool escapeFormulas) {
+    auto b = value.toUtf8();
+    if (escapeFormulas && !value.isEmpty()) {
+        const auto trimmed = QStringView(value).trimmed();
+        if (QStringView(u"\t\r\n").contains(value.front()) ||
+            (!trimmed.isEmpty() && QStringView(u"=+-@＝＋－＠").contains(trimmed.front())))
+            b.prepend('\'');
+    }
+    if (b.contains(sep) || b.contains('"') || b.contains('\n') || b.contains('\r'))
+        return '"' + b.replace("\"", "\"\"") + '"';
+    return b;
+}
 QByteArray Table::encode(const Row& row, char sep, bool escapeFormulas) {
     if (row.size() == 1 && row.first().isEmpty())
         return "\"\"";
@@ -476,17 +491,7 @@ QByteArray Table::encode(const Row& row, char sep, bool escapeFormulas) {
         if (!first)
             bytes += sep;
         first = false;
-        auto b = value.toUtf8();
-        if (escapeFormulas && !value.isEmpty()) {
-            const auto trimmed = QStringView(value).trimmed();
-            if (QStringView(u"\t\r\n").contains(value.front()) ||
-                (!trimmed.isEmpty() && QStringView(u"=+-@＝＋－＠").contains(trimmed.front())))
-                b.prepend('\'');
-        }
-        if (b.contains(sep) || b.contains('"') || b.contains('\n') || b.contains('\r'))
-            bytes += '"' + b.replace("\"", "\"\"") + '"';
-        else
-            bytes += b;
+        bytes += encodeField(value, sep, escapeFormulas);
     }
     return bytes;
 }

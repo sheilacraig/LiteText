@@ -88,6 +88,7 @@ public:
     QString resolveInitialSavePath(const IEditorView* view) const;
 
     const AppSettings& appSettings() const { return m_appSettings; }
+    const AppSettingsLoadStatus& settingsLoadStatus() const { return m_settingsLoadStatus; }
     void setAppSettings(const AppSettings& settings, bool persist = false);
 
     const AiSettings& aiSettings() const;
@@ -159,6 +160,7 @@ private:
     QPushButton* m_cancelClose = nullptr;
 
     AppSettings m_appSettings;
+    AppSettingsLoadStatus m_settingsLoadStatus;
 
     // Controllers & services
     std::unique_ptr<QtUserInteraction> m_userInteraction;

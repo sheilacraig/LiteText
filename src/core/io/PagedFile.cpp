@@ -50,12 +50,17 @@ void PagedFile::rebuildPieceIndex() {
 
 PagedFile::Page PagedFile::readSlice(const QString& path, qint64 offset, qint64 length) {
     Page result;
+    if (length > FileLimits::regularBytes) {
+        result.error = QStringLiteral("切片长度超过常规编辑上限（%1 字节），请缩小长度后重试。")
+                           .arg(FileLimits::regularBytes);
+        return result;
+    }
     const auto file = open(path);
     if (!file.source.exists) {
         result.error = QStringLiteral("无法打开文件。");
         return result;
     }
-    const qint64 clampedLen = std::clamp<qint64>(length, 0, FileLimits::regularBytes);
+    const qint64 clampedLen = std::max<qint64>(0, length);
     const qint64 first = std::clamp<qint64>(offset, 0, file.size);
     const qint64 last = std::clamp<qint64>(first + clampedLen, first, file.size);
     const qint64 base = std::max<qint64>(0, first - 4);

@@ -175,7 +175,7 @@ ExternalOpResult LargeFileOps::filterToFile(const PagedFile& file,
                                             const Progress& onProgress) {
     ExternalOpResult res;
     const GuardedOutput output(outputPath, stop);
-    if (FileIO::canonicalPathKey(file.path) == FileIO::canonicalPathKey(outputPath)) {
+    if (FileIO::isSameFile(file.path, outputPath)) {
         res.error = QStringLiteral("导出目标不能与源文件相同。");
         return res;
     }
