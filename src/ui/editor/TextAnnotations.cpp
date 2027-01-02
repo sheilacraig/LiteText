@@ -157,7 +157,13 @@ void ScintillaDocument::writeMarks(const TextMarks::Spans& spans, bool isCurrent
                 if (!spans.isEmpty())
                     *hashOut=QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex());
                 if (genRef->load(std::memory_order_acquire) != myGen) { *skipped = true; return; }
-                *written=TextMarks::write(key,*hashOut,spans);
+                *written = TextMarks::write(key, *hashOut, spans, [myGen, genRef, skipped] {
+                    if (genRef->load(std::memory_order_acquire) != myGen) {
+                        *skipped = true;
+                        return false;
+                    }
+                    return true;
+                });
             },
             [this,version,expectedDraft,spans,isCurrent,myGen,hashOut,written,skipped](bool ok) {
                 if (!*skipped && !spans.isEmpty() && m_filePath.isEmpty() && m_draftId == expectedDraft && m_contentVersion==version) {

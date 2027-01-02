@@ -104,11 +104,21 @@ void MainWindow::handleCloseFlush(quint64 requestId, bool ok) {
         confirmClose(ok);
     } else if (m_closePhase == ClosePhase::Draining) {
         if (!ok) {
-            resetClose(tr("草稿或标注未能保存完成，窗口保持打开，请检查存储目录后重试"));
-            return;
+            QPointer<MainWindow> self(this);
+            const bool quit = m_activeUserInteraction && m_activeUserInteraction->askConfirm(
+                tr("草稿或标注未能保存完成"),
+                tr("无法写入或清理临时草稿目录（目录可能只读、不可访问或磁盘已满）。\n所有正式文件已处理完毕，仍要退出吗？"),
+                false);
+            if (!self || m_closePhase != ClosePhase::Draining) return;
+            if (!quit) {
+                resetClose(tr("草稿或标注未能保存完成，窗口保持打开，请检查存储目录后重试"));
+                if (m_drafts->isEnabled()) m_drafts->scheduleFlush();
+                return;
+            }
         }
         if (data::hasActiveDiskWrite(this)) {
             resetClose(tr("后台磁盘写入正在进行，请等待完成后再关闭窗口。"));
+            if (m_drafts->isEnabled()) m_drafts->scheduleFlush();
             return;
         }
         m_closePhase = ClosePhase::Workspace;
@@ -121,7 +131,11 @@ void MainWindow::handleCloseFlush(quint64 requestId, bool ok) {
                     tr("无法更新工作区，下次启动可能显示上一次的恢复记录。仍要退出吗？"),
                     false);
                 if (!self || m_closePhase != ClosePhase::Workspace) return;
-                if (!quit) return resetClose();
+                if (!quit) {
+                    resetClose();
+                    if (m_drafts->isEnabled()) m_drafts->scheduleFlush();
+                    return;
+                }
             }
             m_closePhase = ClosePhase::Ready;
             m_ai->cancelAllRequests();
@@ -146,6 +160,7 @@ void MainWindow::confirmClose(bool draftsFlushedOk) {
         return;
     }
     m_closePhase = ClosePhase::Draining;
+    m_cancelClose->hide();
     // 提示期间的另存为可能产生清理任务，必须完成后才能退出。
     m_closeRequest = m_drafts->isEnabled() ? m_drafts->drain(m_docs->discardedDrafts()) : m_drafts->discardPausedSession();
 }
@@ -170,7 +185,7 @@ void MainWindow::dragEnterEvent(QDragEnterEvent* event) {
 }
 
 void MainWindow::dragMoveEvent(QDragMoveEvent* event) {
-    if (m_closePhase == ClosePhase::Idle && event->mimeData()->hasUrls()) {
+    if (m_closePhase == ClosePhase::Idle && hasLocalFileUrls(event->mimeData())) {
         event->acceptProposedAction();
     } else {
         event->ignore();

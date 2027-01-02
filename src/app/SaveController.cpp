@@ -41,6 +41,8 @@ void SaveController::advanceSnapshot() {
     };
     if (!doc || doc->docId() != m_snapshot->request.docId || doc->isApplyingReplacement())
         return fail(tr("文档不可用，已取消保存。"));
+    if (doc->isImeComposing())
+        return fail(tr("请先完成或取消输入法组词后再保存。"));
     // 输入继续发生时重建尚未提交的快照，绝不把不同版本的分块混在一起。
     if (doc->contentVersion() != m_snapshot->request.version) {
         m_snapshot->request.version = doc->contentVersion();
@@ -58,12 +60,16 @@ void SaveController::advanceSnapshot() {
     QElapsedTimer slice;
     slice.start();
     const auto length = m_snapshot->paged ? 0 : doc->byteLength();
-    while (m_snapshot->capturedBytes < length && slice.elapsed() < 3) {
-        const auto count = std::min<int64_t>(256 * 1024, length - m_snapshot->capturedBytes);
-        auto chunk = doc->readRange(m_snapshot->capturedBytes, count);
-        if (chunk.size() != count) return fail(tr("无法读取完整正文，已取消保存。"));
-        m_snapshot->chunks.push_back(std::move(chunk));
-        m_snapshot->capturedBytes += count;
+    try {
+        while (m_snapshot->capturedBytes < length && slice.elapsed() < 3) {
+            const auto count = std::min<int64_t>(256 * 1024, length - m_snapshot->capturedBytes);
+            auto chunk = doc->readRange(m_snapshot->capturedBytes, count);
+            if (chunk.size() != count) return fail(tr("无法读取完整正文，已取消保存。"));
+            m_snapshot->chunks.push_back(std::move(chunk));
+            m_snapshot->capturedBytes += count;
+        }
+    } catch (const std::bad_alloc&) {
+        return fail(tr("内存不足，无法生成保存快照，已取消保存。"));
     }
     if (m_snapshot->capturedBytes < length) {
         m_timer.start(0);

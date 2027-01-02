@@ -39,11 +39,13 @@ bool PagedFile::saveIndexCache(const Index& idx) const {
     };
     const auto keyBytes = FileIO::canonicalPathKey(path).toUtf8();
     hash.addData(keyBytes);
-    const quint32 magic = 0x4c544931u;
+    const quint32 magic = 0x4c544932u;
     const quint8 hasBom = bom ? 1 : 0;
-    s << magic << source.fileSize << source.mtime100ns << hasBom;
+    s << magic << source.fileSize << source.mtime100ns << source.volumeSerial << source.fileIndex << hasBom;
     hash.addData(QByteArrayView(reinterpret_cast<const char*>(&source.fileSize), sizeof(source.fileSize)));
     hash.addData(QByteArrayView(reinterpret_cast<const char*>(&source.mtime100ns), sizeof(source.mtime100ns)));
+    hash.addData(QByteArrayView(reinterpret_cast<const char*>(&source.volumeSerial), sizeof(source.volumeSerial)));
+    hash.addData(QByteArrayView(reinterpret_cast<const char*>(&source.fileIndex), sizeof(source.fileIndex)));
     hash.addData(QByteArrayView(reinterpret_cast<const char*>(&hasBom), sizeof(hasBom)));
     feed(idx.stride);
     feed(idx.lines);
@@ -56,13 +58,19 @@ bool PagedFile::saveIndexCache(const Index& idx) const {
     auto entries = cacheDir.entryInfoList({QStringLiteral("*.ltidx")}, QDir::Files, QDir::Time);
     constexpr int kMaxFiles = 64;
     constexpr qint64 kMaxTotalBytes = 256LL * 1024 * 1024;
+    const QString targetKey = FileIO::canonicalPathKey(target);
+    int keptFiles = 0;
     qint64 totalBytes = 0;
     for (int i = 0; i < entries.size(); ++i) {
-        totalBytes += entries[i].size();
-        if (i >= kMaxFiles || totalBytes > kMaxTotalBytes) {
-            if (FileIO::canonicalPathKey(entries[i].absoluteFilePath()) != FileIO::canonicalPathKey(target))
-                QFile::remove(entries[i].absoluteFilePath());
+        const QString entryPath = entries[i].absoluteFilePath();
+        const qint64 entrySize = entries[i].size();
+        const bool isTarget = FileIO::canonicalPathKey(entryPath) == targetKey;
+        if (!isTarget && (keptFiles >= kMaxFiles || totalBytes + entrySize > kMaxTotalBytes)) {
+            QFile::remove(entryPath);
+            continue;
         }
+        ++keptFiles;
+        totalBytes += entrySize;
     }
     return true;
 }
@@ -74,11 +82,13 @@ bool PagedFile::loadIndexCache(Index& out) const {
     QDataStream s(&file);
     quint32 magic = 0;
     qint64 fsize = 0, stride = 0, lines = 0, count = 0;
-    quint64 stamp = 0;
+    quint64 stamp = 0, fileIdx = 0;
+    quint32 volSerial = 0;
     quint8 hasBom = 0;
-    s >> magic >> fsize >> stamp >> hasBom >> stride >> lines >> count;
-    if (s.status() != QDataStream::Ok || magic != 0x4c544931u || fsize != source.fileSize ||
-        stamp != source.mtime100ns || (hasBom != 0) != bom || stride < 1 || lines < 1 ||
+    s >> magic >> fsize >> stamp >> volSerial >> fileIdx >> hasBom >> stride >> lines >> count;
+    if (s.status() != QDataStream::Ok || magic != 0x4c544932u || fsize != source.fileSize ||
+        stamp != source.mtime100ns || volSerial != source.volumeSerial || fileIdx != source.fileIndex ||
+        (hasBom != 0) != bom || stride < 1 || lines < 1 ||
         count != (lines - 1) / stride + 1 || count > 4 * 1024 * 1024)
         return false;
     QCryptographicHash hash(QCryptographicHash::Sha256);
@@ -86,6 +96,8 @@ bool PagedFile::loadIndexCache(Index& out) const {
     hash.addData(keyBytes);
     hash.addData(QByteArrayView(reinterpret_cast<const char*>(&fsize), sizeof(fsize)));
     hash.addData(QByteArrayView(reinterpret_cast<const char*>(&stamp), sizeof(stamp)));
+    hash.addData(QByteArrayView(reinterpret_cast<const char*>(&volSerial), sizeof(volSerial)));
+    hash.addData(QByteArrayView(reinterpret_cast<const char*>(&fileIdx), sizeof(fileIdx)));
     hash.addData(QByteArrayView(reinterpret_cast<const char*>(&hasBom), sizeof(hasBom)));
     hash.addData(QByteArrayView(reinterpret_cast<const char*>(&stride), sizeof(stride)));
     hash.addData(QByteArrayView(reinterpret_cast<const char*>(&lines), sizeof(lines)));
@@ -302,6 +314,7 @@ qint64 PagedFile::positionOfLine(const Index& idx, qint64 line, const std::atomi
 }
 
 QPair<qint64,qint64> PagedFile::lineBounds(qint64 position, const std::atomic<bool>& stop) const {
+    if (position < 0 || position > size || stop || !unchanged()) return {-1, -1};
     qint64 start=position, end=position;
     while (!stop && start>0) {
         const auto from=std::max<qint64>(0,start-windowSize);

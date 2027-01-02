@@ -58,10 +58,12 @@ struct LineWindow {
         const bool measured = active() && ll.validity != Layout::ValidLevel::invalid;
         const bool known = measured && length == count;
         if (known && ll.validity == Layout::ValidLevel::lines) {
+            const double span = right - left;
+            const double pad = std::min<double>(margin, span / 6.0);
             if (hint >= 0) {
                 if (hint >= first && hint <= last) return true;
-            } else if ((first == 0 || scroll >= left + margin) &&
-                       (last == length || scroll + 4 * margin <= right)) {
+            } else if ((first == 0 || scroll >= left + pad) &&
+                       (last == length || scroll + 4.0 * pad <= right)) {
                 return true;
             }
         }

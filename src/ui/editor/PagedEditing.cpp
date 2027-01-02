@@ -17,6 +17,8 @@ bool ScintillaDocument::changeFormat(const EncodingInfo& encoding) {
 void ScintillaDocument::recordFormat(const EncodingInfo& encoding) {
     m_formats.append({m_encoding, encoding});
     m_view->send(SCI_ADDUNDOACTION, m_formats.size(), UNDO_NONE);
+    // 格式变更会截断 Scintilla 的重做分支，同步清空已废弃的标注重做栈。
+    m_marks.clearRedo();
     m_encoding = encoding;
     applyEolModeToView(m_encoding.eol);
 }
@@ -265,7 +267,7 @@ void ScintillaDocument::navigate(PageAction action, qint64 target, const QByteAr
 }
 
 void ScintillaDocument::pageUndo(bool redo) {
-    if (!m_pages || !m_view || m_batchEditing || m_pages->saving || isReadOnly() || m_view->send(SCI_GETMODIFY)) return;
+    if (!m_pages || !m_view || m_batchEditing || m_pages->saving || isReadOnly() || isImeComposing() || m_view->send(SCI_GETMODIFY)) return;
     auto& from = redo ? m_pages->redo : m_pages->undo;
     auto& to = redo ? m_pages->undo : m_pages->redo;
     if (from.isEmpty()) return;
@@ -296,9 +298,10 @@ void ScintillaDocument::pageUndo(bool redo) {
 }
 
 bool ScintillaDocument::restorePage(qint64 offset) {
-    if (!m_pages || !m_view || offset < 0 || offset > totalBytes() || m_view->send(SCI_GETMODIFY)) return false;
+    if (!m_pages || !m_view || isImeComposing() || offset < 0 || offset > totalBytes() || m_view->send(SCI_GETMODIFY)) return false;
     if (pageStart() == offset) return true;
-    const auto page = m_pages->file.page(offset);
+    const bool atEnd = offset >= m_pages->file.size && m_pages->file.size > 0;
+    const auto page = m_pages->file.page(offset, atEnd);
     if (!page.error.isEmpty()) return false;
     showPage(page, true);
     emit stateChanged();
@@ -306,11 +309,11 @@ bool ScintillaDocument::restorePage(qint64 offset) {
 }
 
 bool ScintillaDocument::saveDiff(const QString& path) {
-    return m_view && m_pages && !m_pages->saving && !m_batchEditing && pagedSnapshot()->writeDiff(path);
+    return m_view && m_pages && !m_pages->saving && !m_batchEditing && !isImeComposing() && pagedSnapshot()->writeDiff(path);
 }
 
 bool ScintillaDocument::loadDiff(const QString& path) {
-    if (!m_pages || m_pages->saving || m_batchEditing || isModified() || isReadOnly()) return false;
+    if (!m_view || !m_pages || m_pages->saving || m_batchEditing || isImeComposing() || isModified() || isReadOnly()) return false;
     auto next = m_pages->file;
     if (!next.readDiff(path)) return false;
     if (next.matchesOriginalDisk()) return true;
@@ -329,10 +332,11 @@ bool ScintillaDocument::loadDiff(const QString& path) {
 }
 
 bool ScintillaDocument::applyPagedFileEdit(PagedFile next) {
-    if (!m_pages || m_pages->saving || m_batchEditing || isReadOnly() || !m_view) return false;
+    if (!m_pages || m_pages->saving || m_batchEditing || isReadOnly() || isImeComposing() || !m_view) return false;
     cancelPageTask();
     const qint64 targetStart = std::min<qint64>(pageStart(), next.size);
-    const auto page = next.page(targetStart);
+    const bool atEnd = targetStart >= next.size && next.size > 0;
+    const auto page = next.page(targetStart, atEnd);
     if (!page.error.isEmpty()) {
         emit pageStatus(page.error);
         return false;

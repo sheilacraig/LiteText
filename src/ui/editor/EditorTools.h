@@ -32,6 +32,7 @@ public:
     ScintillaEditorView* secondView() const { return m_second; }
     void activateSplit(bool second);
     void cancelTextJob();
+    void cancelAutoCompletion();
     bool busy() const { return bool(m_stop); }
 
 private:

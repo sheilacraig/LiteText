@@ -53,7 +53,7 @@ bool parseByteAmount(const QString& raw, qint64& out) {
 }
 
 std::shared_ptr<const PagedFile> resolveSourceFile(MainWindow* w, const QString& path, QString& err) {
-    if (path.isEmpty() || !QFileInfo::exists(path)) {
+    if (path.isEmpty() || !QFileInfo(path).isFile()) {
         err = QStringLiteral("请选择存在的源文件。");
         return {};
     }
@@ -62,9 +62,9 @@ std::shared_ptr<const PagedFile> resolveSourceFile(MainWindow* w, const QString&
         auto* view = w->scintillaViewAt(i);
         if (!view) continue;
         auto doc = view->scintillaDocument();
-        if (doc->isUntitled() || FileIO::canonicalPathKey(doc->filePath()) != key) continue;
-        if (doc->isApplyingReplacement() || view->isImeComposing()) {
-            err = QStringLiteral("源文档正在编辑，请完成操作后重试。");
+        if (!doc || doc->isUntitled() || FileIO::canonicalPathKey(doc->filePath()) != key) continue;
+        if (doc->isApplyingReplacement() || doc->isPagedSaving() || view->isImeComposing()) {
+            err = QStringLiteral("源文档正在编辑或保存，请完成操作后重试。");
             return {};
         }
         if (doc->isPaged()) {
@@ -165,8 +165,10 @@ bool runWithProgress(QWidget* parent,
             progress.complete();
         });
 
-    // 取消与原子提交可能交错。任务确实完成且已经提交时仍要向用户展示输出路径。
-    if (!progress.waitForTask() && (!progress.isFinished() || !res->ok)) return false;
+    // 取消与原子提交可能交错。任务确实完成且已经提交，或取消时存在未能回收的部分输出时，仍需向用户展示结果/警告。
+    const bool waited = progress.waitForTask();
+    const bool hasPartialWarning = progress.isFinished() && !res->outputFiles.isEmpty() && !res->error.isEmpty();
+    if (!waited && !hasPartialWarning && (!progress.isFinished() || !res->ok)) return false;
     outResult = std::move(*res);
     return true;
 }

@@ -133,6 +133,7 @@ void ScintillaEditorView::wheelEvent(QWheelEvent* event) {
         return;
     }
     ScintillaEditBase::wheelEvent(event);
+    if (event->modifiers() & Qt::ControlModifier) updateLineNumberMargin();
 }
 
 } // namespace litetext

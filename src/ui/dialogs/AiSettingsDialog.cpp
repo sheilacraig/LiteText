@@ -218,6 +218,14 @@ void AiSettingsDialog::accept() {
         QMessageBox::warning(this, tr("密钥无效"), tr("API Key 中不能包含换行或空字符。"));
         return;
     }
+    for (auto it = m_endpointKeys.cbegin(); it != m_endpointKeys.cend(); ++it) {
+        if (!AiSettings::validApiKey(it.value())) {
+            m_apiKeyEdit->setFocus();
+            QMessageBox::warning(this, tr("密钥无效"),
+                                 tr("服务「%1」的 API Key 包含换行或空字符，请切换并修正后再保存。").arg(it.key()));
+            return;
+        }
+    }
     const bool required = m_enabledCheck->isChecked() || m_inlineAuthCheck->isChecked() || m_pendingApiKey;
     if (required || !endpoint.isEmpty()) {
         if (AiSettings::normalizeEndpointKey(endpoint).isEmpty()) {
@@ -244,7 +252,9 @@ AiSettings AiSettingsDialog::resultSettings() const {
     s.apiKey.clear();
     s.setApiKeyForEndpoint(s.endpointUrl, curKey);
     s.apiKeyBoundEndpoint = normEp;
-    s.persistApiKeyEncrypted = m_rememberKeyCheck->isChecked();
+    s.persistApiKeyEncrypted = CredentialProtector::isSupported()
+        ? m_rememberKeyCheck->isChecked()
+        : m_initial.persistApiKeyEncrypted;
     if (!s.persistApiKeyEncrypted) {
         s.unavailableKeyEndpoints.clear();
         s.unavailableProtectedKeys.clear();

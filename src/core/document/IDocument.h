@@ -43,6 +43,10 @@ public:
     virtual EncodingInfo encoding() const = 0;
     virtual bool isModified() const = 0;
     virtual bool isReadOnly() const = 0;
+    virtual bool isUserReadOnly() const { return isReadOnly(); }
+    virtual bool isPagedSaving() const { return false; }
+    virtual bool isImeComposing() const { return false; }
+    virtual bool hasSingleLinearSelection() const { return true; }
     virtual bool isApplyingReplacement() const { return false; }
     virtual void captureSaveMetadata() {}
     virtual bool isPaged() const { return false; }

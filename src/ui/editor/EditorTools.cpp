@@ -82,7 +82,7 @@ void EditorTools::bind(ScintillaEditorView* v) {
         if (m_indent && v->send(SCI_GETSELECTIONS) == 1 &&
             (ch == '\n' || (ch == '\r' && v->send(SCI_GETEOLMODE) == SC_EOL_CR))) {
             const auto line = v->send(SCI_LINEFROMPOSITION, v->send(SCI_GETCURRENTPOS));
-            if (line > 0) {
+            if (line > 0 && v->send(SCI_GETLINEINDENTATION, line) == 0) {
                 const auto amount = v->send(SCI_GETLINEINDENTATION, line-1);
                 if (amount) {
                     v->send(SCI_SETLINEINDENTATION, line, amount);

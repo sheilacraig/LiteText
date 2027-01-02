@@ -143,7 +143,7 @@ ScintillaEditorView* MainWindow::currentScintillaView() const {
 }
 
 ScintillaEditorView* MainWindow::scintillaViewAt(int index) const {
-    return qobject_cast<ScintillaEditorView*>(m_tabs->widget(index));
+    return m_tabs ? qobject_cast<ScintillaEditorView*>(m_tabs->widget(index)) : nullptr;
 }
 
 void MainWindow::syncAllUiState() {
@@ -170,10 +170,16 @@ void MainWindow::syncAllUiState() {
 void MainWindow::updateExternalBanner() {
     auto* active = currentView();
     auto* doc = active ? active->document() : nullptr;
-    if (doc && active->hasExternalModification()) {
-        const auto ignored = m_ignoredChanges.constFind(doc->docId());
-        if (ignored == m_ignoredChanges.cend() || ignored.value() != FileIO::queryDiskMeta(doc->filePath())) {
-            return m_extChangeBanner->showForDocument(doc->displayName());
+    if (doc && !doc->isUntitled()) {
+        const auto disk = FileIO::queryDiskMeta(doc->filePath());
+        const bool modified = (!disk.exists && active->diskMeta().exists) || (disk.exists && disk != active->diskMeta());
+        if (modified) {
+            const auto ignored = m_ignoredChanges.constFind(doc->docId());
+            if (ignored == m_ignoredChanges.cend() || ignored.value() != disk) {
+                return m_extChangeBanner->showForDocument(doc->displayName());
+            }
+        } else {
+            m_ignoredChanges.remove(doc->docId());
         }
     } else if (doc) {
         m_ignoredChanges.remove(doc->docId());

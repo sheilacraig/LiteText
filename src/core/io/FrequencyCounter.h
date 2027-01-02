@@ -45,11 +45,18 @@ class FrequencyCounter {
     }
     QString nextPath(qint64 required) {
         if (!dir) {
-            if (tempBase.isEmpty()) tempBase = QDir::tempPath();
-            if (!QDir().mkpath(tempBase)) return {};
-            dir = std::make_unique<QTemporaryDir>(QDir(tempBase).filePath(QStringLiteral("litetext_freq_XXXXXX")));
+            auto createIn = [](const QString& base) -> std::unique_ptr<QTemporaryDir> {
+                if (base.isEmpty() || !QDir().mkpath(base)) return {};
+                auto d = std::make_unique<QTemporaryDir>(QDir(base).filePath(QStringLiteral("litetext_freq_XXXXXX")));
+                return d->isValid() ? std::move(d) : std::unique_ptr<QTemporaryDir>{};
+            };
+            dir = createIn(tempBase);
+            if (!dir) {
+                tempBase = QDir::tempPath();
+                dir = createIn(tempBase);
+            }
         }
-        if (!dir->isValid()) return {};
+        if (!dir || !dir->isValid()) return {};
         const auto error = LargeFileOps::checkDiskSpace(dir->path(), required);
         if (!error.isEmpty()) {
             result.error = error;

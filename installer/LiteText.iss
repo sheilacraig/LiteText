@@ -8,6 +8,17 @@
   #define OutputDir "..\dist"
 #endif
 
+#if Pos("-", MyAppVersion) > 0
+  #define MyAppNumericVersion Copy(MyAppVersion, 1, Pos("-", MyAppVersion) - 1)
+#else
+  #define MyAppNumericVersion MyAppVersion
+#endif
+#if Copy(SourceDir, 2, 1) == ":" || Copy(SourceDir, 1, 2) == "\\" || Copy(SourceDir, 1, 2) == "//"
+  #define ResolvedSourceDir SourceDir
+#else
+  #define ResolvedSourceDir AddBackslash(SourcePath) + SourceDir
+#endif
+
 #define MyAppName "LiteText"
 #define MyAppPublisher "LiteText"
 #define MyAppURL "https://github.com/sheilacraig/LiteText"
@@ -17,9 +28,11 @@
 
 [Setup]
 AppId={{8E6B9C42-4F3A-4B61-9C2D-7A1E5F308D14}
+AppMutex=Local\LiteText_Running
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
+VersionInfoVersion={#MyAppNumericVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}/issues
@@ -78,48 +91,55 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [InstallDelete]
 ; 仅同目录升级时清理旧版分发过且新包已移除的插件，保留其他文件。
-#if !FileExists(SourceDir + "\generic\qtuiotouchplugin.dll")
+#if !FileExists(ResolvedSourceDir + "\generic\qtuiotouchplugin.dll")
 Type: files; Name: "{app}\generic\qtuiotouchplugin.dll"; Check: IsUpgrade
 #endif
-#if !FileExists(SourceDir + "\iconengines\qsvgicon.dll")
+#if !FileExists(ResolvedSourceDir + "\iconengines\qsvgicon.dll")
 Type: files; Name: "{app}\iconengines\qsvgicon.dll"; Check: IsUpgrade
 #endif
-#if !FileExists(SourceDir + "\imageformats\qgif.dll")
+#if !FileExists(ResolvedSourceDir + "\imageformats\qgif.dll")
 Type: files; Name: "{app}\imageformats\qgif.dll"; Check: IsUpgrade
 #endif
-#if !FileExists(SourceDir + "\imageformats\qico.dll")
+#if !FileExists(ResolvedSourceDir + "\imageformats\qico.dll")
 Type: files; Name: "{app}\imageformats\qico.dll"; Check: IsUpgrade
 #endif
-#if !FileExists(SourceDir + "\imageformats\qjpeg.dll")
+#if !FileExists(ResolvedSourceDir + "\imageformats\qjpeg.dll")
 Type: files; Name: "{app}\imageformats\qjpeg.dll"; Check: IsUpgrade
 #endif
-#if !FileExists(SourceDir + "\imageformats\qsvg.dll")
+#if !FileExists(ResolvedSourceDir + "\imageformats\qsvg.dll")
 Type: files; Name: "{app}\imageformats\qsvg.dll"; Check: IsUpgrade
 #endif
-#if !FileExists(SourceDir + "\networkinformation\qnetworklistmanager.dll")
+#if !FileExists(ResolvedSourceDir + "\networkinformation\qnetworklistmanager.dll")
 Type: files; Name: "{app}\networkinformation\qnetworklistmanager.dll"; Check: IsUpgrade
 #endif
-#if !FileExists(SourceDir + "\platforms\qwindows.dll")
+#if !FileExists(ResolvedSourceDir + "\platforms\qwindows.dll")
 Type: files; Name: "{app}\platforms\qwindows.dll"; Check: IsUpgrade
 #endif
-#if !FileExists(SourceDir + "\styles\qmodernwindowsstyle.dll")
+#if !FileExists(ResolvedSourceDir + "\styles\qmodernwindowsstyle.dll")
 Type: files; Name: "{app}\styles\qmodernwindowsstyle.dll"; Check: IsUpgrade
 #endif
-#if !FileExists(SourceDir + "\tls\qcertonlybackend.dll")
+#if !FileExists(ResolvedSourceDir + "\tls\qcertonlybackend.dll")
 Type: files; Name: "{app}\tls\qcertonlybackend.dll"; Check: IsUpgrade
 #endif
-#if !FileExists(SourceDir + "\tls\qschannelbackend.dll")
+#if !FileExists(ResolvedSourceDir + "\tls\qschannelbackend.dll")
 Type: files; Name: "{app}\tls\qschannelbackend.dll"; Check: IsUpgrade
 #endif
+Type: dirifempty; Name: "{app}\generic"; Check: IsUpgrade
+Type: dirifempty; Name: "{app}\iconengines"; Check: IsUpgrade
+Type: dirifempty; Name: "{app}\imageformats"; Check: IsUpgrade
+Type: dirifempty; Name: "{app}\networkinformation"; Check: IsUpgrade
+Type: dirifempty; Name: "{app}\styles"; Check: IsUpgrade
+Type: dirifempty; Name: "{app}\tls"; Check: IsUpgrade
 
 [Files]
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs restartreplace
 
 [Registry]
 ; HKA 随安装范围写入当前用户或整台电脑。只向共享键添加自己的值，保留系统默认程序。
 Root: HKA; Subkey: "Software\Classes\{#TextProgId}"; ValueType: string; ValueName: ""; ValueData: "{cm:TextDocument}"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\{#TextProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"",0"
 Root: HKA; Subkey: "Software\Classes\{#TextProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: {#OpenTextCommand}
+Root: HKA; Subkey: "Software\Classes\.txt"; Flags: uninsdeletekeyifempty
 Root: HKA; Subkey: "Software\Classes\.txt\OpenWithProgids"; ValueType: string; ValueName: "{#TextProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
 Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "{#MyAppName}"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}\SupportedTypes"; ValueType: string; ValueName: ".txt"; ValueData: ""

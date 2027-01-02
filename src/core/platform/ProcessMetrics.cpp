@@ -10,6 +10,8 @@
 #include <windows.h>
 #include <iphlpapi.h>
 #include <psapi.h>
+#include <algorithm>
+#include <cstddef>
 #include <vector>
 #endif
 
@@ -33,13 +35,16 @@ uint32_t countTcpRows(DWORD pid, ULONG family) {
             buffer.resize(size);
             continue;
         }
-        if (status != NO_ERROR || buffer.empty()) {
-            qWarning() << "读取 TCP 连接表失败" << family << status;
+        if (status == ERROR_NOT_SUPPORTED) return 0;
+        if (status != NO_ERROR || buffer.size() < sizeof(DWORD)) {
+            if (status != NO_ERROR) qWarning() << "读取 TCP 连接表失败" << family << status;
             return 0;
         }
         const auto* table = reinterpret_cast<const Table*>(buffer.data());
+        const size_t maxEntries = (buffer.size() - offsetof(Table, table)) / sizeof(table->table[0]);
+        const DWORD entries = std::min<DWORD>(table->dwNumEntries, static_cast<DWORD>(maxEntries));
         uint32_t count = 0;
-        for (DWORD i = 0; i < table->dwNumEntries; ++i)
+        for (DWORD i = 0; i < entries; ++i)
             if (table->table[i].dwOwningPid == pid) ++count;
         return count;
     }

@@ -60,6 +60,16 @@ void EditorTools::installAi(QMenu* ai) {
         s.inlineSkip=skip.text();
         s.inlineSuffixes=inlineExtensions(types.text()).join(',');
         if (s.autoInline) {
+            if (AiSettings::normalizeEndpointKey(s.endpointUrl).isEmpty() || s.model.trimmed().isEmpty()) {
+                QMessageBox::warning(m_window, tr("无法启用自动补全"),
+                                     tr("请先在 AI 设置中填写有效的服务地址和模型名称。"));
+                return;
+            }
+            if (s.inlineSuffixes.isEmpty()) {
+                QMessageBox::warning(m_window, tr("扩展名为空"),
+                                     tr("请至少填写一个允许的文件扩展名（或使用 * 允许全部）。"));
+                return;
+            }
             QMessageBox prompt(QMessageBox::Question,tr("授权自动发送编辑内容"),
                 tr("开启 AI 后，允许自动向 %1（%2）发送光标前 %3 字、后 %4 字吗？\n文件类型  %5")
                 .arg(s.endpointUrl, s.model, QString::number(s.inlineContextBeforeChars),
@@ -76,6 +86,10 @@ void EditorTools::installAi(QMenu* ai) {
         }
         controller->setSettings(s,true);
     });
+}
+
+void EditorTools::cancelAutoCompletion() {
+    if (m_completionTimer) m_completionTimer->stop();
 }
 
 void EditorTools::armCompletion(ScintillaEditorView* v) {
@@ -102,8 +116,13 @@ void EditorTools::armCompletion(ScintillaEditorView* v) {
         auto* ai=m_window->aiController();
         auto* doc=v->document();
         auto sel=v->scintillaDocument()->selectionGeometry();
-        if (!ai->settings().automaticAllowed() || doc->viewVersion()!=version ||
+        if (!ai->settings().automaticAllowed() || ai->hasActiveInlineCompletion() || doc->viewVersion()!=version ||
             sel.caretByte!=caret || sel.startByte!=sel.endByte || v->hasGhostSuggestion()) return;
+        const auto allowedNow = inlineExtensions(ai->settings().inlineSuffixes);
+        const auto nameNow = QFileInfo(doc->filePath()).fileName().toLower();
+        if (std::none_of(allowedNow.cbegin(), allowedNow.cend(), [&](const QString& ext) {
+                return ext == "*" || nameNow.endsWith('.' + ext);
+            })) return;
         ai->triggerManualInlineCompletion(false);
     });
     m_completionTimer->start(qBound(100,settings.inlineDelayMs,10000));

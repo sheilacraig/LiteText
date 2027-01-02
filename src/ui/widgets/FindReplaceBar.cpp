@@ -371,7 +371,7 @@ void FindReplaceBar::navigate(bool forward, bool writableOnly) {
     options.matchCase = matchCase();
     options.scope = {selectionOnly(), m_scopeStart, m_scopeEnd};
     if (m_editor && m_editor->isPaged() && !selectionOnly()) {
-        const auto sel=m_editor->selection();
+        const auto sel=m_editor->selectionGeometry();
         using Action=ScintillaDocument::PageAction;
         const auto origin=m_editor->pageStart()+(forward?sel.endByte:sel.startByte);
         setStatusMessage({});
@@ -393,14 +393,21 @@ void FindReplaceBar::keyPressEvent(QKeyEvent* event) {
 }
 
 void FindReplaceBar::hideEvent(QHideEvent* event) {
+    if (event->spontaneous()) {
+        QWidget::hideEvent(event);
+        return;
+    }
     cancelTabSearch();
     if (m_editor) m_editor->cancelFileSearch();
     if (m_view) m_view->setSearchHighlights({}, {});
     if (isReplacing()) requestCancellation();
     else invalidateCache();
-    if (!event->spontaneous() && isHidden()) {
+    if (isHidden()) {
         const QSignalBlocker blocker(m_allTabsCheck);
         m_allTabsCheck->setChecked(false);
+        const QSignalBlocker selBlocker(m_selectionOnlyCheck);
+        m_selectionOnlyCheck->setChecked(false);
+        m_scopeStart = m_scopeEnd = -1;
         if (!isReplacing()) m_replaceAllBtn->setText(tr("全部替换"));
     }
     QWidget::hideEvent(event);

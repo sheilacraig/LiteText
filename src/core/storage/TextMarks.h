@@ -3,6 +3,7 @@
 #include <QMap>
 #include <QString>
 #include <QVector>
+#include <functional>
 
 namespace litetext {
 
@@ -30,12 +31,14 @@ public:
     bool hasHistory() const { return !m_batches.isEmpty() || !m_deleted.isEmpty() || !m_undoneInserts.isEmpty() || !m_undo.isEmpty() || !m_redo.isEmpty(); }
     bool canStep(int step, bool redo) const;
     void move(int step, bool redo);
+    void clearRedo() { m_redo.clear(); }
     void resetHistory();
     void reset(Spans spans={});
     static QString draftKey(const QString& draftId) { return QStringLiteral("draft:") + draftId; }
     static QString storagePath(const QString& key);
     static bool remove(const QString& key);
-    static bool write(const QString& key, const QString& revision, const Spans& spans);
+    static bool write(const QString& key, const QString& revision, const Spans& spans,
+                      const std::function<bool()>& shouldWrite = {});
     static bool read(const QString& key, const QString& revision, qint64 length, Spans& spans);
 private:
     struct Change { int step; Spans before, after; };

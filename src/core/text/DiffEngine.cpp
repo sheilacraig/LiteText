@@ -68,8 +68,13 @@ std::optional<Split> bisect(Tokens a, Tokens b, const std::atomic<bool>* stop) {
             const auto otherDepth = reverse ? d : d - 1;
             for (auto k = -d; k <= d; k += 2) {
                 const auto i = center + k;
-                auto x = k == -d || (k != d && current[i - 1] < current[i + 1])
-                           ? current[i + 1] : current[i - 1] + 1;
+                const bool takeUp = k == -d || (k != d && current[i - 1] < current[i + 1]);
+                const auto prev = takeUp ? current[i + 1] : current[i - 1];
+                if (prev < 0) {
+                    current[i] = -1;
+                    continue;
+                }
+                auto x = takeUp ? prev : prev + 1;
                 auto y = x - k;
                 if (x < 0 || y < 0 || x > n || y > m) {
                     current[i] = -1;

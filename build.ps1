@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidateSet("Release", "Debug", "RelWithDebInfo", "MinSizeRel")]
     [string]$Config = "Release",
     [string]$OutSubDir = "",
@@ -67,12 +67,17 @@ if ($Toolchain -eq "Auto") {
     $Toolchain = if (Test-Path -LiteralPath (Join-Path $QtDir "lib/libQt6Core.a")) { "MinGW" } else { "MSVC" }
 }
 if ($Toolchain -eq "MSVC" -and -not $Vcvars) {
-    $Vswhere = "C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+    $ProgramFilesX86 = ${env:ProgramFiles(x86)}
+    if (-not $ProgramFilesX86) { $ProgramFilesX86 = "C:/Program Files (x86)" }
+    $Vswhere = Join-Path $ProgramFilesX86 "Microsoft Visual Studio/Installer/vswhere.exe"
     if (Test-Path -LiteralPath $Vswhere) {
-        $VsRoot = & $Vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        $VsRoot = & $Vswhere -latest -products '*' -version "[17.0,18.0)" -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if (-not $VsRoot) {
+            $VsRoot = & $Vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        }
         if ($VsRoot) { $Vcvars = Join-Path $VsRoot "VC/Auxiliary/Build/vcvars64.bat" }
     }
-    if (-not $Vcvars) { $Vcvars = "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat" }
+    if (-not $Vcvars) { $Vcvars = Join-Path $ProgramFilesX86 "Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat" }
 }
 if ($Toolchain -eq "MSVC" -and -not (Test-Path -LiteralPath $Vcvars -PathType Leaf)) {
     throw "找不到 MSVC 环境脚本，请通过 -Vcvars 指定 vcvars64.bat。"
@@ -130,6 +135,7 @@ $TempRoot = Join-Path $BuildDir "_tmp"
 $BuildTempDir = Join-Path $TempRoot "$PID"
 $PreviousPath = $env:PATH
 $PreviousPlatform = $env:QT_QPA_PLATFORM
+$PreviousPlatformPluginPath = $env:QT_QPA_PLATFORM_PLUGIN_PATH
 $OriginalEnvironment = @{}
 try {
     # 删除前已校验最终绝对路径；只清理本次明确选中的构建子目录。
@@ -149,11 +155,15 @@ try {
         $Psi.RedirectStandardOutput = $true
         $Psi.RedirectStandardError = $true
         $Proc = [Diagnostics.Process]::Start($Psi)
-        $StdErrTask = $Proc.StandardError.ReadToEndAsync()
-        $StdOut = $Proc.StandardOutput.ReadToEnd()
-        $StdErr = $StdErrTask.GetAwaiter().GetResult()
-        $Proc.WaitForExit()
-        if ($Proc.ExitCode -ne 0) { throw "初始化 MSVC 环境失败：$StdErr" }
+        try {
+            $StdErrTask = $Proc.StandardError.ReadToEndAsync()
+            $StdOut = $Proc.StandardOutput.ReadToEnd()
+            $StdErr = $StdErrTask.GetAwaiter().GetResult()
+            $Proc.WaitForExit()
+            if ($Proc.ExitCode -ne 0) { throw "初始化 MSVC 环境失败：$StdErr" }
+        } finally {
+            $Proc.Dispose()
+        }
         $Variables = $StdOut -split "`r?`n"
         foreach ($Line in $Variables) {
             if ($Line -match '^([^=]+)=(.*)$') {
@@ -182,7 +192,9 @@ try {
     if (-not $SkipDeploy) {
         $Windeployqt = Join-Path $QtDir "bin/windeployqt.exe"
         if (-not (Test-Path -LiteralPath $Windeployqt)) { throw "找不到 Qt 部署工具：$Windeployqt" }
-        $DeployConfig = if ($Config -eq "Debug") { "--debug" } else { "--release" }
+        # Qt 6 MinGW 发行包不附带 *d.dll，仅 MSVC Debug 使用调试版 Qt 库。
+        $UseDebugQt = ($Config -eq "Debug") -and ($Toolchain -eq "MSVC")
+        $DeployConfig = if ($UseDebugQt) { "--debug" } else { "--release" }
         # 本进程独立的临时目录：并发构建或清理都不会影响这里的部署过程。
         New-Item -ItemType Directory -Force -Path $BuildTempDir | Out-Null
         $SavedTemp = $env:TEMP
@@ -196,10 +208,10 @@ try {
             $env:TMP = $SavedTmp
         }
         if ($LASTEXITCODE -ne 0) { throw "Qt 部署失败，退出码：$LASTEXITCODE" }
-        $TestDll = if ($Config -eq "Debug") { "Qt6Testd.dll" } else { "Qt6Test.dll" }
+        $TestDll = if ($UseDebugQt) { "Qt6Testd.dll" } else { "Qt6Test.dll" }
         Copy-Item -LiteralPath (Join-Path $QtDir "bin/$TestDll") -Destination $BuildDir -Force
         # 测试使用无窗口平台；部署 GUI 时 windeployqt 只自动收集 windows 平台。
-        $OffscreenDll = if ($Config -eq "Debug") { "qoffscreend.dll" } else { "qoffscreen.dll" }
+        $OffscreenDll = if ($UseDebugQt) { "qoffscreend.dll" } else { "qoffscreen.dll" }
         New-Item -ItemType Directory -Force -Path (Join-Path $BuildDir "platforms") | Out-Null
         Copy-Item -LiteralPath (Join-Path $QtDir "plugins/platforms/$OffscreenDll") -Destination (Join-Path $BuildDir "platforms") -Force
     }
@@ -220,6 +232,7 @@ try {
     }
     if ($RunBench) {
         if (-not $env:QT_QPA_PLATFORM) { $env:QT_QPA_PLATFORM = "offscreen" }
+        if (-not $env:QT_QPA_PLATFORM_PLUGIN_PATH) { $env:QT_QPA_PLATFORM_PLUGIN_PATH = Join-Path $QtDir "plugins/platforms" }
         New-Item -ItemType Directory -Force -Path $BuildTempDir | Out-Null
         $SavedTemp = $env:TEMP
         $SavedTmp = $env:TMP
@@ -249,6 +262,7 @@ try {
     }
     $env:PATH = $PreviousPath
     $env:QT_QPA_PLATFORM = $PreviousPlatform
+    $env:QT_QPA_PLATFORM_PLUGIN_PATH = $PreviousPlatformPluginPath
     # 只清理本进程自己的临时目录与锁，不碰其它并发构建的状态。
     Remove-Item -LiteralPath $BuildTempDir -Recurse -Force -ErrorAction SilentlyContinue
     if ((Test-Path -LiteralPath $TempRoot) -and -not (Get-ChildItem -LiteralPath $TempRoot -Force -ErrorAction SilentlyContinue)) {

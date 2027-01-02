@@ -160,7 +160,8 @@ bool AiSettingsStore::save(const AiSettings& s, const QString& overridePath) {
             encMap.insert(it.key(), it.value());
         for (auto it = mergedKeys.constBegin(); it != mergedKeys.constEnd(); ++it) {
             if (it.key().isEmpty() || it.value().isEmpty()) continue;
-            if (!CredentialProtector::isSupported()) return false;
+            // 不支持加密保存的平台允许仅内存持有本次会话密钥，不阻断保存其他配置及已保留的密文。
+            if (!CredentialProtector::isSupported()) continue;
             const QString endpoint = AiSettings::normalizeEndpointKey(it.key());
             if (endpoint.isEmpty()) return false;
             const QString protectedKey = CredentialProtector::protectToBase64(it.value(), endpoint);

@@ -25,9 +25,24 @@ SelectionRange ScintillaDocument::selection() const {
 
     constexpr int64_t syncLimit = 64 * 1024;
     const auto lineStart = static_cast<int64_t>(m_view->send(SCI_POSITIONFROMLINE, static_cast<uptr_t>(sel.line)));
+    const auto lineEnd = static_cast<int64_t>(m_view->send(SCI_GETLINEENDPOSITION, static_cast<uptr_t>(sel.line)));
     const auto prefixBytes = std::max<int64_t>(0, sel.caretByte - lineStart);
-    sel.graphemeColumn = prefixBytes <= syncLimit
-        ? GraphemeUtils::countGraphemes(readRange(lineStart, prefixBytes)) : -1;
+    int64_t lookaheadEnd = sel.caretByte;
+    if (sel.caretByte < lineEnd) {
+        lookaheadEnd = sel.caretByte + 1;
+        while (lookaheadEnd < lineEnd &&
+               (m_view->send(SCI_GETCHARAT, static_cast<uptr_t>(lookaheadEnd)) & 0xc0) == 0x80)
+            ++lookaheadEnd;
+    }
+    const QByteArray lookahead = lookaheadEnd > sel.caretByte
+        ? readRange(sel.caretByte, lookaheadEnd - sel.caretByte) : QByteArray{};
+    if (prefixBytes <= syncLimit) {
+        sel.graphemeColumn = lookahead.isEmpty()
+            ? GraphemeUtils::countGraphemes(readRange(lineStart, prefixBytes))
+            : GraphemeUtils::utf8OffsetToGraphemeColumn(readRange(lineStart, lookaheadEnd - lineStart), prefixBytes);
+    } else {
+        sel.graphemeColumn = -1;
+    }
     sel.selectedGraphemes = sel.selectedBytes() <= syncLimit
         ? GraphemeUtils::countGraphemes(readRange(sel.startByte, sel.selectedBytes())) : -1;
     m_metricsCacheVersion = viewVersion();
@@ -42,6 +57,7 @@ SelectionRange ScintillaDocument::selection() const {
         request->version = viewVersion();
         request->selection = sel;
         request->lineStart = lineStart;
+        request->columnLookahead = lookahead;
         self->m_metricsWanted = std::move(request);
         if (!m_metricsRunning) self->m_metricsTimer.start(0);
     }
@@ -77,7 +93,7 @@ void ScintillaDocument::advanceMetricsSnapshot() try {
     };
     const auto& sel = request->selection;
     const bool shared=sel.selectedGraphemes<0 && sel.graphemeColumn<0 &&
-        request->lineStart==sel.startByte && sel.caretByte==sel.endByte;
+        request->columnLookahead.isEmpty() && request->lineStart==sel.startByte && sel.caretByte==sel.endByte;
     if ((sel.selectedGraphemes < 0 && !copyRange(request->selectedBytes, sel.startByte, sel.endByte)) ||
         (!shared && sel.graphemeColumn < 0 && !copyRange(request->columnBytes, request->lineStart, sel.caretByte))) {
         m_metricsWanted.reset();
@@ -96,7 +112,14 @@ void ScintillaDocument::advanceMetricsSnapshot() try {
     m_metricsTasks.submit([request, cancelled, result, shared]() {
         if (result->selectedGraphemes < 0) result->selectedGraphemes = GraphemeUtils::countGraphemes(request->selectedBytes, *cancelled);
         if (shared) result->graphemeColumn=result->selectedGraphemes;
-        else if (result->graphemeColumn < 0) result->graphemeColumn = GraphemeUtils::countGraphemes(request->columnBytes, *cancelled);
+        else if (result->graphemeColumn < 0) {
+            if (request->columnLookahead.isEmpty()) {
+                result->graphemeColumn = GraphemeUtils::countGraphemes(request->columnBytes, *cancelled);
+            } else {
+                const auto total = GraphemeUtils::countGraphemes(request->columnBytes + request->columnLookahead, *cancelled);
+                result->graphemeColumn = total < 0 ? -1 : std::max<int64_t>(0, total - 1);
+            }
+        }
     }, [this, request, cancelled, result](bool ok) {
         m_metricsRunning = false;
         if (ok && !cancelled->load(std::memory_order_relaxed) && metricsAreCurrent(*request)) {

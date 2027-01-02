@@ -23,7 +23,8 @@ public:
         const auto wPath = windowsFilePath(lockPath);
         QElapsedTimer elapsed;
         elapsed.start();
-        for (int attempt = 0; ; ++attempt) {
+        int accessDeniedAttempts = 0;
+        for (;;) {
             HANDLE h = CreateFileW(
                 wPath.c_str(),
                 GENERIC_READ | GENERIC_WRITE,
@@ -37,8 +38,11 @@ public:
                 return;
             }
             const DWORD err = GetLastError();
-            if (err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION &&
-                !(err == ERROR_ACCESS_DENIED && attempt < 8)) {
+            if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION) {
+                accessDeniedAttempts = 0;
+            } else if (err == ERROR_ACCESS_DENIED && accessDeniedAttempts < 8) {
+                ++accessDeniedAttempts;
+            } else {
                 return;
             }
             if (elapsed.elapsed() >= maxWaitMs) return;

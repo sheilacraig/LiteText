@@ -25,9 +25,11 @@ AiChatPane::Conversation AiChatPane::conversation() const {
 bool AiChatPane::fitsArchive(const QList<Conversation>& chats) {
     constexpr qsizetype maxChats = 32;
     constexpr qsizetype maxChars = 32 * 1024 * 1024;
-    if (chats.size() > maxChats) return false;
+    qsizetype nonEmpty = 0;
     qsizetype remaining = maxChars;
     for (const auto& chat : chats) {
+        if (!chat.messages.isEmpty()) ++nonEmpty;
+        if (nonEmpty > maxChats) return false;
         for (const auto& message : chat.messages) {
             remaining -= message.content.size();
             if (remaining < 0) return false;

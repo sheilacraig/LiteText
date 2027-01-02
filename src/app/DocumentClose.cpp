@@ -17,7 +17,7 @@ bool DocumentManager::closeTab(int index, bool interactive, bool draftAutoSaveAc
     }
 
     const bool draft = doc->isUntitled() && draftAutoSaveActive;
-    if (interactive && (draft ? doc->byteLength() > 0 : doc->isModified())) {
+    if (interactive && (doc->isUntitled() ? doc->byteLength() > 0 : doc->isModified())) {
         const auto version = doc->contentVersion();
         QPointer<DocumentManager> self(this);
         const auto choice = interaction(true)->askSaveBeforeClose(doc->displayName(), draft);

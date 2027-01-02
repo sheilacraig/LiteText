@@ -189,6 +189,11 @@ bool ScintillaDocument::isImeComposing() const {
     return m_processingImeEvent || (native && native->TentativeActive());
 }
 
+bool ScintillaDocument::hasSingleLinearSelection() const {
+    if (!m_view) return false;
+    return m_view->send(SCI_GETSELECTIONS) == 1 && m_view->send(SCI_SELECTIONISRECTANGLE) == 0;
+}
+
 void ScintillaDocument::setReadOnlyMode(bool readOnly) {
     if (m_replacing || (m_pages && m_pages->saving)) return;
     if (!m_view) return;
@@ -295,12 +300,14 @@ void ScintillaDocument::endUndoAction() {
 }
 
 bool ScintillaDocument::canUndo() const {
+    if (m_replacing) return false;
     if (m_marks.canStep(undoStep(),false)) return true;
     if (isReadOnly()) return false;
     return (m_pages && !m_pages->undo.isEmpty()) || (m_view && m_view->send(SCI_CANUNDO) != 0);
 }
 
 bool ScintillaDocument::canRedo() const {
+    if (m_replacing) return false;
     if (m_marks.canStep(undoStep(),true)) return true;
     if (isReadOnly()) return false;
     return (m_pages && !m_pages->redo.isEmpty()) || (m_view && m_view->send(SCI_CANREDO) != 0);

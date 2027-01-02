@@ -40,6 +40,8 @@ QNetworkRequest OpenAiCompatibleProvider::buildNetworkRequest(const AiRequestSna
     const QString normSnap = AiSettings::normalizeEndpointKey(snapUrl);
     const QString normSettings = AiSettings::normalizeEndpointKey(settings.endpointUrl);
     QNetworkRequest req{QUrl(snapUrl)};
+    req.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+    req.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     req.setRawHeader("Accept", stream ? "text/event-stream, application/json" : "application/json");
     // Defense-in-depth: attach ONLY the key explicitly bound to this exact normalized endpoint

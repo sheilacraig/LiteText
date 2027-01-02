@@ -50,4 +50,14 @@ QString EncodingInfo::eolLabel() const {
     return eolDisplayLabel(eol);
 }
 
+QByteArray normalizeEolUtf8(const QString& text, EolStyle eol) {
+    if (eol == EolStyle::Mixed || eol == EolStyle::None) return text.toUtf8();
+    QString out = text;
+    out.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    out.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    if (eol == EolStyle::CRLF) out.replace(QLatin1Char('\n'), QStringLiteral("\r\n"));
+    else if (eol == EolStyle::CR) out.replace(QLatin1Char('\n'), QLatin1Char('\r'));
+    return out.toUtf8();
+}
+
 } // namespace litetext

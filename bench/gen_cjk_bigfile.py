@@ -9,8 +9,8 @@
     --min-lines N      最少行数（默认 10,000,000）
     --huge N           超长行条数（默认 5）
     --huge-mb M        每条超长行的目标体积 MB（默认 6.0，即单行 > 5 MB）
-    --long N           普通长行条数（默认 60）
-    --long-kb-min/max  普通长行体积范围 KB（默认 32–1024，随机）
+    --long N           普通长行条数（默认 20）
+    --long-kb-min/max  普通长行体积范围 KB（默认 32–512，随机）
     --eol CRLF|LF      换行风格（默认 CRLF）
     --seed S           随机种子
     --block-bytes B    写入缓冲区大小（默认 8 MiB）
@@ -42,61 +42,68 @@ def build_pool(rng: random.Random) -> str:
     return "".join(chars)
 
 
-def make_line(pool: str, n_chars: int, rng: random.Random, sentence_len: int) -> str:
-    """生成 n_chars 个字符的中文句子串（按句加标点、偶尔换气加空格）。"""
+STEP_BYTES = {"　": 3, " ": 1, "，": 3, "。": 3, "\t": 1, "、": 3, "；": 3, "：": 3}
+
+
+def make_line(pool: str, n_bytes: int, rng: random.Random, sentence_len: int) -> str:
+    """生成约 n_bytes 字节的中文句子串（按句加标点、偶尔换气加空格，按真实 UTF-8 字节预算）。"""
     out = []
-    left = n_chars
-    while left > 0:
-        seg = min(sentence_len + rng.randrange(-3, 4), left)
+    left = max(3, n_bytes)
+    pool_len = len(pool)
+    while left >= 3:
+        seg = min(sentence_len + rng.randrange(-3, 4), left // 3)
         if seg <= 0:
-            seg = min(left, 4)
-        chunk = "".join(pool[rng.randrange(2500)] for _ in range(seg))
-        left -= seg
-        if left > 0:
+            seg = min(left // 3, 4)
+        chunk = "".join(pool[rng.randrange(pool_len)] for _ in range(seg))
+        left -= seg * 3
+        if left >= 3:
             r = rng.random()
-            if r < 0.08:
+            if r < 0.08 and left >= 6:
                 chunk += "　"
-            elif r < 0.11:
+                left -= 3
+            elif r < 0.11 and left >= 4:
                 chunk += " "
-            chunk += END_PUNCT[rng.randrange(len(END_PUNCT))]
-            if chunk.endswith("。") and rng.random() < 0.5:
+                left -= 1
+            punct = END_PUNCT[rng.randrange(len(END_PUNCT))]
+            chunk += punct
+            left -= STEP_BYTES[punct]
+            if punct == "。" and left >= 4 and rng.random() < 0.5:
                 chunk += "\t"
+                left -= 1
         out.append(chunk)
     return "".join(out)
-
-
-STEP_BYTES = {"　": 3, " ": 1, "，": 3, "。": 3, "\t": 1, "、": 3, "；": 3, "：": 3}
 
 
 def make_short(pool: str, n_bytes: int, rng: random.Random) -> list[str]:
     """生成一条约 n_bytes 字节的短行：汉字 3 字节，标点/空白按真实字节计。"""
     out = []
     left = n_bytes
+    pool_len = len(pool)
     while left >= 3:
         seg = min(left // 3, rng.randint(6, 26))
         if seg <= 0:
             break
-        out.append("".join(pool[rng.randrange(2500)] for _ in range(seg)))
+        out.append("".join(pool[rng.randrange(pool_len)] for _ in range(seg)))
         left -= seg * 3
         if left >= 3:
             tok = "　" if rng.random() < 0.06 else ("，" if rng.random() < 0.7 else "。")
             out.append(tok)
             left -= STEP_BYTES[tok]
     if not out:
-        out.append(pool[rng.randrange(2500)])
+        out.append(pool[rng.randrange(pool_len)])
     return ["".join(out)]
 
 
 def plan(args: argparse.Namespace, rng: random.Random) -> dict:
-    """分配预算：长行固定约 3 字节/字；剩余字节均摊给短行。"""
+    """分配预算：长行按精确字节规划；剩余字节均摊给短行。"""
     budget = int(args.target_mb * 1024 * 1024)
     eol = EOL_BYTES[args.eol.upper()]
-    long_specs = [("huge", int(args.huge_mb * 1024 * 1024 / 3)) for _ in range(args.huge)]
+    long_specs = [("huge", int(args.huge_mb * 1024 * 1024)) for _ in range(args.huge)]
     kb_hi = max(args.long_kb_min, args.long_kb_max)
     for _ in range(args.long):
         kb = rng.randint(args.long_kb_min, kb_hi)
-        long_specs.append(("long", kb * 1024 // 3))
-    long_bytes = sum(c * 3 for _, c in long_specs) + len(long_specs) * eol
+        long_specs.append(("long", kb * 1024))
+    long_bytes = sum(b for _, b in long_specs) + len(long_specs) * eol
     short_budget = budget - long_bytes
     need_lines = max(0, args.min_lines - len(long_specs))
     if need_lines:
@@ -111,7 +118,7 @@ def plan(args: argparse.Namespace, rng: random.Random) -> dict:
     total_lines = need_lines + len(long_specs)
     positions = sorted(rng.sample(range(1, total_lines + 1), len(long_specs))) if long_specs else []
     return dict(
-        long_specs=long_specs,  # [(kind, 字符数)]
+        long_specs=long_specs,  # [(kind, 目标字节数)]
         positions=positions,  # 长行所在行号（1 起）
         total_lines=total_lines,  # 总行数
         need_lines=need_lines,  # 需要产出的短行数
@@ -155,8 +162,8 @@ def generate(args: argparse.Namespace) -> bool:
         remaining_lines = p["need_lines"]
         for li in range(1, p["total_lines"] + 1):
             if li in long_at:
-                kind, chars = long_at[li]
-                emit_lines([make_line(pool, chars, rng, 40 if kind == "long" else 120)])
+                kind, target_bytes = long_at[li]
+                emit_lines([make_line(pool, target_bytes, rng, 40 if kind == "long" else 120)])
             else:
                 # 当前行仍在预算中，后续每行至少保留一个汉字和换行符。
                 if remaining_lines == 1:
@@ -199,7 +206,7 @@ def generate(args: argparse.Namespace) -> bool:
     if stats["lines"] < args.min_lines:
         print("  [FAIL] 行数不足")
         ok = False
-    if not stats["huge"]:
+    if args.huge > 0 and not stats["huge"]:
         print("  [FAIL] 没有超过 5 MB 的单行")
         ok = False
     print('✅ 生成校验通过' if ok else '🔴 生成校验失败')
@@ -215,9 +222,9 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--min-lines", type=int, default=10_000_000)
     ap.add_argument("--huge", type=int, default=5)
     ap.add_argument("--huge-mb", type=float, default=6.0)
-    ap.add_argument("--long", type=int, default=60)
+    ap.add_argument("--long", type=int, default=20)
     ap.add_argument("--long-kb-min", type=int, default=32)
-    ap.add_argument("--long-kb-max", type=int, default=1024)
+    ap.add_argument("--long-kb-max", type=int, default=512)
     ap.add_argument("--eol", default="CRLF", choices=["CRLF", "LF"])
     ap.add_argument("--seed", type=int, default=20261220)
     ap.add_argument("--block-bytes", type=int, default=8 * 1024 * 1024)

@@ -294,8 +294,10 @@ void DraftSessionController::onDocumentSaved(const QString& clearedDraftId, cons
     if (clearedDraftId.isEmpty() || !store) return;
     abandonSnapshot(true);
     const bool preserveFile = store->isSameDraftFile(clearedDraftId, savedFilePath);
+    const auto retired = m_retiredStores;
     auto released = std::make_shared<bool>(false);
-    m_tasks.submit([store, clearedDraftId, preserveFile, released]() {
+    m_tasks.submit([store, retired, clearedDraftId, savedFilePath, preserveFile, released]() {
+        for (const auto& oldStore : retired) oldStore->preserveFileIfManaged(savedFilePath);
         *released = store->releaseDraftOwnership(clearedDraftId, true, !preserveFile);
     }, [this, released](bool ok) {
         if (!ok || !*released) {
@@ -339,6 +341,7 @@ int DraftSessionController::restoreSession() {
     const DraftSession session = m_store->claimRecoverableSession(&committed, &legacyPending, &backupPath);
     if (!backupPath.isEmpty()) emit manifestBackedUp(backupPath);
     if (!committed || session.drafts.isEmpty()) {
+        if (committed) m_store->setUnrestoredDrafts({});
         emit recoveryPending(!committed || legacyPending);
         return 0;
     }
@@ -463,26 +466,31 @@ void DraftSessionController::advanceSnapshot() {
     if (!m_snapshot) return;
     QElapsedTimer slice;
     slice.start();
-    while (m_snapshotWrite < m_snapshot->writes.size() && slice.elapsed() < kSnapshotBudgetMs) {
-        auto& write = m_snapshot->writes[m_snapshotWrite];
-        auto* view = findSnapshotView(write);
-        if (!view) {
-            abandonSnapshot(true);
-            continuePending();
-            return;
+    try {
+        while (m_snapshotWrite < m_snapshot->writes.size() && slice.elapsed() < kSnapshotBudgetMs) {
+            auto& write = m_snapshot->writes[m_snapshotWrite];
+            auto* view = findSnapshotView(write);
+            if (!view) {
+                abandonSnapshot(true);
+                continuePending();
+                return;
+            }
+            const auto length = std::min<int64_t>(kSnapshotSliceBytes, write.length - m_snapshotOffset);
+            auto chunk = view->document()->readRange(m_snapshotOffset, length);
+            if (chunk.size() != length) {
+                abandonSnapshot(false);
+                return;
+            }
+            write.chunks.push_back(std::move(chunk));
+            m_snapshotOffset += length;
+            if (m_snapshotOffset == write.length) {
+                ++m_snapshotWrite;
+                m_snapshotOffset = 0;
+            }
         }
-        const auto length = std::min<int64_t>(kSnapshotSliceBytes, write.length - m_snapshotOffset);
-        auto chunk = view->document()->readRange(m_snapshotOffset, length);
-        if (chunk.size() != length) {
-            abandonSnapshot(false);
-            return;
-        }
-        write.chunks.push_back(std::move(chunk));
-        m_snapshotOffset += length;
-        if (m_snapshotOffset == write.length) {
-            ++m_snapshotWrite;
-            m_snapshotOffset = 0;
-        }
+    } catch (const std::bad_alloc&) {
+        abandonSnapshot(false);
+        return;
     }
     if (m_snapshotWrite < m_snapshot->writes.size()) m_snapshotTimer.start(0);
     else submitSnapshot();

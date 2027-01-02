@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory)][string]$Directory,
     [Parameter(Mandatory)][ValidateSet('MSVC', 'MinGW')][string]$Toolchain
 )
@@ -7,7 +7,8 @@ $root = (Resolve-Path -LiteralPath $Directory).Path
 $required = @(
     'LiteText.exe', 'LICENSE', 'Scintilla-LICENSE.txt', 'Lexilla-LICENSE.txt',
     'Qt6Core.dll', 'Qt6Gui.dll', 'Qt6Widgets.dll', 'Qt6Network.dll', 'Qt6Core5Compat.dll',
-    'platforms/qwindows.dll', 'LICENSES/Qt-NOTICE.txt', 'LICENSES/Qt-LGPL-3.0-only.txt',
+    'platforms/qwindows.dll', 'tls/qschannelbackend.dll',
+    'LICENSES/Qt-NOTICE.txt', 'LICENSES/Qt-LGPL-3.0-only.txt',
     'LICENSES/Qt-GPL-3.0-only.txt', 'LICENSES/qtbase-6.8.3.spdx',
     'LICENSES/qt5compat-6.8.3.spdx', 'LICENSES/qtsvg-6.8.3.spdx'
 )
@@ -26,6 +27,7 @@ $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $root 'LiteText.exe'), '
 $start.WorkingDirectory = $root
 $start.UseShellExecute = $false
 $start.RedirectStandardOutput = $true
+$start.RedirectStandardError = $true
 $start.WindowStyle = 'Hidden'
 $start.Environment['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
 $start.Environment['QT_QPA_PLATFORM'] = 'windows'
@@ -34,12 +36,18 @@ $start.Environment['QT_PLUGIN_PATH'] = $root
 $process = [Diagnostics.Process]::Start($start)
 try {
     $output = $process.StandardOutput.ReadToEndAsync()
+    $errorOutput = $process.StandardError.ReadToEndAsync()
     if (-not $process.WaitForExit(20000)) {
         $process.Kill()
         throw "发布包启动超时 $root"
     }
-    $result = $output.GetAwaiter().GetResult() | ConvertFrom-Json
-    if ($process.ExitCode -ne 0 -or $result.startupMs -le 0) { throw "发布包首屏校验失败 $root" }
+    $stdoutText = $output.GetAwaiter().GetResult()
+    $stderrText = $errorOutput.GetAwaiter().GetResult()
+    if ($process.ExitCode -ne 0) {
+        throw "发布包首屏校验失败 $root (退出码 $($process.ExitCode)): $stderrText"
+    }
+    $result = $stdoutText | ConvertFrom-Json
+    if ($result.startupMs -le 0) { throw "发布包首屏校验失败 $root" }
     Write-Output "发布包首屏校验通过 $root ($($result.startupMs) ms)"
 } finally {
     $process.Dispose()

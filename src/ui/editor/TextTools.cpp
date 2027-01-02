@@ -28,9 +28,14 @@ void EditorTools::installText(QMenu* file, QMenu* menu) {
         diff->addAction(load ? tr("应用差异…") : tr("保存差异…"), this, [this,load] {
             if (!current()) return;
             const auto doc = current()->scintillaDocument();
+            const auto version = doc->viewVersion();
             const auto path = load ? QFileDialog::getOpenFileName(m_window,tr("应用差异"),{},"*.ltdiff")
                 : QFileDialog::getSaveFileName(m_window,tr("保存差异"),doc->filePath()+".ltdiff","*.ltdiff");
             if (path.isEmpty()) return;
+            if (!current() || current()->scintillaDocument() != doc || doc->viewVersion() != version) {
+                message(tr("文档已切换或发生变化，差异操作已取消。"));
+                return;
+            }
             const bool ok = load ? doc->loadDiff(path) : doc->saveDiff(path);
             message(ok ? tr("差异操作完成") : tr("差异操作失败，请确认原件未发生变化、无未保存编辑，且路径正确。"));
         });
@@ -185,9 +190,10 @@ void EditorTools::cancelTextJob() {
 void EditorTools::applyChunks(QProgressDialog* progress, const std::shared_ptr<QByteArray>& input,
                               const std::shared_ptr<TextResult>& result, qint64 start, bool selected,
                               TextAction action, const QString& summary) {
-    auto d=current()->scintillaDocument();
+    const QPointer<ScintillaEditorView> startView = current();
+    auto d = startView ? startView->scintillaDocument() : std::shared_ptr<ScintillaDocument>{};
     const auto stop=m_stop;
-    if (!d->beginReplacement(d->contentVersion())) {
+    if (!d || !d->beginReplacement(d->contentVersion())) {
         progress->hide();
         progress->deleteLater();
         m_stop.reset();
@@ -201,11 +207,11 @@ void EditorTools::applyChunks(QProgressDialog* progress, const std::shared_ptr<Q
     constexpr qsizetype block=256*1024;
     const auto blocks=(std::max(input->size(),result->bytes.size())+block-1)/block;
     // 从离 Scintilla 当前间隙最近的一端写回，避免首块先挪动整份文档。
-    const bool reverse=current()->send(SCI_GETGAPPOSITION)>start+input->size()/2;
+    const bool reverse=startView->send(SCI_GETGAPPOSITION)>start+input->size()/2;
     progress->setLabelText(tr("正在分批写回，可取消并还原…"));
     connect(timer,&QTimer::timeout,this,[=,this,step=qsizetype(0),
         a=reverse?input->size():qsizetype(0),b=reverse?result->bytes.size():qsizetype(0)]() mutable {
-        if (!current() || current()->document()!=d.get() || !d->isApplyingReplacement()) *stop=true;
+        if (!startView || current()!=startView || current()->document()!=d.get() || !d->isApplyingReplacement()) *stop=true;
         if (!*stop) {
             // 两侧按比例推进，避免反复移动整份正文。边界不能拆开 UTF-8 码位。
             auto boundary=[blocks](const QByteArray& bytes, qsizetype part) {
@@ -304,6 +310,7 @@ void EditorTools::run(A action, const QString& argument) {
         },
             [=,this](bool ok) {
                 if (!*stop && ok && result->error.isEmpty() && result->report.isEmpty() &&
+                    current() && current()->document()==d.get() && version==d->viewVersion() &&
                     !d->isPaged() && *differs && result->bytes.size()>FileLimits::regularBytes-(d->byteLength()-input->size())) {
                     finish();
                     return message(tr("处理后文档超过 100 MB，未写入。"));

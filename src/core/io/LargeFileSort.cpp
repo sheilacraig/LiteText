@@ -189,7 +189,12 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
         return res;
     }
 
-    QTemporaryDir tempDir(QDir(tempBase).filePath(QStringLiteral("litetext_sort_XXXXXX")));
+    std::unique_ptr<QTemporaryDir> tempDir;
+    auto ensureTempDir = [&]() -> bool {
+        if (tempDir) return tempDir->isValid();
+        tempDir = std::make_unique<QTemporaryDir>(QDir(tempBase).filePath(QStringLiteral("litetext_sort_XXXXXX")));
+        return tempDir->isValid();
+    };
     std::optional<SortKey> lastKey;
     bool hadTrailingEol = false;
     qint64 emptyRows = 0;
@@ -223,12 +228,12 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
 
     auto spillRun = [&]() -> bool {
         if (run.empty()) return true;
-        if (!tempDir.isValid()) {
+        if (!ensureTempDir()) {
             res.error = QStringLiteral("无法创建临时排序目录。");
             return false;
         }
         sortRun();
-        const QString runPath = tempDir.filePath(QStringLiteral("run_%1.bin").arg(runFiles.size()));
+        const QString runPath = tempDir->filePath(QStringLiteral("run_%1.bin").arg(runFiles.size()));
         QFile out(runPath);
         if (!out.open(QIODevice::WriteOnly)) {
             res.error = QStringLiteral("无法写入临时排序分块：%1").arg(out.errorString());
@@ -265,19 +270,39 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
     });
     if (!readOk) return res;
 
-    // 延后一行输出分隔符。原末行移到中间时借用新末行的换行，保持末尾无换行。
+    // 延后一行输出分隔符。连续 CR 空行同样暂缓写出，防止后方 LF 空行交换时与前序 CR 融合成 CRLF。
     Ending pending = Ending::None;
-    auto appendRow = [&](QByteArray& buf, const SortKey& key) {
+    qint64 deferredCr = 0;
+    auto flushDeferredCr = [&](QByteArray& buf, const std::function<bool()>& flush) -> bool {
+        while (deferredCr > 0) {
+            const qint64 n = std::min<qint64>(deferredCr, 64 * 1024);
+            buf.append(qsizetype(n), '\r');
+            deferredCr -= n;
+            if (buf.size() >= 256 * 1024 && !flush()) return false;
+        }
+        return true;
+    };
+    auto appendRow = [&](QByteArray& buf, const SortKey& key, const std::function<bool()>& flush) -> bool {
         auto ending = key.ending == Ending::None ? lastKey->ending : key.ending;
-        // 仅当空行两侧分隔符都会写出时才交换，避免拼成单个 CRLF 或改写末行前的 CR。
         if (key.raw.isEmpty()) {
             const bool writeEnding = --emptyRows > 0 || hadTrailingEol || !lastKey->raw.isEmpty();
-            if (writeEnding && pending == Ending::Cr && ending == Ending::Lf) std::swap(ending, pending);
+            if (pending == Ending::Cr && ending == Ending::Cr) {
+                ++deferredCr;
+                ++res.outputLines;
+                return true;
+            }
+            if (writeEnding && pending == Ending::Cr && ending == Ending::Lf) {
+                appendEnding(buf, Ending::Lf);
+                ++res.outputLines;
+                return true;
+            }
         }
+        if (!flushDeferredCr(buf, flush)) return false;
         appendEnding(buf, pending);
         buf.append(key.raw);
         pending = ending;
         ++res.outputLines;
+        return true;
     };
 
     // 全部数据在单个内存批次内：零临时文件直接写出。
@@ -294,9 +319,10 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
             };
             for (size_t i = 0; i < run.size(); ++i) {
                 if (stop) { res.error = QStringLiteral("已取消"); return false; }
-                appendRow(buf, run[i]);
+                if (!appendRow(buf, run[i], flush)) return false;
                 if (buf.size() >= 256 * 1024 && !flush()) return false;
             }
+            if (!flushDeferredCr(buf, flush)) return false;
             if (hadTrailingEol) appendEnding(buf, pending);
             return flush();
         });
@@ -321,7 +347,11 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
                 nextPass.append(runFiles[start]);
                 continue;
             }
-            const QString mergedPath = tempDir.filePath(QStringLiteral("pass_%1_%2.bin").arg(passId).arg(start));
+            if (!ensureTempDir()) {
+                res.error = QStringLiteral("无法创建临时排序目录。");
+                return res;
+            }
+            const QString mergedPath = tempDir->filePath(QStringLiteral("pass_%1_%2.bin").arg(passId).arg(start));
             QFile merged(mergedPath);
             if (!merged.open(QIODevice::WriteOnly)) {
                 res.error = QStringLiteral("无法创建中间归并文件：%1").arg(merged.errorString());
@@ -357,7 +387,7 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
             return ok;
         };
         const bool ok = mergeRuns(runFiles, 0, int(runFiles.size()), options, stop, res, [&](const SortKey& key) {
-            appendRow(outBuf, key);
+            if (!appendRow(outBuf, key, flush)) return false;
             return outBuf.size() < 256 * 1024 || flush();
         });
         if (!ok) return false;
@@ -365,6 +395,7 @@ ExternalOpResult LargeFileOps::sortExternal(const PagedFile& file,
             res.error = QStringLiteral("排序前后行数不一致，已取消输出。");
             return false;
         }
+        if (!flushDeferredCr(outBuf, flush)) return false;
         if (hadTrailingEol) appendEnding(outBuf, pending);
         return flush();
     });

@@ -10,11 +10,15 @@
 #include <QAction>
 #include <QApplication>
 #include "ui/ai/AiSidebar.h"
+#include "ui/editor/EditorTools.h"
 #include "ui/editor/ScintillaEditorView.h"
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QLineEdit>
 #include <QMessageBox>
+#include <QPlainTextEdit>
 #include <QStatusBar>
+#include <QTextEdit>
 #include <QToolBar>
 
 namespace litetext {
@@ -44,9 +48,21 @@ void MainWindow::registerAllCommands() {
                       std::function<void(bool)> fn) {
         if (id == CommandId::EditUndo || id == CommandId::EditRedo || id == CommandId::EditCut ||
             id == CommandId::EditCopy || id == CommandId::EditPaste || id == CommandId::EditSelectAll) {
-            fn = [this, edit = std::move(fn)](bool checked) {
+            fn = [this, id, edit = std::move(fn)](bool checked) {
                 auto* focus = QApplication::focusWidget();
-                if (m_aiSidebar && (focus == m_aiSidebar || m_aiSidebar->isAncestorOf(focus))) return;
+                if (m_aiSidebar && focus && (focus == m_aiSidebar || m_aiSidebar->isAncestorOf(focus))) {
+                    auto dispatchTextWidget = [&](auto* w) {
+                        if (id == CommandId::EditUndo) { if (!w->isReadOnly()) w->undo(); }
+                        else if (id == CommandId::EditRedo) { if (!w->isReadOnly()) w->redo(); }
+                        else if (id == CommandId::EditCut) { if (!w->isReadOnly()) w->cut(); }
+                        else if (id == CommandId::EditCopy) { w->copy(); }
+                        else if (id == CommandId::EditPaste) { if (!w->isReadOnly()) w->paste(); }
+                        else if (id == CommandId::EditSelectAll) { w->selectAll(); }
+                    };
+                    if (auto* le = qobject_cast<QLineEdit*>(focus)) { dispatchTextWidget(le); return; }
+                    if (auto* pte = qobject_cast<QPlainTextEdit*>(focus)) { dispatchTextWidget(pte); return; }
+                    if (auto* te = qobject_cast<QTextEdit*>(focus)) { dispatchTextWidget(te); return; }
+                }
                 edit(checked);
             };
         }
@@ -113,6 +129,11 @@ void MainWindow::registerAllCommands() {
         QStringLiteral("切换自动换行显示（不修改实际换行符）"), true, [this](bool checked) {
             if (auto* v = currentView()) {
                 v->setWordWrap(checked);
+                if (m_tools && v == m_tools->secondView() && m_tools->splitSource()) {
+                    m_tools->splitSource()->setWordWrap(checked);
+                } else if (m_tools && v == m_tools->splitSource() && m_tools->secondView()) {
+                    m_tools->secondView()->setWordWrap(checked);
+                }
                 m_workspace->schedule();
                 if (v->document() && v->document()->isUntitled() && m_drafts->isEnabled() && v->document()->byteLength() > 0) {
                     m_drafts->scheduleFlush();
@@ -201,11 +222,12 @@ void MainWindow::openFindOrReplace(bool replaceMode) {
             initQuery = QString::fromUtf8(v->document()->readRange(sel.startByte, sel.selectedBytes()));
         }
     }
-    if (auto* editor = currentScintillaView()) {
+    if (auto* editor = currentScintillaView(); editor && editor->document()) {
         const auto sel = editor->document()->selection();
-        if (!sel.isEmpty() && editor->send(SCI_LINEFROMPOSITION, sel.startByte) !=
-                              editor->send(SCI_LINEFROMPOSITION, sel.endByte))
-            m_findBar->setSelectionOnly(true);
+        const bool multiLine = !sel.isEmpty() && editor->send(SCI_LINEFROMPOSITION, sel.startByte) !=
+                                                 editor->send(SCI_LINEFROMPOSITION, sel.endByte);
+        if (multiLine) m_findBar->setSelectionOnly(true);
+        else if (!m_findBar->isVisible()) m_findBar->setSelectionOnly(false);
     }
     if (replaceMode) {
         m_findBar->openReplace(initQuery);

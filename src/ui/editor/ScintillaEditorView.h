@@ -150,6 +150,7 @@ private:
 
     bool m_wordWrap = false;
     int64_t m_lastMarginLineDigits = 0;
+    int m_lastMarginZoom = 0;
     TextLanguage m_appliedLanguage = TextLanguage::Automatic;
 
     QByteArray m_searchQuery;

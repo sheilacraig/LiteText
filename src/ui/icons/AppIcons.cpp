@@ -54,7 +54,7 @@ QPixmap renderPixmap(IconId id, int logicalSize, qreal dpr, const ThemePalette& 
         .arg(palette.id).arg(static_cast<int>(id)).arg(logicalSize).arg(dpr);
     QPixmap pm;
     if (QPixmapCache::find(key, &pm)) return pm;
-    const int px = qRound(logicalSize * dpr);
+    const int px = std::max(1, qRound(logicalSize * dpr));
     pm = QPixmap(px, px);
     pm.setDevicePixelRatio(dpr);
     pm.fill(Qt::transparent);

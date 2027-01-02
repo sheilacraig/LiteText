@@ -69,6 +69,10 @@ private slots:
     void splitAndMergeLossless();
     void uiPagedReplaceUndoModeToggleAndSearchPanel();
     void reviewRegressionFixes();
+    void auditUntitledCloseAndImeSaveGuard();
+    void auditLargeFileCrLfAndPagedSafety();
+    void auditAiSelectionEolAndEndpointBinding();
+    void auditFindBarAndTableGridGuards();
 };
 
 } // namespace litetext

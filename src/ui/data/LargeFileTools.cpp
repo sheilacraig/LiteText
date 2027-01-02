@@ -78,8 +78,11 @@ void addDocumentMode(QDialog& dlg, QVBoxLayout* root, MainWindow* w,
                                              .arg(formatBytes(FileLimits::regularBytes)));
             switchModeBtn->setEnabled(canRegular);
         } else {
-            switchModeBtn->setText(QStringLiteral("切换为快速浏览模式"));
-            switchModeBtn->setEnabled(true);
+            const bool isUtf8 = doc->encoding().name == QStringLiteral("UTF-8");
+            switchModeBtn->setText(isUtf8
+                                       ? QStringLiteral("切换为快速浏览模式")
+                                       : QStringLiteral("快速浏览模式仅支持 UTF-8"));
+            switchModeBtn->setEnabled(isUtf8);
         }
     };
     refreshInfo();
@@ -145,7 +148,8 @@ void addJumpControls(QDialog& dlg, QVBoxLayout* root,
             return;
         }
         off = std::clamp<qint64>(off, 0, doc->totalBytes());
-        doc->navigate(ScintillaDocument::PageAction::Jump, off);
+        const bool atEnd = off >= doc->totalBytes() && off > 0;
+        doc->navigate(atEnd ? ScintillaDocument::PageAction::Previous : ScintillaDocument::PageAction::Jump, off);
         dlg.accept();
     });
     QObject::connect(pctBtn, &QPushButton::clicked, &dlg, [=, &dlg]() {
@@ -153,7 +157,8 @@ void addJumpControls(QDialog& dlg, QVBoxLayout* root,
         const qint64 off = std::clamp<qint64>(
             static_cast<qint64>(std::llround(pctSpin->value() / 100.0 * double(doc->totalBytes()))),
             0, doc->totalBytes());
-        doc->navigate(ScintillaDocument::PageAction::Jump, off);
+        const bool atEnd = off >= doc->totalBytes() && off > 0;
+        doc->navigate(atEnd ? ScintillaDocument::PageAction::Previous : ScintillaDocument::PageAction::Jump, off);
         dlg.accept();
     });
     QObject::connect(lineBtn, &QPushButton::clicked, &dlg, [=, &dlg]() {
@@ -203,7 +208,7 @@ void addSliceControls(QDialog& dlg, QVBoxLayout* root, MainWindow* w,
     });
     QObject::connect(sliceOpenBtn, &QPushButton::clicked, &dlg, [=, &dlg]() {
         const QString path = sliceFileEdit->text().trimmed();
-        if (path.isEmpty() || !QFileInfo::exists(path)) {
+        if (path.isEmpty() || !QFileInfo(path).isFile()) {
             QMessageBox::warning(&dlg, QStringLiteral("字节切片"), QStringLiteral("请选择存在的本地文件。"));
             return;
         }
@@ -213,9 +218,15 @@ void addSliceControls(QDialog& dlg, QVBoxLayout* root, MainWindow* w,
             QMessageBox::warning(&dlg, QStringLiteral("字节切片"), QStringLiteral("请输入有效的起始偏移和切片长度。"));
             return;
         }
+        if (sLen > FileLimits::regularBytes) {
+            QMessageBox::warning(&dlg, QStringLiteral("字节切片"),
+                                 QStringLiteral("切片长度不能超过 %1，请缩小长度后重试。")
+                                     .arg(formatBytes(FileLimits::regularBytes)));
+            return;
+        }
         FileLimits limits;
         limits.sliceStart = sStart;
-        limits.sliceLength = std::min<qint64>(sLen, FileLimits::regularBytes);
+        limits.sliceLength = sLen;
         w->requestOpenFile(path, true, limits);
         dlg.accept();
     });

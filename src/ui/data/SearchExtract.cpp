@@ -93,6 +93,7 @@ void SearchPanel::collect() {
                     if (!file.error.isEmpty())
                         continue;
                     auto doc = loadText(file.path, *token);
+                    if (*token) return;
                     if (!doc.error.isEmpty() || doc.disk != file.disk) {
                         *error = "文件已变化，请重新扫描";
                         return;
@@ -129,10 +130,12 @@ void SearchPanel::collect() {
                 return;
             }
             for (const auto& file : items) {
+                if (*token) return;
                 if (!file.error.isEmpty())
                     continue;
                 if (scan) {
                     auto doc = loadText(file.path, *token);
+                    if (*token) return;
                     if (!doc.error.isEmpty() || doc.disk != file.disk) {
                         *error = "文件已变化，请重新扫描";
                         return;

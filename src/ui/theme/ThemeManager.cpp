@@ -234,10 +234,9 @@ QString ThemeManager::primarySuccessButtonStyle() const {
     const auto& p = m_palette;
     return QStringLiteral(
         "QPushButton { background: %1; color: #ffffff; border: 1px solid %2; font-weight: 600; }"
-        "QPushButton:hover { background: %2; color: %4; }"
+        "QPushButton:hover { background: %2; color: #ffffff; }"
         "QPushButton:disabled { background: %3; color: #ffffff; border-color: %3; }")
-        .arg(p.success.name(), p.successHover.name(), p.successDisabled.name(),
-             p.id == "dark" ? p.windowBg.name() : QStringLiteral("#ffffff"));
+        .arg(p.success.name(), p.successHover.name(), p.successDisabled.name());
 }
 
 QString ThemeManager::warningBannerStyle() const {

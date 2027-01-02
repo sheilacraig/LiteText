@@ -9,6 +9,8 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QHBoxLayout>
 #include <QMessageBox>
 #include <QPlainTextEdit>
@@ -254,11 +256,19 @@ void AiChatPane::onPreviewClicked() {
         return;
     }
     snap.temperature=m_temperature;
-    QMessageBox box(this);
-    box.setWindowTitle(QStringLiteral("发送内容预览（凭据已隐藏）"));
-    box.setTextFormat(Qt::PlainText);
-    box.setText(snap.buildHumanPreview());
-    box.exec();
+    QDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("发送内容预览（凭据已隐藏）"));
+    dlg.resize(680, 480);
+    QVBoxLayout layout(&dlg);
+    QPlainTextEdit viewer(&dlg);
+    viewer.setReadOnly(true);
+    viewer.setPlainText(snap.buildHumanPreview());
+    layout.addWidget(&viewer, 1);
+    QDialogButtonBox buttons(QDialogButtonBox::Close, &dlg);
+    buttons.button(QDialogButtonBox::Close)->setText(tr("关闭"));
+    connect(&buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    layout.addWidget(&buttons);
+    dlg.exec();
 }
 
 void AiChatPane::onNewChatClicked() {

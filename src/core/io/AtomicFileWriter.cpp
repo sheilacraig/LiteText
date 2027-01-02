@@ -212,10 +212,12 @@ SaveResult AtomicFileWriter::writeStream(const QString& targetPath,
         DWORD err = GetLastError();
         if (currentAttrs != INVALID_FILE_ATTRIBUTES &&
             (err == ERROR_INVALID_FUNCTION || err == ERROR_NOT_SUPPORTED || err == ERROR_CALL_NOT_IMPLEMENTED)) {
+            const DWORD preserved = currentAttrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE);
+            if (preserved) SetFileAttributesW(tmpW.c_str(), preserved);
             if (MoveFileExW(tmpW.c_str(), targetW.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) break;
             err = GetLastError();
         }
-        if (err == ERROR_SHARING_VIOLATION && attempt < 3) {
+        if ((err == ERROR_SHARING_VIOLATION || err == ERROR_UNABLE_TO_REMOVE_REPLACED) && attempt < 3) {
             QThread::msleep(10u << attempt);
             continue;
         }
@@ -263,6 +265,15 @@ SaveResult AtomicFileWriter::writeStream(const QString& targetPath,
         res.error = SaveError::ExternallyModified;
         res.errorMessage = QStringLiteral("链接目标已变化，已中止保存。");
         return res;
+    }
+    const QFileInfo destInfo(destination);
+    if (destInfo.exists()) {
+        if (!destInfo.isWritable()) {
+            res.error = SaveError::ReadOnlyTarget;
+            res.errorMessage = QStringLiteral("目标文件为只读状态，已中止覆盖。");
+            return res;
+        }
+        QFile::setPermissions(tmpPath, destInfo.permissions());
     }
     const int dirFd = ::open(QFile::encodeName(parentDir.absolutePath()).constData(), O_RDONLY | O_DIRECTORY);
     if (dirFd < 0) {

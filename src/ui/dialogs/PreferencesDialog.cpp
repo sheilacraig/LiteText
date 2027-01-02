@@ -59,10 +59,22 @@ PreferencesDialog::PreferencesDialog(const AppSettings& current, QWidget* parent
     });
     const auto apply = [this](bool closeAfter) {
         const auto settings = resultSettings();
-        for (const auto& path : {settings.defaultSaveDir, settings.draftAutoSaveEnabled ? settings.customDraftDir : QString()}) {
+        const QStringList paths = {
+            settings.defaultSaveDir,
+            settings.draftAutoSaveEnabled ? settings.customDraftDir : QString()
+        };
+        for (const auto& path : paths) {
+            if (path.isEmpty()) continue;
+            if (!QDir::isAbsolutePath(path) || (QFileInfo::exists(path) && !QFileInfo(path).isDir())) {
+                m_navList->setCurrentRow(0);
+                QMessageBox::warning(this, tr("目录不可用"), tr("请指定可以写入的绝对目录。\n%1").arg(path));
+                return;
+            }
+        }
+        for (const auto& path : paths) {
             if (path.isEmpty()) continue;
             QTemporaryFile probe(QDir(path).filePath(".litetext-XXXXXX"));
-            if (!QDir::isAbsolutePath(path) || !QDir().mkpath(path) || !QFileInfo(path).isDir() || !probe.open()) {
+            if (!QDir().mkpath(path) || !QFileInfo(path).isDir() || !probe.open()) {
                 m_navList->setCurrentRow(0);
                 QMessageBox::warning(this, tr("目录不可用"), tr("请指定可以写入的绝对目录。\n%1").arg(path));
                 return;

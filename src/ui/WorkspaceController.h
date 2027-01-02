@@ -69,6 +69,7 @@ private:
     QJsonArray m_pending;
     QJsonArray m_last;
     QJsonArray m_unresolved;
+    QJsonArray m_closeDeferred;
     QJsonArray m_quarantined;
     QVector<QPointer<ScintillaEditorView>> m_order;
     QPointer<ScintillaEditorView> m_active;

@@ -67,6 +67,10 @@ public:
     qint64 find(const QByteArray& needle, qint64 start, bool forward, const std::atomic<bool>& stop) const;
     bool writeDiff(const QString& target) const;
     bool readDiff(const QString& diff);
+
+private:
+    qint64 findChecked(const QByteArray& needle, qint64 start, bool forward, const std::atomic<bool>& stop,
+                       bool* ioErrorOut) const;
 };
 
 } // namespace litetext
